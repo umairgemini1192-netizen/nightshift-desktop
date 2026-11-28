@@ -1,4 +1,5 @@
-import { Badge, EmptyState, GlassCard, Icon } from "../../design";
+import { useNavigate } from "react-router-dom";
+import { Badge, Button, EmptyState, GlassCard, Icon } from "../../design";
 import type { TokenSavingsTonight } from "../../bridge/types";
 
 interface TokenSavingsCardProps {
@@ -6,6 +7,8 @@ interface TokenSavingsCardProps {
 }
 
 export function TokenSavingsCard({ savings }: TokenSavingsCardProps) {
+  const navigate = useNavigate();
+  const allOff = savings.perTool.every((tool) => !tool.enabled);
   const hasWarnings = savings.warnings.length > 0;
   const hasData =
     savings.totalTokensSaved > 0 || savings.perTool.length > 0 || hasWarnings;
@@ -23,6 +26,10 @@ export function TokenSavingsCard({ savings }: TokenSavingsCardProps) {
           ) : undefined
         }
       >
+        {allOff && <div className="flex flex-wrap items-center gap-2">
+          <p className="text-sm text-text-secondary">Optimizer tools are off. Turn on a tool in Settings to start measuring savings.</p>
+          <Button variant="secondary" size="sm" onClick={() => navigate("/settings#token-optimizer-settings-card")}>Open optimizer settings</Button>
+        </div>}
         {!hasData ? (
           <EmptyState
             icon="Zap"

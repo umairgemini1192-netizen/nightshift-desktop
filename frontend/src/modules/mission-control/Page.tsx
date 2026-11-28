@@ -16,10 +16,11 @@ import {
   type StatusPillState,
   StepFeed,
   type StepFeedItem,
+  ProgressBar,
   Tabs,
 } from "../../design";
 import { useAppStore } from "../../app/store";
-import type { NeedAttentionItem } from "../../bridge/types";
+import type { NeedAttentionItem, PipelineTaskItem, PipelineLedgerOverview } from "../../bridge/types";
 import { TokenSavingsCard } from "../token-optimizer/TokenSavingsCard";
 
 const PAUSE_MESSAGES: Record<string, string> = {
@@ -58,6 +59,26 @@ export default function MissionControlPage() {
   const [pendingRollback, setPendingRollback] = useState<NeedAttentionItem | null>(null);
   const [governanceBusy, setGovernanceBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    let active = true;
+    const load = () => void bridge.call<PipelineLedgerOverview>("pipeline_ledger.getOverview", { projectId: snapshot.activeProjectId ?? undefined })
+      .then((data) => { if (active) setPipelineTasks(data.activeTasks); })
+      .catch(() => { if (active) setPipelineTasks([]); });
+    load();
+    const poll = window.setInterval(load, 5000);
+    return () => { active = false; window.clearInterval(poll); };
+  }, [bridge, snapshot.activeProjectId]);
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = (start?: string | null) => {
+    if (!start || !Number.isFinite(Date.parse(start))) return null;
+    const seconds = Math.max(0, Math.floor((clock - Date.parse(start)) / 1000));
+    return `${Math.floor(seconds / 60)} m ${seconds % 60} s`;
+  };
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -802,8 +823,10 @@ export default function MissionControlPage() {
               <div>
                 <p className="text-xs uppercase tracking-wider text-text-muted">Time remaining</p>
                 <p className="mt-1 font-mono text-sm text-text-primary ns-tabular">
-                  {snapshot.etaEstimate ?? deck?.now?.eta ?? "No active estimate"}
+                  {deck?.now?.learning_eta ? "Learning - first run" : (snapshot.etaEstimate ?? deck?.now?.eta ?? "No active estimate")}
                 </p>
+                {elapsed(deck?.now?.phase_started_at) && <p className="text-xs text-text-secondary">Phase elapsed: {elapsed(deck?.now?.phase_started_at)}</p>}
+                {elapsed(deck?.now?.stage_started_at) && <p className="text-xs text-text-secondary">Stage elapsed: {elapsed(deck?.now?.stage_started_at)}</p>}
               </div>
             </div>
           </div>
@@ -968,6 +991,23 @@ export default function MissionControlPage() {
                 Night-Shift is managing retry budgets, error signature tracking, and automatic failovers safely.
               </p>
             </div>
+          </div>
+        </GlassCard>
+      )}
+
+      {pipelineTasks.length > 0 && (
+        <GlassCard title="Active Pipeline" icon="Activity">
+          <div className="flex flex-col gap-5">
+            {pipelineTasks.map((task) => {
+              const current = task.stages.find((stage) => stage.status === "running");
+              return <div key={task.id} className="flex flex-col gap-3">
+                <p className="font-semibold text-text-primary">{task.title}</p>
+                <ProgressBar label={`9-stage pipeline for ${task.id}`} segments={task.stages.map((stage) => ({ id: stage.id, label: `${stage.label} (${stage.executor})`, status: stage.status }))} />
+                <p className="text-sm text-text-secondary">Current stage: {current?.label ?? task.status}{current && elapsed(task.stageStartedAt) ? ` - elapsed ${elapsed(task.stageStartedAt)}` : ""}</p>
+                <p className="text-sm text-text-secondary">Contributing providers: {task.contributingProviders.join(", ") || "None yet"} - Independent reviewer: {task.reviewerProvider ?? "Pending"}</p>
+                <p className="text-sm text-text-secondary">Cost: ~${task.costUsdEstimate.toFixed(2)} (estimate) - Contract ID: {task.contractSha256 || "Not available"}</p>
+              </div>;
+            })}
           </div>
         </GlassCard>
       )}

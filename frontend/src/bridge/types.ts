@@ -1,5 +1,6 @@
 export type ScenarioName =
   | "idle"
+  | "first-run-live"
   | "running"
   | "failure"
   | "empty"
@@ -96,6 +97,9 @@ export interface DeckPayload {
     eta?: string | null;
     risk_class?: string | null;
     pipeline_stage?: string | null;
+    phase_started_at?: string | null;
+    stage_started_at?: string | null;
+    learning_eta?: boolean;
   };
   next: UpcomingPhaseItem[];
   usage_tonight: Record<string, EngineUsageTonight>;
@@ -400,6 +404,7 @@ export interface PipelineTaskItem {
   reviewerProvider?: string | null;
   maturity: MaturityLabel;
   stages: PipelineStageSegmentItem[];
+  stageStartedAt?: string | null;
   evidence: PipelineEvidenceItem[];
   tokensEstimate: number;
   ciMinutesEstimate: number;

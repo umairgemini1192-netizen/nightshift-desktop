@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MockBridge } from "../src/bridge/mockBridge";
@@ -19,13 +20,19 @@ describe("Token Optimizer UI components", () => {
   it("renders Mission Control TokenSavingsCard with nightly total, per-tool estimates, and warnings", () => {
     const savings = SCENARIO_FIXTURES.running.deck?.token_savings_tonight;
     expect(savings).toBeDefined();
-    render(<TokenSavingsCard savings={savings!} />);
+    render(<MemoryRouter><TokenSavingsCard savings={savings!} /></MemoryRouter>);
 
     expect(screen.getByText("Token optimizer savings")).toBeInTheDocument();
     expect(screen.getByText(/18,400 tokens saved tonight \(estimate\)/i)).toBeInTheDocument();
     expect(screen.getByText("repomix")).toBeInTheDocument();
     expect(screen.getByText("rtk-oss")).toBeInTheDocument();
     expect(screen.getByText(/agy-fast stayed disabled/i)).toBeInTheDocument();
+  });
+
+  it("explains when tools are off and links to their settings", () => {
+    render(<MemoryRouter><TokenSavingsCard savings={{ totalTokensSaved: 0, estimateLabel: "0 tokens (estimate)", perTool: [], warnings: [], isEstimate: true }} /></MemoryRouter>);
+    expect(screen.getByText(/Optimizer tools are off/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open optimizer settings" })).toBeInTheDocument();
   });
 
   it("renders TokenOptimizerSettingsCard, enforces catalogue/isolation gates, and toggles repomix", async () => {
