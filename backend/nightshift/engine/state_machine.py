@@ -569,6 +569,8 @@ class EngineStateMachine:
                                         stacked_children=children,
                                     )
 
+                if (self.store.get_phase(phase.id) or {}).get("status") == "paused":
+                    self.store.update_phase(phase.id, status="pending")
                 # 6. Execute single phase through state machine
                 if self._pause_requested:
                     self._pause_reason = "owner_pause"
@@ -718,6 +720,11 @@ class EngineStateMachine:
         task_id = str(pipeline_task["id"])
         lease_token = self.task_orchestrator.acquire_lease(task_id, lease_seconds=self._lease_seconds)
         try:
+            if pipeline_task["status"] == "BLOCKED" and pipeline_task.get("block_reason") == "owner_pause":
+                pipeline_task = self.task_orchestrator.resume_from_blocked(
+                    task_id, restart_to_queued=True,
+                    idempotency_key=f"owner-resume:{task_id}:{time.time_ns()}",
+                )
             with LeaseHeartbeat(
                 self.task_orchestrator,
                 task_id,

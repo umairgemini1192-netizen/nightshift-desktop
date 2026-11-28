@@ -426,7 +426,7 @@ class BridgeAPI:
                 },
             }
 
-        if method == "engine.start":
+        if method in ("engine.start", "engine.resume"):
             with self._run_lock:
                 if (self._run_thread and self._run_thread.is_alive()) or (self._engine and getattr(self._engine, "is_running", False)):
                     return {"ok": False, "error": "Engine is already running."}

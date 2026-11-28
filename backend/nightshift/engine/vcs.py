@@ -916,6 +916,20 @@ class SubprocessGitGh:
             return worktree_dir
         run_subprocess_with_timeout(["git", "worktree", "prune"], cwd=local_repo, timeout_seconds=60)
 
+        # An existing local branch may contain a checkpoint that was not pushed.
+        rc_local, _, _, _ = run_subprocess_with_timeout(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=local_repo, timeout_seconds=30,
+        )
+        if rc_local == 0:
+            rc, _, err, _ = run_subprocess_with_timeout(
+                ["git", "worktree", "add", str(worktree_dir), branch],
+                cwd=local_repo, timeout_seconds=120,
+            )
+            if rc != 0:
+                raise RuntimeError(f"git worktree add failed: {err}")
+            return self.prepare_worktree(local_repo, worktree_dir, branch, base_branch)
+
         base = f"origin/{base_branch}"
         if self.remote_branch_exists(local_repo, branch):
             run_subprocess_with_timeout(
