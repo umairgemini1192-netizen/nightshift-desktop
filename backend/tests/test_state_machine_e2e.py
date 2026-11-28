@@ -48,6 +48,15 @@ async def test_full_multi_phase_execution_and_digest(tmp_path: Path) -> None:
         def on_call(p: str, wd: Path, m: str | None, eff: str) -> None:
             # Runner creates PR in fake VCS
             if "p1" in str(wd):
+                from nightshift.engine.deck import generate_deck_data
+                deck = generate_deck_data(store, "proj_test")
+                assert deck["now"]["phase"] == "Shell Scaffold"
+                assert deck["now"]["step"] == "Shell Scaffold: Implementing"
+                assert deck["now"]["engine"].startswith("agy")
+                assert "estimate" in deck["now"]["eta"]
+                assert deck["progress"] == {"done": 0, "total": 2}
+                assert [p["phase_id"] for p in deck["skipped"]] == ["p3"]
+                assert deck["next"][0]["phase_id"] == "p2"
                 vcs.add_pr("feat/p1", number=201)
             elif "p2" in str(wd):
                 vcs.add_pr("feat/p2", number=202)
@@ -76,9 +85,9 @@ async def test_full_multi_phase_execution_and_digest(tmp_path: Path) -> None:
         project.local_path.mkdir(parents=True, exist_ok=True)
 
         phases = [
+            PhaseDefinition(id="p3", title="Already Merged", branch="feat/p3", prompt="Already done"),
             PhaseDefinition(id="p1", title="Shell Scaffold", branch="feat/p1", prompt="Build shell", auto_merge=True, release_after_merge=True),
             PhaseDefinition(id="p2", title="Engine Core", branch="feat/p2", prompt="Build engine", depends_on=["p1"], auto_merge=True),
-            PhaseDefinition(id="p3", title="Already Merged", branch="feat/p3", prompt="Already done"),
         ]
 
         mock_login_runner = lambda cmd, to: (0, "Logged in to github.com\nOK", "", False)
@@ -101,18 +110,18 @@ async def test_full_multi_phase_execution_and_digest(tmp_path: Path) -> None:
 
         assert len(results) == 3
         # p1 completed and released
-        assert results[0]["phase_id"] == "p1"
-        assert results[0]["status"] == "COMPLETED"
-        assert "Released" in results[0]["detail"]
+        assert results[1]["phase_id"] == "p1"
+        assert results[1]["status"] == "COMPLETED"
+        assert "Released" in results[1]["detail"]
 
         # p2 completed and merged
-        assert results[1]["phase_id"] == "p2"
-        assert results[1]["status"] == "COMPLETED"
-        assert "Merged PR #202" in results[1]["detail"]
+        assert results[2]["phase_id"] == "p2"
+        assert results[2]["status"] == "COMPLETED"
+        assert "Merged PR #202" in results[2]["detail"]
 
         # p3 skipped
-        assert results[2]["phase_id"] == "p3"
-        assert results[2]["status"] == "SKIPPED"
+        assert results[0]["phase_id"] == "p3"
+        assert results[0]["status"] == "SKIPPED"
 
         # Check morning digest file produced
         digest_file = output_dir / "MORNING_DIGEST.md"

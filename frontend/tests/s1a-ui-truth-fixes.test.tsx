@@ -83,6 +83,15 @@ describe("S1a UI truth & resilience fixes", () => {
     expect(screen.getByRole("heading", { name: "Recovered Page" })).toBeInTheDocument();
   });
 
+  it("shows run progress and separately identifies already merged phases", () => {
+    const bridge = new MockBridge("running");
+    useAppStore.setState({ bridge, snapshot: SCENARIO_FIXTURES.running });
+    render(<MemoryRouter><MissionControlPage /></MemoryRouter>);
+    expect(screen.getByRole("progressbar", { name: "Overall progress" })).toHaveAttribute("aria-valuenow", "40");
+    expect(screen.getByText(/Already merged before this run: Previously merged phase/)).toBeInTheDocument();
+    expect(screen.getByText("Antigravity is writing implementation code")).toBeInTheDocument();
+  });
+
   it("shows explicit 'No data yet' empty state on Mission Control and TokenSavingsCard when no real data exists", async () => {
     const bridge = new MockBridge("idle");
     const emptyUsageSnapshot = {

@@ -456,8 +456,8 @@ export default function MissionControlPage() {
   }, [deck, isLive]);
 
   // Total phases and progress
-  const doneCount = deck?.done_tonight?.filter((p) => p.status === "merged" || p.status === "completed").length ?? 0;
-  const totalPhases = (deck?.done_tonight?.length ?? 0) + (deck?.now?.phase ? 1 : 0) + (deck?.next?.length ?? 0);
+  const doneCount = deck?.progress?.done ?? deck?.done_tonight?.filter((p) => p.status === "merged" || p.status === "completed").length ?? 0;
+  const totalPhases = deck?.progress?.total ?? ((deck?.done_tonight?.length ?? 0) + (deck?.now?.phase ? 1 : 0) + (deck?.next?.length ?? 0));
   const progressPct = totalPhases > 0 ? Math.round((doneCount / totalPhases) * 100) : 0;
 
   if (snapshot.scenario === "empty") {
@@ -1019,6 +1019,11 @@ export default function MissionControlPage() {
             </ul>
           ) : (
             <p className="text-xs text-text-muted py-4">No phases completed or merged yet tonight.</p>
+          )}
+          {(deck?.skipped?.length ?? 0) > 0 && (
+            <p className="mt-3 text-xs text-text-muted">
+              Already merged before this run: {deck?.skipped?.map((phase) => phase.title).join(", ")}
+            </p>
           )}
         </GlassCard>
 

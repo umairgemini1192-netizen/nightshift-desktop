@@ -141,6 +141,8 @@ export const SCENARIO_FIXTURES: Record<ScenarioName, AppSnapshot> = {
         { phase_id: "p1", title: "Phase 1: Environment & auth verification", status: "merged", runners: ["agy"], pr_number: 10 },
         { phase_id: "p2", title: "Phase 2: Database schema migrations", status: "merged", runners: ["gemini"], pr_number: 11 },
       ],
+      skipped: [{ phase_id: "prior", title: "Previously merged phase", status: "merged" }],
+      progress: { done: 2, total: 5 },
       now: {
         phase: "Phase 3: Core shell and design tokens",
         step: "Antigravity is writing implementation code",
