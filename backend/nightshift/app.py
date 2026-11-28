@@ -214,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
 
     store, events, registry, bridge, engine = create_app_components()
     _engine_thread = start_engine_thread(engine)
+    bridge.recover_interrupted_run()
     url, use_http_server = frontend_window_target(resolve_frontend_dist_index())
 
     tray: TrayController | None = None
@@ -272,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             tray.stop()
         if unsubscribe is not None:
             unsubscribe()
+        bridge.shutdown()
         registry.stop_all()
         store.close()
         lock.release()
