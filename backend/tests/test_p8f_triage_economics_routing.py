@@ -1101,3 +1101,82 @@ def test_failed_attempts_excluded_from_acceptance_credit_and_escalation_costs_at
     assert qwen_ui["avg_retries"] == pytest.approx(1.0)
     assert qwen_ui["cost_per_accepted_usd_est"] >= 0.45
     assert qwen_ui["benchmark_graduated"] == 0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["RUNNING", "VERIFYING", "REVIEWING"])
+async def test_owner_pause_checkpoints_and_preserves_stage(tmp_path, monkeypatch, stage):
+    from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+    from nightshift.engine.planner import PhaseDefinition
+    from nightshift.engine.vcs import FakeGitGh
+
+    store, task = _make_store_with_task(tmp_path)
+    vcs = FakeGitGh()
+    checkpoints = []
+    monkeypatch.setattr("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "worktrees")
+    def checkpoint(*args):
+        checkpoints.append(args)
+        if stage == "REVIEWING":
+            raise RuntimeError("push failed")
+
+    monkeypatch.setattr(vcs, "create_checkpoint_commit_and_push", checkpoint)
+    engine = EngineStateMachine(store=store, event_bus=EventBus(store), quota_ledger=QuotaLedger(store), vcs=vcs)
+    entered = asyncio.Event()
+
+    async def wait_in_stage(**kwargs):
+        store.update_task_fields(task["id"], status=stage, attempt_count=2)
+        store.update_phase("p8f", status={"RUNNING": "implementing", "VERIFYING": "watching_ci", "REVIEWING": "REVIEWING (fake)"}[stage])
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(engine, "_execute_phase_leased", wait_in_stage)
+    project = ProjectConfig(id="proj-1", name="NightShift", repo="owner/repo", local_path=tmp_path)
+    phase = PhaseDefinition(id="p8f", title="Pause test", branch="feat/t-8f-1", prompt="Work")
+    pending = asyncio.create_task(engine._execute_phase(project, phase, "plan-1", "main"))
+    await entered.wait()
+    engine._pause_requested = True
+    pending.cancel()
+    result = await pending
+    saved = store.get_task(task["id"])
+    assert result["status"] == "PAUSED"
+    assert saved["blocked_from_status"] == stage
+    assert saved["block_reason"] == "owner_pause"
+    assert saved["block_detail"] == {"RUNNING": "implementing", "VERIFYING": "watching_ci", "REVIEWING": "REVIEWING (fake)"}[stage]
+    assert saved["attempt_count"] == 2
+    assert checkpoints[0][1] == "feat/t-8f-1"
+    assert engine.pause_reason == "owner_pause"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_pause_while_implementing_does_not_count_attempt(tmp_path, monkeypatch):
+    from nightshift.engine.logins import LoginCheckResult, LoginHealthChecker
+    from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+    from nightshift.engine.planner import PhaseDefinition
+    from nightshift.engine.vcs import FakeGitGh
+
+    store, task = _make_store_with_task(tmp_path, task_id="t-pause")
+    vcs = FakeGitGh()
+    monkeypatch.setattr("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "worktrees")
+    monkeypatch.setattr(vcs, "create_checkpoint_commit_and_push", lambda *args: None)
+    quota = QuotaLedger(store)
+    logins = LoginHealthChecker(store=store, quota_ledger=quota)
+    monkeypatch.setattr(logins, "check_tool", lambda tool, **kwargs: LoginCheckResult(tool=tool, state="Ready", detail="stub"))
+    entered = asyncio.Event()
+
+    class WaitingRunner(FakeRunner):
+        async def run(self, *args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+    engine = EngineStateMachine(store=store, event_bus=EventBus(store), quota_ledger=quota, vcs=vcs,
+                                runners={"agy": WaitingRunner("agy")}, login_checker=logins)
+    engine.scheduler.is_engine_available = lambda *args: True
+    project = ProjectConfig(id="proj-1", name="NightShift", repo="owner/repo", local_path=tmp_path)
+    phase = PhaseDefinition(id="p8f", title="Pause test", branch="feat/t-pause", prompt="Work", auto_merge=False)
+    pending = asyncio.create_task(engine._execute_phase(project, phase, "plan-1", "main"))
+    await asyncio.wait_for(entered.wait(), 5)
+    engine._pause_requested = True
+    pending.cancel()
+    assert (await pending)["status"] == "PAUSED"
+    assert store.get_task(task["id"])["attempt_count"] == 0
+    store.close()

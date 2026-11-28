@@ -597,3 +597,55 @@ def test_export_queue_unsaved_plan_and_deleted_active_project_fallback(tmp_path)
         assert snap["ok"]
         assert snap["data"]["activeProjectId"] == "p_old"
 
+
+
+def test_pause_bridge_and_status(tmp_path):
+    store = Store(tmp_path / "pause.db")
+    store.migrate()
+
+    class Engine:
+        is_running = True
+        pause_reason = None
+
+        def request_pause(self):
+            self.pause_reason = "owner_pause"
+            self.is_running = False
+
+    engine = Engine()
+    bridge = BridgeAPI(store, EventBus(store), ModuleRegistry(), engine)
+    assert bridge.call("engine.pause")["data"]["requested"]
+    status = bridge.call("engine.status")["data"]
+    assert status["runState"] == "paused"
+    assert status["pauseReason"] == "owner_pause"
+    assert not bridge.call("engine.pause")["ok"]
+    store.close()
+
+
+def test_stop_runner_process_terminates_process_tree(tmp_path):
+    import sys
+    import threading
+    import time
+    from nightshift.runners.base import reset_runner_stop, run_subprocess_with_timeout, stop_runner_process
+
+    ready = tmp_path / "ready"
+    marker = tmp_path / "survived"
+    child = "import time, pathlib; time.sleep(3); pathlib.Path(%r).write_text('alive')" % str(marker)
+    parent = "import subprocess, sys, pathlib, time; subprocess.Popen([sys.executable, '-c', %r]); pathlib.Path(%r).write_text('ready'); time.sleep(30)" % (child, str(ready))
+    result = []
+    worker = threading.Thread(target=lambda: result.append(run_subprocess_with_timeout([sys.executable, "-c", parent], timeout_seconds=30)))
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        stop_runner_process(worker.ident)
+        worker.join(5)
+        assert not worker.is_alive()
+        time.sleep(3.2)
+        assert not marker.exists()
+    finally:
+        if worker.is_alive():
+            stop_runner_process(worker.ident)
+            worker.join(5)
+        reset_runner_stop(worker.ident)
