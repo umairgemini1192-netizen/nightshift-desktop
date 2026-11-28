@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import json
 import re
@@ -251,12 +253,14 @@ class CiPipelineManager:
                 return CiWatchResult(passed=False, detail="Local checkout does not match the PR head.", last_engine=active_engine)
             wake_clock = SleepClock()
             passed, ci_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+            await asyncio.sleep(0)
             if wake_clock.jumped() and self.scheduler.login_checker is not None:
                 self.scheduler.login_checker.check_all(repo=repo, force=True)
 
             # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
             if not passed and round_num == 0:
                 rerun_passed, rerun_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+                await asyncio.sleep(0)
                 if rerun_passed:
                     flaky_detected = True
                     passed = True
@@ -403,6 +407,7 @@ class CiPipelineManager:
                         )
                         rev_t0 = active_time()
                         rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                        await asyncio.sleep(0)
                         rev_elapsed = round(active_time() - rev_t0, 3)
                         validated = parse_and_validate_review_output(
                             rev_res.stdout or "",
@@ -423,6 +428,7 @@ class CiPipelineManager:
                             )
                             rev_t1 = active_time()
                             rev_res = await reviewer.run(retry_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                            await asyncio.sleep(0)
                             rev_elapsed = round(rev_elapsed + (active_time() - rev_t1), 3)
                             validated = parse_and_validate_review_output(
                                 rev_res.stdout or "",
@@ -577,6 +583,7 @@ class CiPipelineManager:
                                 all_contributing_providers.add(fix_prov)
                             fix_t0 = active_time()
                             fix_res = await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
+                            await asyncio.sleep(0)
                             if task_id_val:
                                 fix_raw_out = fix_res.stdout if fix_res.rc == 0 else fix_res.stderr
                                 fix_tin, fix_tout = parse_cli_usage(fix_raw_out or "")
@@ -612,6 +619,7 @@ class CiPipelineManager:
                             f"Diff:\n```\n{diff_text[-3000:]}\n```"
                         )
                         rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                        await asyncio.sleep(0)
                         review_findings = parse_review_findings(f"{rev_res.stdout}\n{rev_res.stderr}")
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
@@ -663,6 +671,7 @@ class CiPipelineManager:
                             if fix_prov:
                                 all_contributing_providers.add(fix_prov)
                             await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
+                            await asyncio.sleep(0)
                             # Re-verify CI after review fix
                             continue
 
@@ -837,6 +846,7 @@ class CiPipelineManager:
                 effort=(selected_fix_choice.effort if selected_fix_choice else "medium"),
                 timeout_seconds=fix_timeout,
             )
+            await asyncio.sleep(0)
             if task_id_val:
                 ci_fix_raw = ci_fix_res.stdout if ci_fix_res.rc == 0 else ci_fix_res.stderr
                 ci_tin, ci_tout = parse_cli_usage(ci_fix_raw or "")

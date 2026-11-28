@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -228,6 +229,37 @@ def _close_windows_job(job_handle: int | None) -> None:
             pass
 
 
+# Runner processes are registered by their executing thread so a bridge request can
+# interrupt only the active engine, including children of the CLI.
+_active_processes: dict[int, tuple[subprocess.Popen, int | None]] = {}
+_process_lock = threading.Lock()
+_stopped_threads: set[int] = set()
+
+
+def reset_runner_stop(thread_id: int) -> None:
+    with _process_lock:
+        _stopped_threads.discard(thread_id)
+
+
+def stop_runner_process(thread_id: int) -> None:
+    with _process_lock:
+        _stopped_threads.add(thread_id)
+        active = _active_processes.get(thread_id)
+        if active is None:
+            return
+        proc, job = active
+        if sys.platform == "win32":
+            if job is not None:
+                # Terminating the job kills descendants even if the parent exits first.
+                ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(job), 1)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
+        else:
+            try:
+                os.killpg(proc.pid, 9)
+            except ProcessLookupError:
+                pass
+
+
 def run_subprocess_with_timeout(
     args: list[str],
     cwd: Path | None = None,
@@ -270,15 +302,20 @@ def run_subprocess_with_timeout(
         "env": exec_env,
         "creationflags": NO_WINDOW,
     }
+    if sys.platform != "win32":
+        popen_kwargs["start_new_session"] = True
     if strip_output:
         popen_kwargs.update({"text": True, "encoding": "utf-8", "errors": "replace"})
 
-    try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-    except Exception as e:
-        return 1, "", str(e), False
-
-    job_handle = _attach_windows_kill_on_close_job(proc.pid)
+    with _process_lock:
+        if threading.get_ident() in _stopped_threads:
+            return 1, "", "Runner stopped", False
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+        except Exception as e:
+            return 1, "", str(e), False
+        job_handle = _attach_windows_kill_on_close_job(proc.pid)
+        _active_processes[threading.get_ident()] = (proc, job_handle)
 
     try:
         clock = SleepClock()
@@ -325,6 +362,8 @@ def run_subprocess_with_timeout(
     except Exception as e:
         return 1, "", str(e), False
     finally:
+        with _process_lock:
+            _active_processes.pop(threading.get_ident(), None)
         _close_windows_job(job_handle)
 
 

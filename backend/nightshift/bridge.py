@@ -409,12 +409,18 @@ class BridgeAPI:
             deck = generate_deck_data(self._store, project_id=project_id)
             is_running = bool(self._engine and getattr(self._engine, "is_running", False))
             stop_armed = bool(getattr(self._engine, "stop_requested", self._stop_armed))
-            run_state = "running" if is_running else ("failed" if deck.get("needs_you") else "idle")
+            pause_reason = getattr(self._engine, "pause_reason", None)
+            if not is_running and not pause_reason:
+                paused_tasks = self._store.list_tasks(status="BLOCKED", project_id=project_id)
+                if any(task.get("block_reason") == "owner_pause" for task in paused_tasks):
+                    pause_reason = "owner_pause"
+            run_state = "paused" if pause_reason else ("running" if is_running else ("failed" if deck.get("needs_you") else "idle"))
             return {
                 "ok": True,
                 "data": {
                     "running": is_running,
                     "runState": run_state,
+                    "pauseReason": pause_reason,
                     "stopArmed": stop_armed,
                     "deck": deck,
                 },
@@ -453,6 +459,12 @@ class BridgeAPI:
                 self._run_thread = threading.Thread(target=run, daemon=True, name="NightShiftPlan")
                 self._run_thread.start()
             return {"ok": True, "data": {"started": True}}
+
+        if method == "engine.pause":
+            if not self._engine or not getattr(self._engine, "is_running", False):
+                return {"ok": False, "error": "The engine is not running."}
+            self._engine.request_pause()
+            return {"ok": True, "data": {"requested": True}}
 
         if method == "engine.stopAfterPhase":
             if self._engine and hasattr(self._engine, "request_stop"):

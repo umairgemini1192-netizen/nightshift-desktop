@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -51,7 +52,7 @@ from nightshift.optimizer.repomix import RepomixAdapter, ensure_worktree_git_exc
 from nightshift.optimizer.tool_manager import ToolManager
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.quota.usage import parse_cli_usage
-from nightshift.runners.base import Runner, RunnerResult
+from nightshift.runners.base import Runner, RunnerResult, reset_runner_stop, stop_runner_process
 from nightshift.runners.template import TemplateRunner
 from nightshift.store import Store
 
@@ -279,6 +280,25 @@ class EngineStateMachine:
 
         self._stop_requested = False
         self._is_running = False
+        self._pause_requested = False
+        self._pause_reason = None
+        self._phase_task = None
+        self._loop = None
+        self._engine_thread_id = None
+
+    def request_pause(self) -> None:
+        """Interrupt the active phase and checkpoint it before stopping."""
+        if not self._is_running:
+            return
+        self._pause_requested = True
+        if self._engine_thread_id is not None:
+            stop_runner_process(self._engine_thread_id)
+        if self._loop and self._phase_task:
+            self._loop.call_soon_threadsafe(self._phase_task.cancel)
+
+    @property
+    def pause_reason(self) -> str | None:
+        return self._pause_reason
 
     def request_stop(self) -> None:
         """Signal the engine to halt cleanly at the current phase boundary (BLUEPRINT 5, 5d)."""
@@ -340,6 +360,11 @@ class EngineStateMachine:
     ) -> list[dict[str, Any]]:
         """Run the continuous failover loop across all plan phases."""
         self._stop_requested = False
+        self._pause_requested = False
+        self._pause_reason = None
+        self._loop = asyncio.get_running_loop()
+        self._engine_thread_id = threading.get_ident()
+        reset_runner_stop(self._engine_thread_id)
         self._is_running = True
         set_keep_awake(True)
 
@@ -545,8 +570,19 @@ class EngineStateMachine:
                                     )
 
                 # 6. Execute single phase through state machine
-                row = await self._execute_phase(project, phase, plan_id, base_branch, dependencies_merged=all(dep in completed_ids for dep in phase.depends_on))
+                if self._pause_requested:
+                    self._pause_reason = "owner_pause"
+                    stopped_emitted = True
+                    break
+                self._phase_task = asyncio.create_task(self._execute_phase(project, phase, plan_id, base_branch, dependencies_merged=all(dep in completed_ids for dep in phase.depends_on)))
+                try:
+                    row = await self._phase_task
+                finally:
+                    self._phase_task = None
                 summary_rows.append(row)
+                if row["status"] == "PAUSED":
+                    stopped_emitted = True
+                    break
 
                 if row["status"] in ("COMPLETED", "MERGED"):
                     if self.vcs.find_merged_pr(project.repo, phase.branch):
@@ -566,6 +602,9 @@ class EngineStateMachine:
             set_keep_awake(False)
             lock.release()
             self._is_running = False
+            self._loop = None
+            reset_runner_stop(self._engine_thread_id)
+            self._engine_thread_id = None
             if not stopped_emitted:
                 self.events.emit(Event(
                     kind="run.finished",
@@ -697,6 +736,23 @@ class EngineStateMachine:
                     pipeline_contract=pipeline_contract,
                     lease_token=lease_token,
                 )
+        except asyncio.CancelledError:
+            if not self._pause_requested:
+                raise
+            reset_runner_stop(threading.get_ident())
+            try:
+                self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: checkpoint {phase.id} owner pause")
+            except Exception:
+                logger.exception("Pause checkpoint failed for %s", phase.id)
+            current = self.store.get_task(task_id)
+            if current and current["status"] != "BLOCKED":
+                self._safe_task_transition(task_id, "BLOCKED", idempotency_key=f"owner-pause:{task_id}:{time.time_ns()}", reason="owner_pause", lease_token=lease_token,
+                                           updates={"blocked_from_status": current["status"], "block_reason": "owner_pause",
+                                                    "block_detail": str((self.store.get_phase(phase.id) or {}).get("status") or "")})
+            self._pause_reason = "owner_pause"
+            self.store.update_phase(phase.id, status="paused")
+            self.events.emit(Event(kind="run.paused", plain_text="The run was paused by the owner.", phase_id=phase.id))
+            return {"phase_id": phase.id, "title": phase.title, "runner": active_runner_name, "status": "PAUSED", "detail": "owner_pause"}
         finally:
             self.task_orchestrator.release_lease(task_id, lease_token)
 
@@ -938,13 +994,21 @@ class EngineStateMachine:
                     phase.id, active_runner_name, min(phase.timeout_minutes, int(self.store.get_setting("guard.runnerTimeoutMinutes", "90") or "90")) * 60
                 )
                 attempt_t0 = active_time()
-                res = await runner_obj.run(
-                    instruction,
-                    wt_dir,
-                    model=choice.model or None,
-                    effort=choice.effort,
-                    timeout_seconds=inv_timeout,
-                )
+                try:
+                    res = await runner_obj.run(
+                        instruction,
+                        wt_dir,
+                        model=choice.model or None,
+                        effort=choice.effort,
+                        timeout_seconds=inv_timeout,
+                    )
+                    if self._pause_requested:
+                        raise asyncio.CancelledError
+                except asyncio.CancelledError:
+                    if self._pause_requested:
+                        self.store.increment_task_counter(task_id, "attempt_count", -1)
+                        self.store.update_phase(phase.id, attempt=max(0, implement_attempts - 1))
+                    raise
                 attempt_wall_s = round(max(0.01, active_time() - attempt_t0), 3)
 
                 if phase_clock.jumped():
