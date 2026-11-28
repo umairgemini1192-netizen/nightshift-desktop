@@ -1180,3 +1180,88 @@ async def test_pause_while_implementing_does_not_count_attempt(tmp_path, monkeyp
     assert (await pending)["status"] == "PAUSED"
     assert store.get_task(task["id"])["attempt_count"] == 0
     store.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_pr", [False, True])
+async def test_owner_resume_reuses_checkpoint_and_adopts_pr(tmp_path, monkeypatch, after_pr):
+    from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+    from nightshift.engine.planner import PhaseDefinition
+    from nightshift.engine.vcs import FakeGitGh
+
+    class Lock:
+        def __init__(self, project_id):
+            pass
+
+        def acquire(self):
+            return True
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr("nightshift.engine.state_machine.SingleInstanceLock", Lock)
+    store, task = _make_store_with_task(tmp_path, task_id="resume")
+    vcs = FakeGitGh()
+    quota = QuotaLedger(store)
+    from nightshift.engine.logins import LoginCheckResult, LoginHealthChecker
+    logins = LoginHealthChecker(store=store, quota_ledger=quota)
+    monkeypatch.setattr(logins, "check_tool", lambda tool, **kwargs: LoginCheckResult(tool=tool, state="Ready", detail="stub"))
+    entered = asyncio.Event()
+    calls = []
+    watched = []
+
+    class Runner(FakeRunner):
+        async def run(self, prompt, workdir, **kwargs):
+            calls.append((workdir, vcs.branches["feat/resume"]))
+            if len(calls) == 1 and not after_pr:
+                entered.set()
+                await asyncio.Event().wait()
+            vcs.add_pr("feat/resume", number=42)
+            return await super().run(prompt, workdir, **kwargs)
+
+    engine = EngineStateMachine(store=store, event_bus=EventBus(store), quota_ledger=quota,
+                                vcs=vcs, runners={"agy": Runner("agy")}, login_checker=logins)
+    engine.scheduler.is_engine_available = lambda *args: True
+    monkeypatch.setattr(engine, "pre_flight_checks", lambda project: (True, "OK"))
+    monkeypatch.setattr("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "worktrees")
+    project = ProjectConfig(id="proj-1", name="NightShift", repo="owner/repo", local_path=tmp_path, output_dir=tmp_path)
+    phase = PhaseDefinition(id="p8f", title="Resume", branch="feat/resume", prompt="Work", auto_merge=False)
+
+    class Watched(Exception):
+        pass
+
+    async def watch(**kwargs):
+        watched.append(kwargs["pr_number"])
+        if after_pr and len(watched) == 1:
+            entered.set()
+            await asyncio.Event().wait()
+        raise Watched()
+
+    monkeypatch.setattr(engine.ci_pipeline, "watch_and_heal", watch)
+    first = asyncio.create_task(engine.execute_plan(project, [phase], plan_id="plan-1"))
+    await asyncio.wait_for(entered.wait(), 5)
+    engine.request_pause()
+    assert (await first)[0]["status"] == "PAUSED"
+    saved = store.get_task(task["id"])
+    assert saved["block_reason"] == "owner_pause"
+    assert saved["attempt_count"] == (1 if after_pr else 0)
+    checkpoint = vcs.branches["feat/resume"]
+    worktree = vcs.worktrees["feat/resume"]
+
+    # A fresh engine models restarting the application; persisted pause is enough.
+    engine2 = EngineStateMachine(store=store, event_bus=EventBus(store), quota_ledger=quota,
+                                 vcs=vcs, runners={"agy": Runner("agy")}, login_checker=logins)
+    engine2.scheduler.is_engine_available = lambda *args: True
+    monkeypatch.setattr(engine2, "pre_flight_checks", lambda project: (True, "OK"))
+    monkeypatch.setattr(engine2.ci_pipeline, "watch_and_heal", watch)
+    with pytest.raises(Watched):
+        await engine2.execute_plan(project, [phase], plan_id="plan-1")
+    assert vcs.worktrees["feat/resume"] == worktree
+    assert len(calls) == (1 if after_pr else 2)
+    if not after_pr:
+        assert calls[-1] == (worktree, checkpoint)
+    assert watched[-1] == 42
+    assert len(vcs.prs) == 1
+    resumed = store.get_task(task["id"])
+    assert resumed["attempt_count"] == 1
+    assert resumed["block_reason"] == ""
+    store.close()

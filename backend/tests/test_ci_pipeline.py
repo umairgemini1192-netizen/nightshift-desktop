@@ -312,6 +312,8 @@ def test_worktree_exclusions_use_common_git_directory(monkeypatch, tmp_path: Pat
     common = tmp_path / "common"
     worktree = tmp_path / "worktree"
     def run(cmd, **kwargs):
+        if cmd[:3] == ["git", "show-ref", "--verify"]:
+            return 1, "", "", False
         if cmd == ["git", "rev-parse", "--git-common-dir"]:
             return 0, str(common), "", False
         return 0, "", "", False
@@ -418,4 +420,35 @@ def test_resume_reconciles_remote_and_preserves_dirty_work(tmp_path: Path) -> No
     vcs.prepare_worktree(repo, worktree, "feat/test")
     assert (worktree / "unfinished.txt").read_text() == "unfinished"
     assert (worktree / "remote.txt").read_text() == "remote"
-    assert vcs.local_head_sha(worktree) == vcs.remote_branch_sha(repo, "feat/test")
+    assert vcs.local_head_sha(worktree) == vcs.remote_branch_sha(repo, "feat/test")
+
+
+def test_worktree_reuses_unpushed_local_checkpoint(tmp_path: Path) -> None:
+    import subprocess
+    from nightshift.engine.vcs import SubprocessGitGh
+
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "remote", "add", "origin", str(remote))
+    (repo / "base.txt").write_text("base")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "base")
+    git(repo, "push", "origin", "main")
+    git(repo, "checkout", "-b", "feat/checkpoint")
+    (repo / "checkpoint.txt").write_text("work")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "checkpoint")
+    checkpoint = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "main")
+    worktree = tmp_path / "worktree"
+    SubprocessGitGh().prepare_worktree(repo, worktree, "feat/checkpoint")
+    assert git(worktree, "rev-parse", "HEAD") == checkpoint
+    assert (worktree / "checkpoint.txt").read_text() == "work"

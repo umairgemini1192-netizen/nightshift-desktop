@@ -649,3 +649,24 @@ def test_stop_runner_process_terminates_process_tree(tmp_path):
             stop_runner_process(worker.ident)
             worker.join(5)
         reset_runner_stop(worker.ident)
+
+
+def test_resume_starts_selected_plan(tmp_path):
+    store = Store(tmp_path / "resume.db")
+    store.migrate()
+    store.create_project("p", "Project", "owner/repo", str(tmp_path))
+    store.create_plan("plan", "p", "Plan")
+    store.upsert_phase("phase", "plan", "Phase", "feat/phase", status="paused")
+    calls = []
+
+    class Engine:
+        is_running = False
+
+        async def execute_plan(self, project, phases, *, plan_id):
+            calls.append((project.id, plan_id, phases[0].id))
+
+    bridge = BridgeAPI(store, EventBus(), ModuleRegistry(), Engine())
+    assert bridge.call("engine.resume", {"projectId": "p"})["data"]["started"]
+    bridge._run_thread.join(5)
+    assert calls == [("p", "plan", "phase")]
+    store.close()
