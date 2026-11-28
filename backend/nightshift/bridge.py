@@ -113,16 +113,19 @@ class BridgeAPI:
     def shutdown(self) -> None:
         self._shutdown.set()
         if self._run_thread and self._run_thread.is_alive():
-            self._run_thread.join(timeout=2)
+            if self._engine and getattr(self._engine, "is_running", False):
+                self._engine.request_pause()
+            self._run_thread.join()
 
-    def _wait_for_restart(self, project_id: str) -> bool:
+    def _wait_for_restart(self, project_id: str, store: Store | None = None) -> bool:
         """Wait for transient pauses and the daily crash limit without consuming retries."""
+        store = store or self._store
         waited_for_pause = False
         while not self._shutdown.is_set():
-            tasks = self._store.list_tasks(status="BLOCKED", project_id=project_id)
+            tasks = store.list_tasks(status="BLOCKED", project_id=project_id)
             reasons = {task.get("block_reason") for task in tasks}
             if reasons & {"owner_pause", "asleep"}:
-                self._store.set_setting("restart.active", "")
+                store.set_setting("restart.active", "")
                 return False
             if reasons & {"daily_ci_guard", "quota_cooldown", "internet_down"}:
                 waited_for_pause = True
@@ -132,14 +135,14 @@ class BridgeAPI:
                 return True
             today = datetime.now().date().isoformat()
             try:
-                counts = json.loads(self._store.get_setting("restart.count", "{}") or "{}")
+                counts = json.loads(store.get_setting("restart.count", "{}") or "{}")
                 count = int(counts.get("count", 0)) if counts.get("date") == today else 0
             except (ValueError, TypeError, AttributeError):
                 count = 0
             if count >= 3:
                 self._shutdown.wait(30)
                 continue
-            self._store.set_setting("restart.count", json.dumps({"date": today, "count": count + 1}))
+            store.set_setting("restart.count", json.dumps({"date": today, "count": count + 1}))
             return True
         return False
 
@@ -502,24 +505,27 @@ class BridgeAPI:
                 self._store.set_setting("restart.active", json.dumps({"projectId": project_id, "planId": plan["id"]}))
 
                 def run() -> None:
-                    automatic = bool(payload.get("_automatic"))
-                    while not self._shutdown.is_set():
-                        if automatic and not self._wait_for_restart(project_id):
+                    # The supervisor owns its connection, so closing the UI store cannot
+                    # race a background recovery write on the same SQLite connection.
+                    with Store(self._store.db_path) as recovery_store:
+                        automatic = bool(payload.get("_automatic"))
+                        while not self._shutdown.is_set():
+                            if automatic and not self._wait_for_restart(project_id, recovery_store):
+                                return
+                            try:
+                                asyncio.run(self._engine.execute_plan(config, phases, plan_id=plan["id"]))
+                            except Exception:
+                                logger.exception("Plan execution failed; scheduling recovery")
+                                self._events.emit(Event(kind="run.failed", plain_text="The run stopped unexpectedly. Night-Shift will try to continue it.", level="error"))
+                                automatic = True
+                                continue
+                            reasons = {task.get("block_reason") for task in recovery_store.list_tasks(status="BLOCKED", project_id=project_id)}
+                            if reasons & {"daily_ci_guard", "quota_cooldown", "internet_down"}:
+                                automatic = True
+                                continue
+                            if not self._shutdown.is_set():
+                                recovery_store.set_setting("restart.active", "")
                             return
-                        try:
-                            asyncio.run(self._engine.execute_plan(config, phases, plan_id=plan["id"]))
-                        except Exception:
-                            logger.exception("Plan execution failed; scheduling recovery")
-                            self._events.emit(Event(kind="run.failed", plain_text="The run stopped unexpectedly. Night-Shift will try to continue it.", level="error"))
-                            automatic = True
-                            continue
-                        reasons = {task.get("block_reason") for task in self._store.list_tasks(status="BLOCKED", project_id=project_id)}
-                        if reasons & {"daily_ci_guard", "quota_cooldown", "internet_down"}:
-                            automatic = True
-                            continue
-                        if not self._shutdown.is_set():
-                            self._store.set_setting("restart.active", "")
-                        return
 
                 self._run_thread = threading.Thread(target=run, daemon=True, name="NightShiftPlan")
                 self._run_thread.start()
