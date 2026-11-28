@@ -23,3 +23,21 @@ def test_live_deck_uses_current_run_events_and_full_progress(tmp_path):
         assert deck["progress"] == {"done": 0, "total": 6}
         assert [p["phase_id"] for p in deck["skipped"]] == ["old"]
         assert len(deck["next"]) == 3
+
+
+def test_deck_reports_recorded_starts_and_first_run_learning(tmp_path):
+    with Store(tmp_path / "timing.db") as store:
+        store.migrate()
+        store.create_project("p", "Project", "owner/repo", str(tmp_path))
+        store.create_plan("plan", "p", "Plan")
+        store.upsert_phase("phase", "plan", "Phase", "feat/phase", status="implementing")
+        bus = EventBus(store)
+        bus.emit(Event(kind="run.started", plain_text="Started run for Project (project p)."))
+        bus.emit(Event(kind="phase.started", phase_id="phase", plain_text="Started"))
+        bus.emit(Event(kind="phase.implementing", phase_id="phase", plain_text="Implementing"))
+        deck = generate_deck_data(store, "p")
+        assert deck["now"]["phase_started_at"]
+        assert deck["now"]["stage_started_at"]
+        assert deck["now"]["learning_eta"] is True
+        store.record_duration("implement", "agy", 60)
+        assert generate_deck_data(store, "p")["now"]["learning_eta"] is False

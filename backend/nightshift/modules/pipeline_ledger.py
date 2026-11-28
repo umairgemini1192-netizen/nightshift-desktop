@@ -165,6 +165,10 @@ class PipelineLedgerService:
                 for a in attempts
             ]
 
+            transitions = self._store.list_task_transitions(tid)
+            stage_start = next((tr["created_at"] for tr in reversed(transitions)
+                                if tr["to_status"] == t["status"]), None)
+
             task_payload = {
                 "id": tid,
                 "phaseId": str(t["phase_id"]),
@@ -179,6 +183,7 @@ class PipelineLedgerService:
                 "reviewerProvider": reviewer_provider,
                 "maturity": overall_maturity,
                 "stages": _build_stage_segments(t, attempts),
+                "stageStartedAt": stage_start,
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
                 "ciMinutesEstimate": ci_minutes,

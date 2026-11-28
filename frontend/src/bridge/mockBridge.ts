@@ -1133,6 +1133,7 @@ export class MockBridge implements Bridge {
               title: "Triage role on small_job_ladder & economics ledger",
               branch: "feat/p8f-triage-economics-routing",
               status: "REVIEWING",
+              stageStartedAt: new Date(Date.now() - 125000).toISOString(),
               riskClass: "business_logic",
               prNumber: 32,
               headSha: "8c2f41a9e0b1",

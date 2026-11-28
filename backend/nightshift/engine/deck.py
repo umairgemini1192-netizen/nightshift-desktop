@@ -282,6 +282,18 @@ def generate_deck_data(
     active_risk_class = str(active_task.get("risk_class") or "") if active_task else None
     active_pipeline_stage = str(active_task.get("status") or "") if active_task else None
 
+    phase_events = [e for e in run_events if active and e.get("phase_id") == active["id"]]
+    phase_start = next((e.get("ts") for e in reversed(phase_events) if e["kind"] == "phase.started"), None)
+    stage_kinds = {"preparing_worktree": "phase.started", "implementing": "phase.implementing",
+                   "watching_ci": "phase.resumed", "merging": "phase.merging"}
+    stage_kind = stage_kinds.get(str(active.get("status") or "")) if active else None
+    stage_start = next((e.get("ts") for e in reversed(phase_events) if e["kind"] == stage_kind), None)
+
+    if active_task and active and active_task.get("phase_id") == active["id"]:
+        transitions = store.list_task_transitions(str(active_task["id"]))
+        stage_start = next((tr["created_at"] for tr in reversed(transitions)
+                            if tr["to_status"] == active_task["status"]), stage_start)
+
     # 5. One-line plain English headline
     if needs_you:
         headline = f"{len(needs_you)} phase(s) need your attention · {len(done_tonight)} completed tonight"
@@ -316,6 +328,9 @@ def generate_deck_data(
             "eta": eta_formatted,
             "risk_class": active_risk_class,
             "pipeline_stage": active_pipeline_stage,
+            "phase_started_at": phase_start,
+            "stage_started_at": stage_start,
+            "learning_eta": bool(active and not store.get_durations()),
         },
         "next": upcoming[:3],
         "usage_tonight": engine_usage,

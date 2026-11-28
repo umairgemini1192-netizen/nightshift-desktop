@@ -3,6 +3,7 @@ import type { AppSnapshot, LoginCheckItem, ScenarioName } from "./types";
 export const SCENARIO_NAMES: readonly ScenarioName[] = [
   "idle",
   "running",
+  "first-run-live",
   "failure",
   "empty",
   "gemini-logged-out",
@@ -27,7 +28,7 @@ const DEFAULT_READY_LOGINS: Record<string, LoginCheckItem> = {
   claude: { tool: "claude", state: "Ready", detail: "Claude Code ready" },
 };
 
-export const SCENARIO_FIXTURES: Record<ScenarioName, AppSnapshot> = {
+export const SCENARIO_FIXTURES = {
   idle: {
     scenario: "idle",
     runState: "idle",
@@ -144,6 +145,8 @@ export const SCENARIO_FIXTURES: Record<ScenarioName, AppSnapshot> = {
       skipped: [{ phase_id: "prior", title: "Previously merged phase", status: "merged" }],
       progress: { done: 2, total: 5 },
       now: {
+        phase_started_at: new Date(Date.now() - 240000).toISOString(),
+        stage_started_at: new Date(Date.now() - 125000).toISOString(),
         phase: "Phase 3: Core shell and design tokens",
         step: "Antigravity is writing implementation code",
         engine: "Antigravity (medium effort)",
@@ -793,7 +796,15 @@ export const SCENARIO_FIXTURES: Record<ScenarioName, AppSnapshot> = {
     stopArmed: false,
     logins: structuredClone(DEFAULT_READY_LOGINS),
   },
-};
+} as unknown as Record<ScenarioName, AppSnapshot>;
+
+SCENARIO_FIXTURES["first-run-live"] = structuredClone(SCENARIO_FIXTURES.running);
+SCENARIO_FIXTURES["first-run-live"].scenario = "first-run-live";
+SCENARIO_FIXTURES["first-run-live"].etaEstimate = null;
+const firstRunDeck = SCENARIO_FIXTURES["first-run-live"].deck!;
+firstRunDeck.now.learning_eta = true;
+firstRunDeck.now.eta = null;
+firstRunDeck.token_savings_tonight = { totalTokensSaved: 0, estimateLabel: "0 tokens saved (estimate)", perTool: [], warnings: [], isEstimate: true };
 
 export function parseScenarioParam(search: string): ScenarioName {
   const params = new URLSearchParams(search);

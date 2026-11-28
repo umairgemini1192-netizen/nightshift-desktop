@@ -50,6 +50,9 @@ export function TokenOptimizerSettingsCard() {
 
   useEffect(() => {
     void loadState();
+    if (window.location.hash === "#token-optimizer-settings-card") {
+      document.getElementById("token-optimizer-settings-card")?.scrollIntoView();
+    }
   }, [loadState]);
 
   const handleToggle = async (tool: TokenOptimizerToolItem, nextEnabled: boolean) => {

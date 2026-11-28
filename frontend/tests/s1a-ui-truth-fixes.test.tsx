@@ -142,7 +142,7 @@ describe("S1a UI truth & resilience fixes", () => {
     expect(screen.queryByText(/\$0\.90/)).not.toBeInTheDocument();
 
     render(
-      <TokenSavingsCard
+      <MemoryRouter><TokenSavingsCard
         savings={{
           totalTokensSaved: 0,
           estimateLabel: "~0 tokens saved tonight (estimate)",
@@ -150,7 +150,7 @@ describe("S1a UI truth & resilience fixes", () => {
           warnings: [],
           isEstimate: true,
         }}
-      />,
+      /></MemoryRouter>,
     );
     expect(screen.getAllByText("No data yet").length).toBeGreaterThanOrEqual(3);
   });

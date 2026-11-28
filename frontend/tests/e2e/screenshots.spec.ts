@@ -29,6 +29,7 @@ const PLAN_STUDIO_SCENARIOS = [
 const MISSION_CONTROL_SCENARIOS = [
   "idle",
   "running",
+  "first-run-live",
   "failure",
   "empty",
   "gemini-logged-out",
@@ -67,6 +68,13 @@ for (const scenario of MISSION_CONTROL_SCENARIOS) {
           await expect(page.getByRole("progressbar", { name: "Overall progress" })).toHaveAttribute("aria-valuenow", "40");
         }
 
+        if (scenario === "first-run-live") {
+          await expect(page.getByText("Learning - first run")).toBeVisible();
+          await expect(page.getByText(/Phase elapsed:/)).toBeVisible();
+          await expect(page.getByText(/Stage elapsed:/).first()).toBeVisible();
+          await expect(page.getByRole("heading", { name: "Active Pipeline" })).toBeVisible();
+          await expect(page.getByText(/Optimizer tools are off/)).toBeVisible();
+        }
         await page.evaluate((th) => {
           localStorage.setItem("nightshift.theme", th);
           document.documentElement.dataset.theme = th;

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../src/app/store";
+import { SCENARIO_FIXTURES } from "../src/bridge/fixtures";
 import { MockBridge } from "../src/bridge/mockBridge";
 import MissionControlPage from "../src/modules/mission-control/Page";
 import PipelineLedgerPage from "../src/modules/pipeline-ledger/Page";
@@ -138,4 +139,18 @@ describe("Pipeline Ledger & Scores module (Phase 8f)", () => {
     expect(screen.getByRole("button", { name: /Retry/i })).toBeInTheDocument();
     errRun.unmount();
   });
+});
+
+
+it("shows the active pipeline and advances recorded elapsed times", async () => {
+  const bridge = new MockBridge("first-run-live");
+  useAppStore.setState({ bridge, snapshot: structuredClone(SCENARIO_FIXTURES["first-run-live"]), toasts: [] });
+  render(<MemoryRouter><MissionControlPage /></MemoryRouter>);
+  expect(await screen.findByRole("heading", { name: "Active Pipeline" })).toBeInTheDocument();
+  expect(screen.getByText("Learning - first run")).toBeInTheDocument();
+  expect(screen.getByText(/Independent reviewer: openai/)).toBeInTheDocument();
+  expect(screen.getByRole("progressbar", { name: /9-stage pipeline/ })).toBeInTheDocument();
+  const phase = screen.getByText(/Phase elapsed:/);
+  const before = phase.textContent;
+  await waitFor(() => expect(phase.textContent).not.toBe(before), { timeout: 3000 });
 });
