@@ -15,7 +15,7 @@ export type ScenarioName =
   | "council-final-ready"
   | "council-substitution";
 
-export type AppRunState = "idle" | "running" | "waiting" | "cooling" | "failed" | "done";
+export type AppRunState = "idle" | "running" | "paused" | "waiting" | "cooling" | "failed" | "done";
 
 export interface ProjectSummary {
   id: string;
@@ -131,6 +131,7 @@ export interface LoginCheckItem {
 export interface AppSnapshot {
   scenario: ScenarioName;
   runState: AppRunState;
+  pauseReason?: string | null;
   headline: string;
   activeProjectId: string | null;
   projects: ProjectSummary[];

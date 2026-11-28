@@ -134,11 +134,12 @@ def test_tray_controller_menu_actions_and_lifecycle() -> None:
     armed = {"value": False}
 
     class FakeMenuItem:
-        def __init__(self, text, action, default=False, checked=None):
+        def __init__(self, text, action, default=False, checked=None, enabled=None):
             self.text = text
             self.action = action
             self.default = default
             self.checked = checked
+            self.enabled = enabled
 
     class FakeMenu:
         def __init__(self, *items):
@@ -163,6 +164,10 @@ def test_tray_controller_menu_actions_and_lifecycle() -> None:
 
     tray = TrayController(
         on_open=lambda: actions.append("open"),
+        on_pause=lambda: actions.append("pause"),
+        on_resume=lambda: actions.append("resume"),
+        can_pause=lambda: True,
+        can_resume=lambda: False,
         on_stop_after_phase=lambda: (armed.__setitem__("value", not armed["value"]), actions.append("stop")),
         on_quit=lambda: actions.append("quit"),
         is_stop_armed=lambda: armed["value"],
@@ -176,16 +181,20 @@ def test_tray_controller_menu_actions_and_lifecycle() -> None:
     assert tray._icon.detached is True
 
     items = tray._icon.menu.items
-    assert [i.text for i in items] == ["Open", "Stop after current phase", "Quit"]
+    assert [i.text for i in items] == ["Open", "Stop after current phase", "Pause now", "Resume", "Quit"]
     assert items[0].default is True
 
     items[0].action(tray._icon, items[0])
     assert items[1].checked(items[1]) is False
     items[1].action(tray._icon, items[1])
     assert items[1].checked(items[1]) is True
+    assert items[2].enabled(items[2]) is True
+    assert items[3].enabled(items[3]) is False
     items[2].action(tray._icon, items[2])
+    items[3].action(tray._icon, items[3])
+    items[4].action(tray._icon, items[4])
 
-    assert actions == ["open", "stop", "quit"]
+    assert actions == ["open", "stop", "pause", "resume", "quit"]
     assert tray.running is False
 
 

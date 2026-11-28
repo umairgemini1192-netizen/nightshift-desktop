@@ -57,10 +57,18 @@ class TrayController:
         on_stop_after_phase: Callable[[], None],
         on_quit: Callable[[], None],
         is_stop_armed: Callable[[], bool] | None = None,
+        on_pause: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
+        can_pause: Callable[[], bool] | None = None,
+        can_resume: Callable[[], bool] | None = None,
         icon_path: Path | None = None,
         pystray_module: Any | None = None,
         image_factory: Callable[[], Any] | None = None,
     ) -> None:
+        self._on_pause = on_pause or (lambda: None)
+        self._on_resume = on_resume or (lambda: None)
+        self._can_pause = can_pause or (lambda: False)
+        self._can_resume = can_resume or (lambda: False)
         self._on_open = on_open
         self._on_stop_after_phase = on_stop_after_phase
         self._on_quit = on_quit
@@ -96,6 +104,8 @@ class TrayController:
                 self._handle_stop_after_phase,
                 checked=lambda _item: bool(self._is_stop_armed()),
             ),
+            item_cls("Pause now", lambda *_: self._on_pause(), enabled=lambda _item: self._can_pause()),
+            item_cls("Resume", lambda *_: self._on_resume(), enabled=lambda _item: self._can_resume()),
             item_cls("Quit", self._handle_quit),
         )
 

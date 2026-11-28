@@ -333,14 +333,22 @@ export class MockBridge implements Bridge {
         return {
           running: this.snapshot.runState === "running",
           runState: this.snapshot.runState,
+          pauseReason: this.snapshot.pauseReason,
           stopArmed: this.stopArmed,
           deck: this.snapshot.deck,
         } as T;
 
+      case "engine.pause":
+        this.snapshot = { ...this.snapshot, runState: "paused", pauseReason: "owner_pause" };
+        this.emit("app.snapshot", structuredClone(this.snapshot));
+        return { requested: true } as T;
+
+      case "engine.resume":
       case "engine.start":
         this.snapshot = {
           ...this.snapshot,
           runState: "running",
+          pauseReason: null,
           headline: "All good - Night-Shift overnight run started.",
         };
         this.emit("app.snapshot", structuredClone(this.snapshot));

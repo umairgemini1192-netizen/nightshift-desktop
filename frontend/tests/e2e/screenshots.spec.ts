@@ -661,3 +661,16 @@ for (const vp of VIEWPORTS) {
     });
   }
 }
+
+
+test("mission control pause and resume screenshots", async ({ page }) => {
+  await page.goto("/?scenario=running", { waitUntil: "networkidle" });
+  await page.getByRole("button", { name: "Pause now" }).click();
+  await expect(page.getByText("You paused the run. Resume when you are ready.")).toBeVisible();
+  await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "mission-control-paused.png"), fullPage: true });
+  const violations = (await new AxeBuilder({ page }).analyze()).violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+  expect(violations).toEqual([]);
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Pause now" })).toBeVisible();
+  await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "mission-control-resumed.png"), fullPage: true });
+});

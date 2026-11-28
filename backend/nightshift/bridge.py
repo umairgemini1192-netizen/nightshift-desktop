@@ -412,8 +412,12 @@ class BridgeAPI:
             pause_reason = getattr(self._engine, "pause_reason", None)
             if not is_running and not pause_reason:
                 paused_tasks = self._store.list_tasks(status="BLOCKED", project_id=project_id)
-                if any(task.get("block_reason") == "owner_pause" for task in paused_tasks):
-                    pause_reason = "owner_pause"
+                pause_reason = next((task.get("block_reason") for task in paused_tasks if task.get("block_reason") in {"owner_pause", "daily_ci_guard", "quota_cooldown", "internet_down", "asleep"}), None)
+                if not pause_reason:
+                    plans = self._store.list_plans(project_id)
+                    phases = self._store.list_phases(plans[0]["id"]) if plans else []
+                    if any(phase.get("status") == "paused" for phase in phases):
+                        pause_reason = "owner_pause"
             run_state = "paused" if pause_reason else ("running" if is_running else ("failed" if deck.get("needs_you") else "idle"))
             return {
                 "ok": True,
@@ -1508,12 +1512,19 @@ class BridgeAPI:
             stop_armed = bool(getattr(self._engine, "stop_requested", self._stop_armed))
             parked = self._store.list_parked(project_id=active_project_id) if active_project_id else []
 
-            run_state = "running" if is_running else ("failed" if deck.get("needs_you") else "idle")
+            pause_reason = getattr(self._engine, "pause_reason", None)
+            if not is_running and not pause_reason and active_project_id:
+                tasks = self._store.list_tasks(status="BLOCKED", project_id=active_project_id)
+                pause_reason = next((t.get("block_reason") for t in tasks if t.get("block_reason") in {"owner_pause", "daily_ci_guard", "quota_cooldown", "internet_down", "asleep"}), None)
+            run_state = "paused" if pause_reason else ("running" if is_running else ("failed" if deck.get("needs_you") else "idle"))
             scenario = "empty" if not projects else ("running" if is_running else ("failure" if parked else "idle"))
 
             project_plans = self._store.list_plans(active_project_id) if active_project_id else []
             selected_plan = project_plans[0] if project_plans else None
             phases = self._store.list_phases(selected_plan["id"]) if selected_plan else []
+            if not is_running and not pause_reason and any(ph.get("status") == "paused" for ph in phases):
+                pause_reason = "owner_pause"
+                run_state = "paused"
             done_count = len([ph for ph in phases if ph.get("status") in ("merged", "completed")])
 
             badges = {
@@ -1536,6 +1547,7 @@ class BridgeAPI:
                 "data": {
                     "scenario": scenario,
                     "runState": run_state,
+                    "pauseReason": pause_reason,
                     "headline": deck.get("headline", "Night-Shift is ready"),
                     "activeProjectId": active_project_id or None,
                     "projects": [{"id": p["id"], "name": p.get("name", p["id"]), "repo": p["repo"]} for p in projects],

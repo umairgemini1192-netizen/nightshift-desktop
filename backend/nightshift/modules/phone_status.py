@@ -35,6 +35,7 @@ SECRET_KEY = "phone_status.secret"
 
 URGENT_EVENTS = frozenset({
     "run.started",
+    "run.paused",
     "run.stopped",
     "run.completed",
     "run.finished",

@@ -24,6 +24,11 @@ const STATE_CONFIG: Record<
     toneClass: "bg-accent-primary-soft text-accent-primary border-border-glow ns-live-glow",
     pulse: true,
   },
+  paused: {
+    text: "Paused",
+    icon: "PauseCircle",
+    toneClass: "bg-surface-raised text-status-warning border-border-subtle",
+  },
   waiting: {
     text: "Waiting",
     icon: "Clock",
