@@ -574,6 +574,7 @@ class EngineStateMachine:
                 # 6. Execute single phase through state machine
                 if self._pause_requested:
                     self._pause_reason = "owner_pause"
+                    self.store.update_phase(phase.id, status="paused")
                     stopped_emitted = True
                     break
                 self._phase_task = asyncio.create_task(self._execute_phase(project, phase, plan_id, base_branch, dependencies_merged=all(dep in completed_ids for dep in phase.depends_on)))
@@ -607,7 +608,9 @@ class EngineStateMachine:
             self._loop = None
             reset_runner_stop(self._engine_thread_id)
             self._engine_thread_id = None
-            if not stopped_emitted:
+            if self._pause_reason:
+                self.events.emit(Event(kind="run.paused", plain_text="The run is paused.", payload={"project_id": project.id}))
+            elif not stopped_emitted:
                 self.events.emit(Event(
                     kind="run.finished",
                     plain_text=f"Finished run for {project.name}.",
@@ -758,7 +761,6 @@ class EngineStateMachine:
                                                     "block_detail": str((self.store.get_phase(phase.id) or {}).get("status") or "")})
             self._pause_reason = "owner_pause"
             self.store.update_phase(phase.id, status="paused")
-            self.events.emit(Event(kind="run.paused", plain_text="The run was paused by the owner.", phase_id=phase.id))
             return {"phase_id": phase.id, "title": phase.title, "runner": active_runner_name, "status": "PAUSED", "detail": "owner_pause"}
         finally:
             self.task_orchestrator.release_lease(task_id, lease_token)

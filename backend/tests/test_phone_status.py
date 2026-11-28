@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import pytest
+
 from nightshift.bridge import BridgeAPI
 from nightshift.engine.credentials import MemoryCredentialStore
 from nightshift.engine.phone_deck import build_phone_deck
@@ -445,3 +447,22 @@ def test_urgent_engine_events_trigger_phone_status_immediately(tmp_path) -> None
     assert sent_events[-1][0] == "good"
     assert sent_events[-1][1]["deck"]["project"] == "DriveLift"
     store.close()
+
+
+@pytest.mark.parametrize("reason", ["owner_pause", "daily_ci_guard", "quota_cooldown", "internet_down", "asleep"])
+def test_phone_deck_explains_pause_reasons(reason) -> None:
+    from nightshift.engine.phone_deck import PAUSE_MESSAGES
+
+    class PausedStore:
+        def get_project(self, project_id):
+            return {"name": "Project"}
+
+        def list_plans(self, project_id):
+            return []
+
+        def list_tasks(self, **kwargs):
+            return [{"block_reason": reason}]
+
+    deck = build_phone_deck(PausedStore(), "project")
+    assert deck["state"] == "stopped"
+    assert deck["headline"] == PAUSE_MESSAGES[reason]

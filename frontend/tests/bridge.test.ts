@@ -239,3 +239,18 @@ describe("Bridge and MockBridge fixtures", () => {
     expect(mapEventToNotification({ kind: "phase.started" })).toBeNull();
   });
 });
+
+
+describe("pause and resume", () => {
+  it("updates the mock snapshot when paused and resumed", async () => {
+    const bridge = new MockBridge("running");
+    await bridge.call("engine.pause");
+    const paused = await bridge.call<AppSnapshot>("app.snapshot");
+    expect(paused.runState).toBe("paused");
+    expect(paused.pauseReason).toBe("owner_pause");
+    await bridge.call("engine.resume");
+    const resumed = await bridge.call<AppSnapshot>("app.snapshot");
+    expect(resumed.runState).toBe("running");
+    expect(resumed.pauseReason).toBeNull();
+  });
+});

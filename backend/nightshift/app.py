@@ -258,6 +258,10 @@ def main(argv: list[str] | None = None) -> int:
             on_stop_after_phase=on_stop_after_phase,
             on_quit=on_quit,
             is_stop_armed=lambda: bool(getattr(engine, "stop_requested", False)),
+            on_pause=lambda: bridge.call("engine.pause"),
+            on_resume=lambda: bridge.call("engine.resume"),
+            can_pause=lambda: bool(bridge.call("engine.status")["data"]["runState"] == "running"),
+            can_resume=lambda: bool(bridge.call("engine.status")["data"]["runState"] == "paused" and not getattr(engine, "is_running", False)),
         )
         tray.start()
 

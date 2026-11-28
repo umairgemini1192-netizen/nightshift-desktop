@@ -617,6 +617,9 @@ def test_pause_bridge_and_status(tmp_path):
     status = bridge.call("engine.status")["data"]
     assert status["runState"] == "paused"
     assert status["pauseReason"] == "owner_pause"
+    snapshot = bridge.call("app.snapshot")["data"]
+    assert snapshot["runState"] == "paused"
+    assert snapshot["pauseReason"] == "owner_pause"
     assert not bridge.call("engine.pause")["ok"]
     store.close()
 

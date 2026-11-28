@@ -22,6 +22,14 @@ import { useAppStore } from "../../app/store";
 import type { NeedAttentionItem } from "../../bridge/types";
 import { TokenSavingsCard } from "../token-optimizer/TokenSavingsCard";
 
+const PAUSE_MESSAGES: Record<string, string> = {
+  owner_pause: "You paused the run. Resume when you are ready.",
+  daily_ci_guard: "The daily CI limit was reached. The run is paused; check the limit before resuming.",
+  quota_cooldown: "The AI engines are cooling down after reaching their limits.",
+  internet_down: "The internet connection is down. Check the connection before resuming.",
+  asleep: "The computer went to sleep. Resume the run when it is ready.",
+};
+
 const TOOL_DISPLAY_NAMES: Record<string, string> = {
   git: "Git",
   gh: "GitHub CLI",
@@ -49,6 +57,7 @@ export default function MissionControlPage() {
   const [pendingApproval, setPendingApproval] = useState<NeedAttentionItem | null>(null);
   const [pendingRollback, setPendingRollback] = useState<NeedAttentionItem | null>(null);
   const [governanceBusy, setGovernanceBusy] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -159,6 +168,20 @@ export default function MissionControlPage() {
     ([name, item]) => ["agy", "gemini", "codex", "claude"].includes(name) && item.state === "Ready",
   );
   const canStartAnyway = readyImplementers.length > 0;
+
+  const handlePauseResume = async () => {
+    const paused = snapshot.runState === "paused";
+    setPauseBusy(true);
+    try {
+      await bridge.call(paused ? "engine.resume" : "engine.pause", { projectId: snapshot.activeProjectId });
+      pushToast({ title: paused ? "Resuming run" : "Pause requested", description: paused ? "Night-Shift is resuming the run." : "Night-Shift is saving its place before pausing.", tone: "info" });
+      await refreshSnapshot();
+    } catch (err) {
+      pushToast({ title: paused ? "Could not resume" : "Could not pause", description: err instanceof Error ? err.message : String(err), tone: "danger" });
+    } finally {
+      setPauseBusy(false);
+    }
+  };
 
   // Handle Stop After Phase toggle
   const handleStopToggle = async () => {
@@ -568,11 +591,16 @@ export default function MissionControlPage() {
       {/* 1. Header with live status pill and Start run button */}
       <PageHeader
         title="Mission Control"
-        description={snapshot.headline}
+        description={snapshot.runState === "paused" ? (PAUSE_MESSAGES[snapshot.pauseReason ?? ""] ?? "The run is paused. Check its status before resuming.") : snapshot.headline}
         action={
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <StatusPill state={snapshot.runState as StatusPillState} />
-            {snapshot.runState !== "running" && (
+            {(snapshot.runState === "running" || snapshot.runState === "paused") && (
+              <Button variant="secondary" size="sm" loading={pauseBusy} onClick={() => void handlePauseResume()}>
+                {snapshot.runState === "paused" ? "Resume" : "Pause now"}
+              </Button>
+            )}
+            {snapshot.runState !== "running" && snapshot.runState !== "paused" && (
               <Button
                 variant="primary"
                 size="sm"
