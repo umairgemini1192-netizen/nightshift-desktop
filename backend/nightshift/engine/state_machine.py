@@ -432,7 +432,7 @@ class EngineStateMachine:
 
             self.events.emit(Event(
                 kind="run.started",
-                plain_text=f"Started run for {project.name}.",
+                plain_text=f"Started run for {project.name} (project {project.id}).",
                 level="info",
                 payload={"project_id": project.id},
             ))
@@ -984,7 +984,7 @@ class EngineStateMachine:
 
                 self.events.emit(Event(
                     kind="runner.invoked",
-                    plain_text=f"Dispatching {phase.title} attempt {implement_attempts} to {active_runner_name} ({choice.reason}).",
+                    plain_text=f"Dispatching {phase.title} attempt {implement_attempts} to {active_runner_name} (model: {choice.model or 'default'}; {choice.reason}).",
                     phase_id=phase.id,
                 ))
 

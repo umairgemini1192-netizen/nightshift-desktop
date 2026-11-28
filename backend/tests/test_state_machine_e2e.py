@@ -124,6 +124,108 @@ async def test_full_multi_phase_execution_and_digest(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_live_deck_during_run_after_skipped_phase(tmp_path: Path) -> None:
+    db = tmp_path / "e2e.db"
+    output_dir = tmp_path / "dist"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with Store(db) as store:
+        store.migrate()
+        events = EventBus(store)
+        quota = QuotaLedger(store)
+        vcs = FakeGitGh()
+
+        # Phase 1 creates PR, CI passes, merges, releases
+        # Phase 2 depends on Phase 1, merges
+        # Phase 3 already merged -> skipped
+        def on_call(p: str, wd: Path, m: str | None, eff: str) -> None:
+            # Runner creates PR in fake VCS
+            if "p1" in str(wd):
+                from nightshift.engine.deck import generate_deck_data
+                deck = generate_deck_data(store, "proj_test")
+                assert deck["now"]["phase"] == "Shell Scaffold"
+                assert deck["now"]["step"] == "Shell Scaffold: Implementing"
+                assert deck["now"]["engine"].startswith("agy")
+                assert "estimate" in deck["now"]["eta"]
+                assert deck["progress"] == {"done": 0, "total": 2}
+                assert [p["phase_id"] for p in deck["skipped"]] == ["p3"]
+                assert deck["next"][0]["phase_id"] == "p2"
+                vcs.add_pr("feat/p1", number=201)
+            elif "p2" in str(wd):
+                vcs.add_pr("feat/p2", number=202)
+
+        runners = {
+            "agy": FakeRunner(name="agy", on_call=on_call),
+            "gemini": FakeRunner.success("gemini"),
+            "codex": FakeRunner.success("codex"),
+            "claude": FakeRunner.success("claude"),
+        }
+
+        # Mock pre-flight disk usage and branch protection
+        vcs.branch_protection["main"] = True
+        vcs.merged_prs["feat/p3"] = {"number": 203, "url": "https://github.com/test/repo/pull/203"}
+
+        project = ProjectConfig(
+            id="proj_test",
+            name="Test Desktop App",
+            repo="owner/test-app",
+            local_path=tmp_path / "repo",
+            output_dir=output_dir,
+            release_workflow="Desktop build",
+            artifact_glob="*.zip",
+            smoke_command="nightshift-desktop-selftest",
+        )
+        project.local_path.mkdir(parents=True, exist_ok=True)
+
+        phases = [
+            PhaseDefinition(id="p3", title="Already Merged", branch="feat/p3", prompt="Already done"),
+            PhaseDefinition(id="p1", title="Shell Scaffold", branch="feat/p1", prompt="Build shell", auto_merge=True, release_after_merge=True),
+            PhaseDefinition(id="p2", title="Engine Core", branch="feat/p2", prompt="Build engine", depends_on=["p1"], auto_merge=True),
+        ]
+
+        mock_login_runner = lambda cmd, to: (0, "Logged in to github.com\nOK", "", False)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=mock_login_runner)
+
+        from nightshift.engine.release import SmokeTestResult
+        engine = EngineStateMachine(
+            store=store,
+            event_bus=events,
+            quota_ledger=quota,
+            vcs=vcs,
+            runners=runners,
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=False),
+            smoke_runner=lambda cmd, art, tag, to: SmokeTestResult(passed=True, status="passed", detail="OK", command=cmd, verified_at="2026-11-28T00:00:00Z"),
+        )
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt_root"):
+            results = await engine.execute_plan(project, phases, plan_id="plan_1")
+
+        assert len(results) == 3
+        # p1 completed and released
+        assert results[1]["phase_id"] == "p1"
+        assert results[1]["status"] == "COMPLETED"
+        assert "Released" in results[1]["detail"]
+
+        # p2 completed and merged
+        assert results[2]["phase_id"] == "p2"
+        assert results[2]["status"] == "COMPLETED"
+        assert "Merged PR #202" in results[2]["detail"]
+
+        # p3 skipped
+        assert results[0]["phase_id"] == "p3"
+        assert results[0]["status"] == "SKIPPED"
+
+        # Check morning digest file produced
+        digest_file = output_dir / "MORNING_DIGEST.md"
+        assert digest_file.exists()
+        digest_text = digest_file.read_text(encoding="utf-8")
+        assert "Test Desktop App: Continuous Delivery Digest" in digest_text
+        assert "Shell Scaffold" in digest_text
+        assert "Engine Core" in digest_text
+
+
+@pytest.mark.asyncio
 async def test_stop_after_current_phase(tmp_path: Path) -> None:
     db = tmp_path / "stop.db"
     with Store(db) as store:

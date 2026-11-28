@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -81,6 +81,17 @@ describe("S1a UI truth & resilience fixes", () => {
     shouldCrash = false;
     await user.click(screen.getByRole("button", { name: "Reload" }));
     expect(screen.getByRole("heading", { name: "Recovered Page" })).toBeInTheDocument();
+  });
+
+  it("shows run progress and separately identifies already merged phases", () => {
+    const bridge = new MockBridge("running");
+    useAppStore.setState({ bridge, snapshot: SCENARIO_FIXTURES.running });
+    render(<MemoryRouter><MissionControlPage /></MemoryRouter>);
+    expect(screen.getByRole("progressbar", { name: "Overall progress" })).toHaveAttribute("aria-valuenow", "40");
+    expect(screen.getByText(/Already merged before this run: Previously merged phase/)).toBeInTheDocument();
+    const nowDoing = screen.getByText("Now doing").parentElement!;
+    expect(within(nowDoing).getByText("Antigravity is writing implementation code")).toBeInTheDocument();
+    expect(screen.getAllByText("Antigravity is writing implementation code").some((item) => item.closest("li"))).toBe(true);
   });
 
   it("shows explicit 'No data yet' empty state on Mission Control and TokenSavingsCard when no real data exists", async () => {

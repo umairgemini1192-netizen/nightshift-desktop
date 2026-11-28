@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from nightshift.engine.pipeline_economics import PipelineEconomics
+from nightshift.engine.phone_deck import ACTIVE_STATUSES
+from nightshift.engine.scheduler import Scheduler
+from nightshift.quota.ledger import QuotaLedger
+import re
 from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.store import Store
 
@@ -171,12 +175,48 @@ def generate_deck_data(
 
     # 2. Phases status for 'done_tonight' and 'next'
     all_phases = store.list_phases(project_id=project_id)
+    # Reconstruct this run from durable events after a refresh.
+    events = store.list_events(limit=-1)
+    marker = f"Started run for {proj_name} (project {project_id})."
+    legacy_marker = f"Started run for {proj_name}."
+    start = next((i for i in range(len(events) - 1, -1, -1)
+                  if events[i]["kind"] == "run.started" and events[i]["plain_text"] in (marker, legacy_marker)), None)
+    run_events = events[start + 1:] if start is not None else []
+    phase_ids = {str(p["id"]) for p in all_phases}
+    skipped_ids = {str(e["phase_id"]) for e in run_events
+                   if e["kind"] == "phase.skipped" and str(e.get("phase_id")) in phase_ids}
+    active = next((p for p in all_phases if p.get("status") in ACTIVE_STATUSES), None)
+    if active and current_phase_title is None:
+        current_phase_title = str(active.get("title") or active["id"])
+        stage = str(active.get("status") or "running")
+        stage_labels = {"preparing_worktree": "Preparing worktree", "running": "Implementing",
+                        "working": "Implementing", "implementing": "Implementing",
+                        "watching_ci": "Checking CI", "merging": "Merging",
+                        "verifying_build": "Checking the main build", "releasing": "Releasing"}
+        current_step = f"{current_phase_title}: {stage_labels.get(stage, stage.replace('_', ' ').capitalize())}"
+        invocation = next((e for e in reversed(run_events) if e.get("phase_id") == active["id"]
+                           and e["kind"] == "runner.invoked"), None)
+        runner = "agy"
+        if invocation and stage in ("running", "working", "implementing"):
+            match = re.search(r" attempt \d+ to (.+?) \(model: (.*?);", invocation["plain_text"])
+            if match:
+                runner, model = match.groups()
+                current_engine = f"{runner} ({model})" if model != "default" else runner
+            else:
+                steps = store.list_steps(active["id"])
+                current_engine = str(steps[-1].get("runner") or "") if steps else None
+                runner = current_engine or runner
+        remaining = sum(1 for p in all_phases if p.get("status") in ("pending", "queued"))
+        eta_formatted = Scheduler(store, QuotaLedger(store)).calculate_eta(remaining, "implement", runner).formatted
     done_tonight: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     upcoming: list[dict[str, Any]] = []
 
     for ph in all_phases:
         st = ph.get("status", "pending")
-        if st in ("merged", "completed"):
+        if str(ph["id"]) in skipped_ids:
+            skipped.append({"phase_id": ph["id"], "title": ph.get("title", ph["id"]), "status": st})
+        elif st in ("merged", "completed"):
             steps = store.list_steps(ph["id"])
             runners = list({s["runner"] for s in steps if s.get("runner")})
             done_tonight.append({
@@ -267,6 +307,8 @@ def generate_deck_data(
         "headline": headline,
         "needs_you": needs_you,
         "done_tonight": done_tonight,
+        "skipped": skipped,
+        "progress": {"done": len(done_tonight), "total": len(all_phases) - len(skipped)},
         "now": {
             "phase": current_phase_title,
             "step": current_step,

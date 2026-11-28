@@ -86,6 +86,8 @@ export interface DeckPayload {
   headline: string;
   needs_you: NeedAttentionItem[];
   done_tonight: DoneTonightItem[];
+  skipped?: UpcomingPhaseItem[];
+  progress?: { done: number; total: number };
   now: {
     phase?: string | null;
     step?: string | null;

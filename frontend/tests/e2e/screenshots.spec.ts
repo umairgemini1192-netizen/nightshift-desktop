@@ -62,6 +62,10 @@ for (const scenario of MISSION_CONTROL_SCENARIOS) {
 
         await page.goto(`/?scenario=${scenario}`, { waitUntil: "networkidle" });
         await page.locator("main h1").waitFor({ state: "visible" });
+        if (scenario === "running") {
+          await expect(page.getByText(/Already merged before this run: Previously merged phase/)).toBeVisible();
+          await expect(page.getByRole("progressbar", { name: "Overall progress" })).toHaveAttribute("aria-valuenow", "40");
+        }
 
         await page.evaluate((th) => {
           localStorage.setItem("nightshift.theme", th);
