@@ -404,7 +404,7 @@ def run_subprocess_with_timeout(
                             ):
                                 last_activity = now
                             sizes, cpu = new_sizes, new_cpu
-                            if now - last_scan >= 30:
+                            if now - last_scan >= min(30.0, max(idle_limit_seconds / 2, 1.0)):
                                 scan_started = time.time()
                                 if _worktree_changed(cwd, scan_since):
                                     last_activity = now
@@ -431,6 +431,8 @@ def run_subprocess_with_timeout(
                     pass
                 return 124, read_output(stdout_file).strip()[-2000:], f"Command timed out after {timeout_seconds}s", True
             except Exception as e:
+                if proc.poll() is None:
+                    _kill_process_tree(proc, job_handle)
                 return 1, "", str(e), False
             finally:
                 with _process_lock:

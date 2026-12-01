@@ -419,3 +419,31 @@ async def test_idle_hang_recorded_as_failure_not_quota(tmp_path, monkeypatch, ru
         assert result.idle_hang and result.rc == 1 and not result.quota_error
         assert not ledger.is_quota_or_transient_error(result.rc, result.stdout, result.stderr, ["idle"])
         assert [row["event"] for row in store.get_ledger_entries()] == ["idle_hang"]
+
+
+def test_unexpected_watchdog_error_kills_runner_process(tmp_path, monkeypatch):
+    from nightshift.runners import base
+
+    killed = []
+    monkeypatch.setattr(base.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(base, "resolve_bin", lambda _: "runner")
+    monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda _: None)
+    monkeypatch.setattr(base, "_kill_process_tree", lambda *args: killed.append(args))
+
+    class Process:
+        pid = 43
+        returncode = None
+
+        def __init__(self, **kwargs):
+            pass
+
+        def poll(self):
+            return None
+
+        def communicate(self, timeout):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(base.subprocess, "Popen", lambda *a, **kw: Process(**kw))
+    rc, out, err, timed_out = base.run_subprocess_with_timeout(["runner"], timeout_seconds=10)
+    assert rc == 1 and "boom" in err and not timed_out
+    assert len(killed) == 1
