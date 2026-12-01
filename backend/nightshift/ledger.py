@@ -292,3 +292,12 @@ def time_errors_text(summary: dict[str, Any]) -> str:
     labels = ', '.join(f"{k.replace('_', ' ')}: {v}" for k, v in top) or 'none'
     return (f"Working: {times.get('working', 0):g} s; waiting: {times.get('waiting', 0):g} s; "
             f"top errors: {labels}; unclassified: {len(summary['unclassified'])}.")
+
+
+def latest_project_summary(store: Store, project_id: str) -> dict[str, Any]:
+    """Return the latest completed run for a project, or an empty summary."""
+    for run_id in reversed(run_ids(store, project_id)):
+        if derive_timeline(store, run_id):
+            return summarize_ledger(store, 'night', run_id)
+    return {'time_seconds': {}, 'time_by_kind': {}, 'errors_by_type': {},
+            'errors_by_engine': {}, 'repeat_errors': [], 'unclassified': []}

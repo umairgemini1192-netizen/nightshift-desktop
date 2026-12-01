@@ -343,6 +343,20 @@ class BridgeAPI:
     def call(self, method: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Dispatch a ``<module>.<action>`` or ``app.<action>`` RPC call."""
         payload = args or {}
+        if method.startswith("ledger."):
+            from nightshift.ledger import derive_timeline, scoped_ledger, summarize_ledger
+            try:
+                if method == "ledger.timeline":
+                    return {"ok": True, "data": derive_timeline(self._store, int(payload["runId"]))}
+                if method in ("ledger.summary", "ledger.errors"):
+                    scope, identifier = payload["scope"], payload["id"]
+                    if method == "ledger.summary":
+                        return {"ok": True, "data": summarize_ledger(self._store, scope, identifier)}
+                    _, errors = scoped_ledger(self._store, scope, identifier)
+                    return {"ok": True, "data": {"classified": [e for e in errors if e["error_type"] != "unclassified"],
+                                                   "unclassified": [e for e in errors if e["error_type"] == "unclassified"]}}
+            except (ValueError, TypeError, KeyError) as exc:
+                return {"ok": False, "error": str(exc)}
         if method.startswith("lessons."):
             library = LessonsLibrary(self._store)
             try:

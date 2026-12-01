@@ -13,6 +13,7 @@ from nightshift.quota.ledger import QuotaLedger
 import re
 from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.store import Store
+from nightshift.ledger import latest_project_summary, time_errors_text
 
 
 def generate_deck_data(
@@ -338,6 +339,7 @@ def generate_deck_data(
         "gold_saved_tonight": gold_saved_tonight,
         "token_savings_tonight": token_savings_tonight,
         "handoff_count": handoff_count,
+        "time_errors": time_errors_text(latest_project_summary(store, project_id)),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -382,6 +384,7 @@ def write_morning_digest(
         lines.append(f"| {title} | `{runner}` | **{status}** | {detail} |")
 
     lines.append("")
+    lines.extend(["## Time and errors", "", (deck or {}).get("time_errors", "No time or errors recorded yet."), ""])
     if deck and deck.get("usage_tonight"):
         lines.append("## AI Usage Tonight")
         for eng, stats in deck["usage_tonight"].items():

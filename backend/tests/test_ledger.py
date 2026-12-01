@@ -174,3 +174,38 @@ def test_project_runs_use_persisted_marker(db):
     assert summarize_ledger(db, 'project', 'p') == summarize_ledger(db, 'night', start)
     assert summarize_ledger(db, 'project', 'missing')['time_seconds'] == {}
 
+
+
+def test_bridge_ledger_calls_and_validation(db):
+    from nightshift.bridge import BridgeAPI
+    from nightshift.modules.registry import ModuleRegistry
+    bridge = BridgeAPI(db, EventBus(db), ModuleRegistry())
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, 'phase.implementing')
+    emit(db, 2, 'timeout', level='error')
+    emit(db, 3, 'run.finished')
+    assert bridge.call('ledger.timeline', {'runId': start})['data'] == derive_timeline(db, start)
+    assert bridge.call('ledger.summary', {'scope': 'phase', 'id': 'phase'})['data']['errors_by_type'] == {'timeout': 1}
+    assert bridge.call('ledger.errors', {'scope': 'night', 'id': start})['data']['classified'][0]['error_type'] == 'timeout'
+    assert not bridge.call('ledger.timeline', {})['ok']
+    assert not bridge.call('ledger.summary', {'scope': 'bad', 'id': 'x'})['ok']
+
+
+def test_digest_and_phone_show_latest_completed_run(db, tmp_path):
+    from nightshift.engine.deck import generate_deck_data, write_morning_digest
+    from nightshift.engine.phone_deck import build_phone_deck
+    empty_phone = build_phone_deck(db, 'p')
+    assert empty_phone['time_errors'] == 'No time or errors recorded yet.'
+    empty_digest = write_morning_digest(tmp_path, 'P', []).read_text(encoding='utf-8')
+    assert '## Time and errors\n\nNo time or errors recorded yet.' in empty_digest
+    EventBus(db).emit(Event(kind='run.started', plain_text='Started run for P (project p).', ts=stamp(0)))
+    emit(db, 1, 'phase.implementing')
+    emit(db, 3, 'ci.waiting')
+    emit(db, 4, 'timeout', level='error')
+    emit(db, 5, 'unknown.problem', level='error')
+    emit(db, 6, 'run.finished')
+    expected = 'Working: 2 s; waiting: 3 s; top errors: timeout: 1; unclassified: 1.'
+    assert build_phone_deck(db, 'p')['time_errors'] == expected
+    deck = generate_deck_data(db, 'p')
+    assert deck['time_errors'] == expected
+    assert expected in write_morning_digest(tmp_path, 'P', [], deck).read_text(encoding='utf-8')

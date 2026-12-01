@@ -620,6 +620,9 @@ class EngineStateMachine:
                     payload={"project_id": project.id},
                 ))
 
+        if summary_rows:
+            deck = generate_deck_data(self.store, project.id)
+            write_morning_digest(project.output_dir, project.name, summary_rows, deck)
         return summary_rows
 
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
