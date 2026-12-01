@@ -47,8 +47,8 @@ def test_store_migrations_create_full_schema_and_are_idempotent(tmp_path: Path) 
     with Store(db_file) as store:
         assert store.current_schema_version() == 0
         applied_first = store.migrate()
-        assert applied_first == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        assert store.current_schema_version() == 12
+        assert applied_first == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        assert store.current_schema_version() == 13
         assert EXPECTED_TABLES.issubset(store.list_tables())
 
         # Re-running migrate must be a safe no-op.
@@ -145,7 +145,7 @@ def test_upgrade_existing_project_columns(tmp_path: Path) -> None:
             CREATE TABLE projects (id TEXT PRIMARY KEY, output_folder TEXT NOT NULL DEFAULT '');
             INSERT INTO projects VALUES ('old', 'saved');
         """)
-        assert store.migrate() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        assert store.migrate() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         row = store.connection.execute("SELECT * FROM projects").fetchone()
         assert row["output_dir"] == "saved"
         assert row["release_workflow"] == "Android build"
@@ -248,8 +248,8 @@ def test_migration_008_upgrades_v7_release_verifications_to_repo_tag_pk(tmp_path
 
         # Now run migrate() to apply migration 8
         applied = store.migrate()
-        assert applied == [8, 9, 10, 11, 12]
-        assert store.current_schema_version() == 12
+        assert applied == [8, 9, 10, 11, 12, 13]
+        assert store.current_schema_version() == 13
 
         # Existing row is preserved
         row_a = store.get_release_verification("owner/repo-a", "v1.0.0-preview.1")
@@ -276,3 +276,21 @@ def test_migration_008_upgrades_v7_release_verifications_to_repo_tag_pk(tmp_path
         assert row_a_after["merge_sha"] == "sha_a"
         assert row_a_after["artifact_sha256"] == "a" * 64
         assert row_a_after["smoke_status"] == "passed"
+
+
+def test_archive_reason_migration_preserves_old_requests(tmp_path: Path) -> None:
+    from nightshift.store import MIGRATIONS
+    with Store(tmp_path / 'v12.db') as store:
+        store.connection.execute('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)')
+        for version, name, migrate in MIGRATIONS:
+            if version > 12:
+                break
+            migrate(store.connection)
+            store.connection.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (version, name, 'now'))
+        store.connection.execute("INSERT INTO lessons VALUES ('lesson', 'lesson', 'text', '{}', '{}', 'now', NULL)")
+        store.connection.execute("INSERT INTO archive_requests VALUES ('request', 'lesson', 'requester', 'now', NULL, NULL)")
+        store.connection.commit()
+        assert store.migrate() == [13]
+        row = store.connection.execute("SELECT * FROM archive_requests WHERE id = 'request'").fetchone()
+        assert row['lesson_id'] == 'lesson'
+        assert row['reason'] == ''

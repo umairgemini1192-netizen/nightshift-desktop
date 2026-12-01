@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,14 +65,19 @@ class LessonsLibrary:
                 selected = candidate
         return selected
 
-    def request_archive(self, lesson_id: str, requested_by: str) -> str:
-        if not requested_by.strip():
+    def request_archive(self, lesson_id: str, requested_by: str, reason: str = '') -> str:
+        if not isinstance(reason, str) or not requested_by.strip():
             raise ValueError('requester required')
         request_id = str(uuid.uuid4())
         with self.store.connection:
-            self.store.connection.execute('INSERT INTO archive_requests VALUES (?, ?, ?, ?, NULL, NULL)',
-                                          (request_id, lesson_id, requested_by, _now()))
+            self.store.connection.execute('INSERT INTO archive_requests (id, lesson_id, requested_by, requested_at, reason) VALUES (?, ?, ?, ?, ?)',
+                                          (request_id, lesson_id.strip(), requested_by.strip(), _now(), reason.strip()))
         return request_id
+
+    def pending_archive_requests(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.store.connection.execute(
+            'SELECT id, lesson_id, reason, requested_by, requested_at FROM archive_requests '
+            'WHERE approved_at IS NULL ORDER BY requested_at, id')]
 
     def approve_archive(self, request_id: str, owner: str) -> None:
         if not owner.strip():
@@ -155,17 +161,29 @@ class LessonsLibrary:
             approved = set()
             fields = {'id', 'lesson_id', 'requested_by', 'requested_at', 'approved_by', 'approved_at'}
             for request in data.get('archive_requests', []):
-                if (not isinstance(request, dict) or set(request) != fields
-                        or any(not isinstance(request[k], str) or not request[k].strip() for k in ('id', 'lesson_id', 'requested_by', 'requested_at'))
-                        or any(request[k] is not None and (not isinstance(request[k], str) or not request[k].strip()) for k in ('approved_by', 'approved_at'))
-                        or bool(request['approved_by']) != bool(request['approved_at'])
-                        or request['lesson_id'] not in imported):
+                if not isinstance(request, dict) or set(request) not in (fields, fields | {'reason'}):
                     raise ValueError('invalid archive request')
+                request = dict(request)
+                request.setdefault('reason', '')
+                if (any(not isinstance(request[k], str) or not request[k].strip() for k in ('id', 'lesson_id', 'requested_by', 'requested_at'))
+                        or any(request[k] is not None and (not isinstance(request[k], str) or not request[k].strip()) for k in ('approved_by', 'approved_at'))
+                        or not isinstance(request['reason'], str)):
+                    raise ValueError('invalid archive request')
+                request = {k: v.strip() if isinstance(v, str) else v for k, v in request.items()}
+                if bool(request['approved_by']) != bool(request['approved_at']) or request['lesson_id'] not in imported:
+                    raise ValueError('invalid archive request')
+                for key in ('requested_at', 'approved_at'):
+                    value = request[key]
+                    if value is not None:
+                        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})', value):
+                            raise ValueError('timestamp must be ISO 8601 with timezone')
+                        if datetime.fromisoformat(value.replace('Z', '+00:00')).utcoffset() is None:
+                            raise ValueError('timestamp must include timezone')
                 prior = conn.execute('SELECT * FROM archive_requests WHERE id = ?', (request['id'],)).fetchone()
                 if prior is not None and dict(prior) != request:
                     raise ValueError('conflicting archive request id')
                 if prior is None:
-                    conn.execute('INSERT INTO archive_requests VALUES (?, ?, ?, ?, ?, ?)', tuple(request[k] for k in ('id', 'lesson_id', 'requested_by', 'requested_at', 'approved_by', 'approved_at')))
+                    conn.execute('INSERT INTO archive_requests (id, lesson_id, requested_by, requested_at, approved_by, approved_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?)', tuple(request[k] for k in ('id', 'lesson_id', 'requested_by', 'requested_at', 'approved_by', 'approved_at', 'reason')))
                 if request['approved_by'] and request['approved_at']:
                     approved.add(request['lesson_id'])
             for lesson_id, item in imported.items():

@@ -712,6 +712,10 @@ def _migration_012_lesson_archive_insert_guard(conn: sqlite3.Connection) -> None
         ) BEGIN SELECT RAISE(ABORT, 'archive requires owner approval'); END;
     """)
 
+def _migration_013_archive_request_reason(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE archive_requests ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -725,6 +729,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (10, "010_ci_rerun_reservations", _migration_010_ci_rerun_reservations),
     (11, "011_lessons", _migration_011_lessons),
     (12, "012_lesson_archive_insert_guard", _migration_012_lesson_archive_insert_guard),
+    (13, "013_archive_request_reason", _migration_013_archive_request_reason),
 ]
 
 

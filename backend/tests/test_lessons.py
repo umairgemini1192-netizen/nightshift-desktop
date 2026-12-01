@@ -125,3 +125,65 @@ def test_archive_insert_guard_and_portable_status(library, tmp_path):
         target = LessonsLibrary(store)
         target.import_library(json.dumps(exported))
         assert 'circleci' in {row['id'] for row in target.list_lessons()}
+
+
+def test_archive_reason_survives_reopen_and_export(library):
+    library.seed()
+    request = library.request_archive('circleci', ' requester ', ' obsolete ')
+    pending = LessonsLibrary(library.store).pending_archive_requests()
+    assert pending[0]['id'] == request
+    assert pending[0]['reason'] == 'obsolete'
+    assert pending[0]['requested_by'] == 'requester'
+    library.approve_archive(request, 'owner')
+    assert library.pending_archive_requests() == []
+    assert json.loads(library.export_library())['archive_requests'][0]['reason'] == 'obsolete'
+
+
+def test_import_archive_request_normalizes_strings(library):
+    library.seed()
+    payload = json.loads(library.export_library())
+    payload['archive_requests'] = [dict(id=' req ', lesson_id=' circleci ', requested_by=' requester ',
+        requested_at=' 2026-01-01T00:00:00Z ', approved_by=' owner ',
+        approved_at=' 2026-01-02T00:00:00+00:00 ', reason=' old ')]
+    assert library.import_library(json.dumps(payload)) == 0
+    assert library.import_library(json.dumps(payload)) == 0
+    row = json.loads(library.export_library())['archive_requests'][0]
+    assert row == dict(id='req', lesson_id='circleci', requested_by='requester',
+        requested_at='2026-01-01T00:00:00Z', approved_by='owner',
+        approved_at='2026-01-02T00:00:00+00:00', reason='old')
+
+
+@pytest.mark.parametrize('change', [
+    None, [], {'requested_at': 'invalid'}, {'requested_at': '2026-01-01T00:00:00'},
+    {'requested_at': '2026-01-01x00:00:00+00:00'},
+    {'approved_at': 'invalid'}, {'approved_at': '2026-01-02T00:00:00'},
+    {'approved_at': None}, {'lesson_id': 'not-imported'}, {'reason': 1}, {'extra': 'x'},
+])
+def test_import_rejects_invalid_archive_requests_atomically(library, change):
+    library.seed()
+    payload = json.loads(library.export_library())
+    payload['lessons'].append(dict(payload['lessons'][0], id='new'))
+    request = dict(id='req', lesson_id='circleci', requested_by='requester',
+        requested_at='2026-01-01T00:00:00Z', approved_by='owner', approved_at='2026-01-02T00:00:00Z')
+    if isinstance(change, dict):
+        request.update(change)
+    else:
+        request = change
+    payload['archive_requests'] = [request]
+    with pytest.raises(ValueError):
+        library.import_library(json.dumps(payload))
+    assert 'new' not in {row['id'] for row in library.list_lessons()}
+
+
+def test_import_rejects_non_list_and_conflicting_request_id(library):
+    library.seed()
+    payload = json.loads(library.export_library())
+    payload['archive_requests'] = {}
+    with pytest.raises(ValueError):
+        library.import_library(json.dumps(payload))
+    request = library.request_archive('circleci', 'requester', 'first')
+    payload['archive_requests'] = [dict(id=request, lesson_id='circleci', requested_by='requester',
+        requested_at='2026-01-01T00:00:00Z', approved_by=None, approved_at=None, reason='other')]
+    with pytest.raises(ValueError):
+        library.import_library(json.dumps(payload))
+    assert library.pending_archive_requests()[0]['reason'] == 'first'
