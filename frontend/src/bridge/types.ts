@@ -507,3 +507,20 @@ export interface LessonRepeatRate {
   repeats: number;
   rate: number;
 }
+
+export type LedgerScope = "phase" | "night" | "project";
+export interface LedgerInterval {
+  start: string; end: string; phase: string | null; task: string | null;
+  stage: string | null; engine: string | null; attempt_id: number | null;
+  kind: string; classification: "working" | "waiting" | "unknown";
+}
+export interface LedgerError {
+  source: string; value: string; error_type: string; record: Record<string, unknown>;
+}
+export interface LedgerErrors { classified: LedgerError[]; unclassified: LedgerError[]; }
+export interface LedgerSummary {
+  time_seconds: Record<string, number>; time_by_kind: Record<string, number>;
+  errors_by_type: Record<string, number>; errors_by_engine: Record<string, number>;
+  repeat_errors: { error_type: string; signature: string; occurrences: number }[];
+  unclassified: LedgerError[];
+}

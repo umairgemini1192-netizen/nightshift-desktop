@@ -1,4 +1,4 @@
-import { LESSON_FIXTURES, SCENARIO_FIXTURES } from "./fixtures";
+import { LEDGER_ERRORS, LEDGER_INTERVALS, LEDGER_SUMMARY, LESSON_FIXTURES, SCENARIO_FIXTURES } from "./fixtures";
 import type {
   AppSnapshot,
   Bridge,
@@ -273,6 +273,15 @@ export class MockBridge implements Bridge {
 
   async call<T = unknown>(method: string, args?: Record<string, unknown>): Promise<T> {
     switch (method) {
+      case "ledger.timeline":
+        if (this.scenario === "failure") throw new Error("Could not load timeline.");
+        return structuredClone(this.scenario === "empty" ? [] : LEDGER_INTERVALS) as T;
+      case "ledger.summary":
+        if (this.scenario === "failure") throw new Error("Could not load ledger.");
+        return structuredClone(this.scenario === "empty" ? { time_seconds: {}, time_by_kind: {}, errors_by_type: {}, errors_by_engine: {}, repeat_errors: [], unclassified: [] } : LEDGER_SUMMARY) as T;
+      case "ledger.errors":
+        if (this.scenario === "failure") throw new Error("Could not load errors.");
+        return structuredClone(this.scenario === "empty" ? { classified: [], unclassified: [] } : LEDGER_ERRORS) as T;
       case "lessons.list": {
         if (this.scenario === "failure") throw new Error("Could not load lessons.");
         if (this.scenario === "empty") return [] as T;
