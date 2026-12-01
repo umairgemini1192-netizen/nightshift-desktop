@@ -145,6 +145,8 @@ class QuotaLedger:
         custom_patterns: list[str] | None = None,
     ) -> bool:
         """Return whether eligible CLI error output indicates quota exhaustion."""
+        if stderr.startswith("Runner idle hang:"):
+            return False
         return rc == 127 or bool(self.quota_error_text(rc, stdout, stderr, custom_patterns))
 
     def record_quota_error(
