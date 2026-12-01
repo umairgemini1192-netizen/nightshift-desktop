@@ -677,6 +677,32 @@ def _migration_010_ci_rerun_reservations(conn: sqlite3.Connection) -> None:
     )""")
 
 
+def _migration_011_lessons(conn: sqlite3.Connection) -> None:
+    """Keep lessons and explicit archive approvals durable."""
+    conn.executescript("""
+        CREATE TABLE lessons (
+            id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('check', 'lesson')),
+            text TEXT NOT NULL, tags_json TEXT NOT NULL, replay_json TEXT NOT NULL,
+            created_at TEXT NOT NULL, archived_at TEXT
+        );
+        CREATE TABLE lesson_occurrences (
+            id TEXT PRIMARY KEY, tag TEXT NOT NULL, occurred_at TEXT NOT NULL
+        );
+        CREATE TABLE archive_requests (
+            id TEXT PRIMARY KEY, lesson_id TEXT NOT NULL REFERENCES lessons(id),
+            requested_by TEXT NOT NULL, requested_at TEXT NOT NULL,
+            approved_by TEXT, approved_at TEXT
+        );
+        CREATE TRIGGER lessons_no_delete BEFORE DELETE ON lessons BEGIN
+            SELECT RAISE(ABORT, 'lessons cannot be deleted');
+        END;
+        CREATE TRIGGER lessons_archive_approval BEFORE UPDATE OF archived_at ON lessons
+        WHEN NEW.archived_at IS NOT NULL AND OLD.archived_at IS NULL AND NOT EXISTS (
+            SELECT 1 FROM archive_requests WHERE lesson_id = NEW.id
+              AND approved_by IS NOT NULL AND approved_at IS NOT NULL
+        ) BEGIN SELECT RAISE(ABORT, 'archive requires owner approval'); END;
+    """)
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -688,6 +714,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (8, "008_release_verifications_repo_tag_pk", _migration_008_release_verifications_repo_tag_pk),
     (9, "009_project_ladders_and_codex_review", _migration_009_project_ladders_and_codex_review),
     (10, "010_ci_rerun_reservations", _migration_010_ci_rerun_reservations),
+    (11, "011_lessons", _migration_011_lessons),
 ]
 
 

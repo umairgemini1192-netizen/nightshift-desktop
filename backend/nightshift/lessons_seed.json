@@ -1,0 +1,165 @@
+{
+  "version": 1,
+  "lessons": [
+    {
+      "id": "circleci",
+      "kind": "check",
+      "text": "GitHub Actions-only post-merge verification missed CircleCI projects.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "ci"
+        ]
+      },
+      "replay": {
+        "pytest": "test_circleci_post_merge_check.py::test_circleci_only_project_completes_without_github_actions"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "revision",
+      "kind": "check",
+      "text": "CircleCI evidence must match the exact head revision.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "ci"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8d_evidence_integrity.py::test_subprocess_git_gh_rejects_circleci_build_with_mismatched_or_missing_revision"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "contract",
+      "kind": "check",
+      "text": "Frozen requirement contracts must reject mutation.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "contract"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8b_trust_boundaries.py::test_frozen_contract_canonical_json_excludes_digest_and_triggers_block_mutation"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "replan",
+      "kind": "check",
+      "text": "A contract version bump invalidates prior evidence, reviews and approvals.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "contract"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8b_trust_boundaries.py::test_contract_version_bump_invalidates_prior_evidence_review_and_approvals"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "rename",
+      "kind": "check",
+      "text": "Diff guards must inspect both paths of renames.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "guard"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8b_trust_boundaries.py::test_parse_name_status_diff_and_rename_aware_guards"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "assertions",
+      "kind": "check",
+      "text": "Deleted or relaxed test assertions must block merge.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "guard"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8b_trust_boundaries.py::test_python_assertion_relaxation_detector_catches_all_patterns"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "secrets",
+      "kind": "check",
+      "text": "Runner environments must strip unrelated host secrets.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "runner"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8b_trust_boundaries.py::test_scrubbed_runner_env_strips_host_secrets_and_isolates_extra_env"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "review",
+      "kind": "check",
+      "text": "A provider must never review its own code or fix.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "review"
+        ]
+      },
+      "replay": {
+        "pytest": "test_p8b_trust_boundaries.py::test_merge_gate_blocks_same_provider_review_including_agy_and_gemini"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    }
+  ]
+}
