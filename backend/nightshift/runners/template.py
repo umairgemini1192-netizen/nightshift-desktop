@@ -73,9 +73,10 @@ class TemplateRunner:
         is_quota = False
         reset_at = None
         if self._quota_ledger is not None:
-            is_quota = self._quota_ledger.is_quota_or_transient_error(rc, out, err, custom_patterns=self._quota_patterns)
+            quota_text = self._quota_ledger.quota_error_text(rc, out, err, custom_patterns=self._quota_patterns)
+            is_quota = bool(quota_text)
             if is_quota:
-                reset_at = self._quota_ledger.record_quota_error(self.name, model or "default", f"{out}\n{err}")
+                reset_at = self._quota_ledger.record_quota_error(self.name, model or "default", quota_text)
             else:
                 record_cli_usage(self._quota_ledger, self.name, model or "default", out)
 

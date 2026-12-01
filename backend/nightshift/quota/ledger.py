@@ -94,6 +94,38 @@ class QuotaLedger:
     def store(self) -> Store:
         return self._store
 
+    @staticmethod
+    def _is_error_line(line: str) -> bool:
+        text = line.strip()
+        if re.match(r"^(?:error\b|stream error\b|fatal\b)", text, re.IGNORECASE):
+            return True
+        if text.startswith("{"):
+            try:
+                obj = json.loads(text)
+                return isinstance(obj, dict) and any(key.lower() in {"error", "status"} for key in obj)
+            except (ValueError, TypeError):
+                pass
+        return False
+
+    def quota_error_text(
+        self,
+        rc: int,
+        stdout: str,
+        stderr: str,
+        custom_patterns: list[str] | None = None,
+    ) -> str:
+        """Return matching CLI error lines, excluding successful output and transcript prose.
+
+        A non-error stdout line is the available indication of a deliverable at this
+        layer; the engine separately verifies actual commits and PRs.
+        """
+        stdout_lines = stdout.splitlines()
+        if rc == 0 and any(line.strip() and not self._is_error_line(line) for line in stdout_lines):
+            return ""
+        patterns = [p.lower() for p in QUOTA_PATTERNS + (custom_patterns or []) if p]
+        candidates = [line for line in stdout_lines if self._is_error_line(line)] + stderr.splitlines()
+        return "\n".join(line for line in candidates if any(p in line.lower() for p in patterns))
+
     def is_quota_or_transient_error(
         self,
         rc: int,
@@ -101,12 +133,8 @@ class QuotaLedger:
         stderr: str,
         custom_patterns: list[str] | None = None,
     ) -> bool:
-        """Return True if the runner output indicates a quota, rate limit, or transient failure."""
-        if rc == 127:
-            return True
-        blob = f"{stdout}\n{stderr}".lower()
-        patterns = list(QUOTA_PATTERNS) + (custom_patterns or [])
-        return any(p.lower() in blob for p in patterns)
+        """Return whether eligible CLI error output indicates quota exhaustion."""
+        return bool(self.quota_error_text(rc, stdout, stderr, custom_patterns))
 
     def record_quota_error(
         self,

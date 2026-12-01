@@ -199,3 +199,53 @@ def test_cli_subprocesses_never_open_console_windows(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(base, "resolve_bin", lambda name: name)
     base.run_subprocess_with_timeout(["git", "--version"], cwd=tmp_path, timeout_seconds=5)
     assert seen.get("creationflags") == getattr(_sp, "CREATE_NO_WINDOW", 0)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_name", ["codex", "claude", "agy", "gemini", "template"])
+async def test_runner_quota_detection_uses_only_cli_errors(tmp_path, monkeypatch, runner_name):
+    import importlib
+
+    module = importlib.import_module(f"nightshift.runners.{runner_name}")
+    with Store(tmp_path / "runner-quota.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store, default_cooldown_seconds=300)
+        classes = {"codex": CodexRunner, "claude": ClaudeRunner, "agy": AgyRunner, "gemini": GeminiRunner}
+        runner = (TemplateRunner("template", ["custom"], quota_ledger=ledger, quota_patterns=["special limit"])
+                  if runner_name == "template" else classes[runner_name](ledger))
+        transcript = "Implemented handling for rate limit errors and HTTP 429.\nDocs excerpt: retry on 429; reset at 2099-01-01T00:00:00Z."
+        result_data = [1, transcript, "", False]
+        monkeypatch.setattr(module, "run_subprocess_with_timeout", lambda *a, **k: tuple(result_data))
+
+        result = await runner.run("work", tmp_path)
+        assert not result.quota_error
+        assert not ledger.is_cooling_down(runner_name)
+
+        result_data[:] = [1, transcript, "Usage limit reached. Reset at 2099-02-03T04:05:06Z", False]
+        result = await runner.run("work", tmp_path)
+        assert result.quota_error
+        assert result.reset_at == "2099-02-03T04:05:06+00:00"
+
+        result_data[:] = [1, "ERROR: rate limit exceeded", "", False]
+        before = datetime.now(timezone.utc)
+        result = await runner.run("work", tmp_path)
+        assert result.quota_error
+        assert 299 <= (datetime.fromisoformat(result.reset_at) - before).total_seconds() <= 301
+
+        result_data[:] = [0, "ERROR: rate limit exceeded\nDelivered the requested change.", "", False]
+        result = await runner.run("work", tmp_path)
+        assert not result.quota_error
+        assert result.reset_at is None
+
+
+def test_quota_error_line_formats_and_custom_patterns(tmp_path):
+    with Store(tmp_path / "formats.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store)
+        for line in ('Error: 429', 'stream error: usage limit', 'fatal: rate limit',
+                     '{"error": "quota exceeded"}', '{"status": 429}'):
+            assert ledger.is_quota_or_transient_error(1, line, "")
+            assert ledger.is_quota_or_transient_error(0, line, "")
+        assert ledger.is_quota_or_transient_error(1, "ERROR: special limit", "", ["special limit"])
+        assert not ledger.is_quota_or_transient_error(1, 'Docs: {"status": 429}', "")
+        assert not ledger.is_quota_or_transient_error(0, "done", "usage limit reached")
+        assert ledger.is_quota_or_transient_error(0, "", "rate limit reached")
