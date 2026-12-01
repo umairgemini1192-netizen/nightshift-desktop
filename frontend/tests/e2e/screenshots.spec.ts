@@ -14,6 +14,7 @@ const OTHER_MODULES = [
   { id: "runs-history", route: "/runs" },
   { id: "engines-quota", route: "/engines" },
   { id: "pipeline-ledger", route: "/pipeline-ledger" },
+  { id: "lessons", route: "/lessons" },
   { id: "settings", route: "/settings" },
 ] as const;
 

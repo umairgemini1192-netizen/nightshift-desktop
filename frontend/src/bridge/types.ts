@@ -492,3 +492,18 @@ export interface Bridge {
   call<T = unknown>(method: string, args?: Record<string, unknown>): Promise<T>;
   subscribe(event: string, cb: BridgeEventCallback): () => void;
 }
+export interface Lesson {
+  id: string;
+  kind: "check" | "lesson";
+  text: string;
+  tags: Record<string, string[]>;
+  replay: Record<string, unknown>;
+  created_at: string;
+  archived_at: string | null;
+}
+
+export interface LessonRepeatRate {
+  occurrences: number;
+  repeats: number;
+  rate: number;
+}

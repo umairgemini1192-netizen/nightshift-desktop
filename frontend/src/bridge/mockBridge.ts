@@ -1,4 +1,4 @@
-import { SCENARIO_FIXTURES } from "./fixtures";
+import { LESSON_FIXTURES, SCENARIO_FIXTURES } from "./fixtures";
 import type {
   AppSnapshot,
   Bridge,
@@ -50,6 +50,9 @@ export const REALISTIC_STREAMS: Record<string, StreamEvent[]> = {
 };
 
 export class MockBridge implements Bridge {
+  private lessons = structuredClone(LESSON_FIXTURES);
+  private lessonRequests: Record<string, string> = {};
+
   private scenario: ScenarioName;
   private snapshot: AppSnapshot;
   private listeners = new Map<string, Set<BridgeEventCallback>>();
@@ -270,6 +273,34 @@ export class MockBridge implements Bridge {
 
   async call<T = unknown>(method: string, args?: Record<string, unknown>): Promise<T> {
     switch (method) {
+      case "lessons.list": {
+        if (this.scenario === "failure") throw new Error("Could not load lessons.");
+        if (this.scenario === "empty") return [] as T;
+        const status = args?.status ?? "active";
+        const tag = typeof args?.tag === "string" ? args.tag.trim().toLowerCase() : "";
+        return structuredClone(this.lessons.filter((item) =>
+          (status === "all" || (status === "archived" ? item.archived_at !== null : item.archived_at === null)) &&
+          (!tag || Object.values(item.tags).some((values) => values.includes(tag)))
+        )) as T;
+      }
+      case "lessons.repeatRate":
+        if (this.scenario === "failure") throw new Error("Could not load repeat rate.");
+        return { occurrences: 0, repeats: 0, rate: 0 } as T;
+      case "lessons.requestArchive": {
+        const lessonId = String(args?.lessonId ?? "");
+        if (!String(args?.requestedBy ?? "").trim() || !this.lessons.some((item) => item.id === lessonId)) throw new Error("Invalid archive request");
+        const requestId = `request-${Object.keys(this.lessonRequests).length + 1}`;
+        this.lessonRequests[requestId] = lessonId;
+        return { requestId } as T;
+      }
+      case "lessons.approveArchive": {
+        const requestId = String(args?.requestId ?? "");
+        const lessonId = this.lessonRequests[requestId];
+        if (!lessonId || !String(args?.owner ?? "").trim()) throw new Error("Pending request and owner required");
+        this.lessons = this.lessons.map((item) => item.id === lessonId ? { ...item, archived_at: new Date().toISOString() } : item);
+        delete this.lessonRequests[requestId];
+        return { approved: true } as T;
+      }
       case "app.snapshot":
         return structuredClone({
           ...this.snapshot,
@@ -282,7 +313,7 @@ export class MockBridge implements Bridge {
           apiVersion: "1",
           scenario: this.scenario,
           mode: "mock",
-          modules: ["mission-control", "plan-builder", "runs-history", "engines-quota", "pipeline-ledger", "settings"],
+          modules: ["mission-control", "plan-builder", "runs-history", "engines-quota", "pipeline-ledger", "lessons", "settings"],
         } as T;
 
       case "app.firstRunStatus": {
