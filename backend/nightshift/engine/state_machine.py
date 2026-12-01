@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nightshift.engine.ci_rerun import RerunError, job_name_for_project, rerun_ui_contract
+
 import asyncio
 import ctypes
 import hashlib
@@ -1450,6 +1452,7 @@ class EngineStateMachine:
                     ):
                         producer_job = candidate_job
 
+                shot_manifest_bytes = None
                 shot_renderer = "playwright-mockbridge"
                 if producer_job is None:
                     detail_msg = (
@@ -1488,6 +1491,10 @@ class EngineStateMachine:
                                         shot_renderer = r_val
                             except Exception:
                                 pass
+                            try:
+                                shot_manifest_bytes = downloaded_manifest.read_bytes()
+                            except OSError:
+                                pass
                             shot_ev = validate_screenshot_manifest(
                                 downloaded_manifest,
                                 expected_commit_sha=ci_res.checked_sha,
@@ -1506,6 +1513,15 @@ class EngineStateMachine:
                     build_id=expected_shot_build,
                     renderer=shot_renderer,
                 )
+                if shot_ev.verified:
+                    try:
+                        job_name_for_project(project)
+                    except RerunError:
+                        pass
+                    else:
+                        await asyncio.to_thread(
+                            rerun_ui_contract, self.store, project, phase.id, ci_res.checked_sha, shot_manifest_bytes
+                        )
                 if not shot_ev.verified:
                     shot_reason = f"Screenshot manifest rejected ({shot_ev.rejection_reason}): {'; '.join(shot_ev.details)}"
                     self.store.record_guard_result(phase.id, f"screenshot:{shot_ev.rejection_reason}", passed=False, detail=shot_reason)

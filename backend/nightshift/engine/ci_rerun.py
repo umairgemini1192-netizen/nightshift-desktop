@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -56,10 +58,14 @@ class CircleClient:
             raise RerunError("CircleCI POST failed or its outcome is unknown") from exc
 
 
-def _pages(client: Any, path: str):
+def _pages(client: Any, path: str, *, max_pages: int | None = None):
     seen: set[str] = set()
     token = ""
+    page_count = 0
     while True:
+        if max_pages is not None and page_count >= max_pages:
+            return
+        page_count += 1
         suffix = ("&" if "?" in path else "?") + urllib.parse.urlencode({"page-token": token}) if token else ""
         data = client.get(path + suffix)
         items = data.get("items")
@@ -83,8 +89,8 @@ def _id(value: Any) -> str:
 
 def job_name_for_project(project: Any, job_name: str | None = None) -> str:
     """Use an explicit name or structured ui_contract; legacy contracts are prose."""
-    if job_name:
-        return job_name
+    if job_name and job_name.strip():
+        return job_name.strip()
     contract = project.get("ui_contract") if isinstance(project, dict) else getattr(project, "ui_contract", None)
     if isinstance(contract, str):
         try:
@@ -92,7 +98,7 @@ def job_name_for_project(project: Any, job_name: str | None = None) -> str:
         except ValueError:
             contract = None
     if isinstance(contract, dict) and isinstance(contract.get("job_name"), str) and contract["job_name"].strip():
-        return contract["job_name"]
+        return contract["job_name"].strip()
     raise RerunError("A UI contract job name is required")
 
 
@@ -101,7 +107,9 @@ def resolve_rerun_target(head_sha: str, job_name: str, client: Any) -> tuple[str
         raise RerunError("Head SHA and job name are required")
     slug = urllib.parse.quote(client.project_slug, safe="/")
     matches = []
-    for pipeline in _pages(client, f"/project/{slug}/pipeline"):
+    for index, pipeline in enumerate(_pages(client, f"/project/{slug}/pipeline", max_pages=10)):
+        if index >= 500:
+            break
         if not isinstance(pipeline.get("vcs"), dict) or pipeline["vcs"].get("revision") != head_sha:
             continue
         pipeline_id = _id(pipeline.get("id"))
@@ -114,6 +122,7 @@ def resolve_rerun_target(head_sha: str, job_name: str, client: Any) -> tuple[str
             for job in _pages(client, f"/workflow/{workflow_id}/job"):
                 if job.get("name") == job_name:
                     matches.append((workflow_id, _id(job.get("id"))))
+        break  # Only the first authoritative pipeline for this exact SHA.
     if not matches:
         raise TargetNotFound("No CircleCI job found for the exact head SHA")
     if len(matches) != 1:
@@ -148,7 +157,7 @@ def wait_for_job(client: Any, workflow_id: str, job_name: str, timeout: float, *
             status = job.get("status")
             if status == "success":
                 return JobResult("success", url)
-            if status in {"failed", "error", "canceled", "unauthorized", "not_run"}:
+            if status in {"failed", "error", "canceled", "unauthorized", "not_run", "timedout", "infrastructure_fail", "terminated-unknown"}:
                 return JobResult("failed", url)
             if status not in {"queued", "running", "on_hold", "blocked", "failing"}:
                 raise RerunError("Unknown CircleCI job status")
@@ -194,3 +203,31 @@ class RerunGuard:
         except BaseException:
             conn.rollback()
             raise
+
+
+def rerun_ui_contract(store: Store, project: Any, phase_id: str, head_sha: str, manifest: bytes | None) -> None:
+    """Best-effort rerun after verified screenshot evidence has been persisted."""
+    try:
+        try:
+            name = job_name_for_project(project)
+        except RerunError:
+            return
+        if manifest is None:
+            raise RerunError("Verified screenshot manifest could not be read")
+        repo = project.get("repo") if isinstance(project, dict) else project.repo
+        project_id = project.get("id") if isinstance(project, dict) else project.id
+        client = CircleClient(f"gh/{repo}", os.environ.get("CIRCLE_TOKEN", ""))
+        workflow, job = resolve_rerun_target(head_sha, name, client)
+        digest = hashlib.sha256(manifest).hexdigest()
+        RerunGuard(store, daily_limit=10).reserve(str(project_id), head_sha, digest)
+        response = rerun_job(client, workflow, job)
+        new_workflow = _id(response.get("workflow_id"))
+        result = wait_for_job(client, new_workflow, name, timeout=600)
+        detail = f"UI contract job {result.status}" + (f": {result.url}" if result.url else "")
+        store.record_guard_result(phase_id, "ui_contract_rerun", passed=result.status == "success", detail=detail)
+    except Exception as exc:
+        try:
+            store.record_guard_result(phase_id, "ui_contract_rerun", passed=False,
+                                      detail=f"UI contract rerun could not complete: {exc}")
+        except Exception:
+            pass

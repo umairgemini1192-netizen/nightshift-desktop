@@ -8,6 +8,7 @@ from nightshift.events import Event, EventBus
 from nightshift.store import GENESIS_HASH, Store
 
 EXPECTED_TABLES = {
+    "ci_rerun_reservations",
     "schema_migrations",
     "projects",
     "plans",

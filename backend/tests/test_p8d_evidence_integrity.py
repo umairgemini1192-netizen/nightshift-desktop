@@ -2609,3 +2609,42 @@ def test_subprocess_git_gh_gha_status_and_check_run_bind_authoritative_name_ids_
     assert len(by_name["android-build"].artifacts) == 1
     assert isinstance(by_name["android-build"].artifacts[0], CiArtifact)
     assert by_name["android-build"].artifacts[0].build_id == "workflow-run:600"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,fail", [(True, False), (True, True), (False, False)])
+async def test_verified_screenshot_wires_ui_contract_rerun(tmp_path, monkeypatch, configured, fail):
+    import nightshift.engine.ci_rerun as rerun
+    vcs = FakeGitGh()
+    vcs.add_pr("feat/rerun", number=980, head_sha="sha_rerun")
+    vcs.commit_ci_checks["sha_rerun"] = _make_valid_jobs("sha_rerun", branch="feat/rerun", build_prefix="pre")
+    _make_valid_manifest(tmp_path / "shots", commit_sha="sha_rerun", build_id="pre-3")
+    vcs.register_job_artifacts_from_dir("pre-3", tmp_path / "shots", artifact_prefix="ui-screenshots")
+    calls = []
+    def client(*args):
+        calls.append(args)
+        if fail:
+            raise RuntimeError("CircleCI unavailable")
+        return object()
+    monkeypatch.setattr(rerun, "CircleClient", client)
+    monkeypatch.setattr(rerun, "resolve_rerun_target", lambda *args: ("a", "b"))
+    monkeypatch.setattr(rerun, "rerun_job", lambda *args: {"workflow_id": "c"})
+    monkeypatch.setattr(rerun, "wait_for_job", lambda *args, **kwargs: rerun.JobResult("success", "https://circleci.com/job"))
+    store, engine = _build_engine(tmp_path, vcs)
+    try:
+        project = ProjectConfig(id="proj-rerun", name="NightShift", repo="owner/nightshift",
+            local_path=tmp_path / "repo", output_dir=tmp_path / "out", artifact_glob="*.zip",
+            required_ci_jobs=["desktop-gates", "desktop-backend", "desktop-frontend", "desktop-package"],
+            required_artifacts_by_job={"desktop-frontend": ["ui-screenshots"], "desktop-package": ["nightshift-windows/NightShift-windows.zip"]},
+            screenshot_manifest_path="ui-screenshots/screenshot-manifest.json",
+            ui_contract=json.dumps({"job_name": "ui-contract"}) if configured else "")
+        phase = PhaseDefinition(id="rerun", title="Rerun", prompt="Implement feature", branch="feat/rerun", auto_merge=False)
+        rows = await engine.execute_plan(project, [phase], plan_id="plan-rerun")
+        assert rows[0]["status"] == "COMPLETED"
+        assert len(calls) == int(configured)
+        guards = store.connection.execute("SELECT passed FROM guard_results WHERE guard='ui_contract_rerun'").fetchall()
+        assert len(guards) == int(configured)
+        if configured:
+            assert guards[0][0] == int(not fail)
+    finally:
+        store.close()
