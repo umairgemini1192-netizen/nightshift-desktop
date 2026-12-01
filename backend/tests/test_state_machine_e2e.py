@@ -100,6 +100,8 @@ async def test_full_multi_phase_execution_and_digest(tmp_path: Path) -> None:
             results = await engine.execute_plan(project, phases, plan_id="plan_1")
 
         assert len(results) == 3
+        timing = [row["kind"] for row in store.connection.execute("SELECT kind FROM events ORDER BY id") if row["kind"].startswith("timing.merge.")]
+        assert timing == ["timing.merge.start", "timing.merge.end"] * 2
         # p1 completed and released
         assert results[0]["phase_id"] == "p1"
         assert results[0]["status"] == "COMPLETED"

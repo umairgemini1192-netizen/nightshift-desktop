@@ -405,6 +405,8 @@ async def test_network_loss_backoff_without_burning_attempts_and_branch_protecti
         assert store.get_phase("p1")["attempt"] == 1
         all_events = store.list_events()
         assert any(e["kind"] == "preflight.backoff" for e in all_events)
+        timing = [row["kind"] for row in store.connection.execute("SELECT kind FROM events ORDER BY id") if row["kind"].startswith("timing.internet_down.")]
+        assert timing == ["timing.internet_down.start", "timing.internet_down.end"]
         assert any(e["kind"] == "branch_protection.missing" and e["level"] == "warn" for e in all_events)
 
 
