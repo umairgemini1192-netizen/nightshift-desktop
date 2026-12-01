@@ -160,6 +160,106 @@
         "pytest": "test_p8b_trust_boundaries.py::test_merge_gate_blocks_same_provider_review_including_agy_and_gemini"
       },
       "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "claude-print-permissions",
+      "kind": "check",
+      "text": "Claude-compatible runners ignore permission-mode bypassPermissions in print mode; use the CLI bypass flag supported for unattended execution.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "runner"
+        ]
+      },
+      "replay": {
+        "pytest": "test_lessons_replays.py::test_replay_claude_print_permission_mode_is_ignored"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "codex-stdin-eof",
+      "kind": "check",
+      "text": "Codex exec waits for stdin EOF; close stdin with DEVNULL.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "runner"
+        ]
+      },
+      "replay": {
+        "pytest": "test_lessons_replays.py::test_replay_codex_stdin_requires_eof"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "quota-transcript",
+      "kind": "check",
+      "text": "Detect quota errors only in the CLI own error lines, not transcripts.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "runner"
+        ]
+      },
+      "replay": {
+        "pytest": "test_lessons_replays.py::test_replay_quota_transcript_is_not_error"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "ci-head-pytest",
+      "kind": "check",
+      "text": "Verify CI green using backend vcs_revision equal to head and a pytest N passed line.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "ci"
+        ]
+      },
+      "replay": {
+        "pytest": "test_lessons_replays.py::test_replay_ci_requires_exact_head_and_pytest_result"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
+    },
+    {
+      "id": "fetch-worktree",
+      "kind": "check",
+      "text": "Abort worktree setup if git fetch fails so an agent cannot start in the wrong folder.",
+      "tags": {
+        "project": [
+          "nightshift"
+        ],
+        "language": [
+          "python"
+        ],
+        "stage": [
+          "worktree"
+        ]
+      },
+      "replay": {
+        "pytest": "test_lessons_replays.py::test_replay_failed_fetch_stops_setup"
+      },
+      "created_at": "2026-11-27T00:00:00+00:00"
     }
   ]
 }

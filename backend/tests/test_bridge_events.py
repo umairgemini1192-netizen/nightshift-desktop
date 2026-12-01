@@ -673,3 +673,22 @@ def test_resume_starts_selected_plan(tmp_path):
     bridge._run_thread.join(5)
     assert calls == [("p", "plan", "phase")]
     store.close()
+
+
+def test_lessons_bridge_filters_archive_and_repeat_rate(tmp_path):
+    from nightshift.lessons import LessonsLibrary
+    with Store(tmp_path / 'bridge-lessons.db') as store:
+        store.migrate()
+        library = LessonsLibrary(store)
+        library.add(id='a', kind='lesson', text='Example', tags={'stage': ['ci']}, replay={'pytest': 'example'})
+        bridge = BridgeAPI(store, EventBus(), ModuleRegistry())
+        assert [r['id'] for r in bridge.call('lessons.list', {'tag': 'CI'})['data']] == ['a']
+        assert bridge.call('lessons.list', {'status': 'invalid'})['ok'] is False
+        assert bridge.call('lessons.requestArchive', {'lessonId': 'missing', 'requestedBy': 'x'})['ok'] is False
+        request = bridge.call('lessons.requestArchive', {'lessonId': 'a', 'requestedBy': 'requester'})['data']['requestId']
+        assert not bridge.call('lessons.approveArchive', {'requestId': request, 'owner': ''})['ok']
+        assert bridge.call('lessons.approveArchive', {'requestId': request, 'owner': 'owner'})['ok']
+        assert bridge.call('lessons.list')['data'] == []
+        assert [r['id'] for r in bridge.call('lessons.list', {'status': 'archived'})['data']] == ['a']
+        assert bridge.call('lessons.repeatRate')['data'] == {'occurrences': 0, 'repeats': 0, 'rate': 0.0}
+        assert not bridge.call('lessons.delete', {'lessonId': 'a'})['ok']
