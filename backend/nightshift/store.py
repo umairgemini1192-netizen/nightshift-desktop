@@ -669,6 +669,14 @@ def _migration_009_project_ladders_and_codex_review(conn: sqlite3.Connection) ->
                     )
 
 
+def _migration_010_ci_rerun_reservations(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE ci_rerun_reservations (
+        project TEXT NOT NULL, head_sha TEXT NOT NULL, evidence_digest TEXT NOT NULL,
+        utc_day TEXT NOT NULL,
+        PRIMARY KEY (project, head_sha, evidence_digest)
+    )""")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -679,6 +687,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (7, "007_project_release_smoke_columns", _migration_007_project_release_smoke_columns),
     (8, "008_release_verifications_repo_tag_pk", _migration_008_release_verifications_repo_tag_pk),
     (9, "009_project_ladders_and_codex_review", _migration_009_project_ladders_and_codex_review),
+    (10, "010_ci_rerun_reservations", _migration_010_ci_rerun_reservations),
 ]
 
 
