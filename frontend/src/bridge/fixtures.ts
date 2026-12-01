@@ -820,3 +820,22 @@ export const LESSON_FIXTURES = [
   { id: "lesson-1", kind: "lesson" as const, text: "Check the exact commit before merging.", tags: { stage: ["merge"] }, replay: { source: "example" }, created_at: "2026-01-01T00:00:00Z", archived_at: null as string | null },
   { id: "lesson-2", kind: "check" as const, text: "Verify the build artifact.", tags: { stage: ["release"] }, replay: { source: "example" }, created_at: "2026-01-01T00:00:00Z", archived_at: null as string | null },
 ];
+
+// Example ledger records used only by MockBridge.
+export const LEDGER_INTERVALS = [
+  { start: "2026-01-01T00:00:00+00:00", end: "2026-01-01T00:02:00+00:00", phase: "p1", task: "t1", stage: "CODE", engine: "codex", attempt_id: 1, kind: "coding", classification: "working" },
+  { start: "2026-01-01T00:02:00+00:00", end: "2026-01-01T00:03:00+00:00", phase: "p1", task: null, stage: null, engine: null, attempt_id: null, kind: "ci_wait", classification: "waiting" },
+];
+export const LEDGER_ERRORS = {
+  classified: [
+    { source: "outcome", value: "timeout", error_type: "timeout", record: { engine_id: "codex" } },
+    { source: "outcome", value: "timeout", error_type: "timeout", record: { engine_id: "codex" } },
+  ],
+  unclassified: [{ source: "event", value: "unexpected_failure", error_type: "unclassified", record: { plain_text: "Unexpected failure recorded." } }],
+};
+export const LEDGER_SUMMARY = {
+  time_seconds: { working: 120, waiting: 60 }, time_by_kind: { coding: 120, ci_wait: 60 },
+  errors_by_type: { timeout: 2, unclassified: 1 }, errors_by_engine: { codex: 2 },
+  repeat_errors: [{ error_type: "timeout", signature: "timeout", occurrences: 2 }],
+  unclassified: LEDGER_ERRORS.unclassified,
+};

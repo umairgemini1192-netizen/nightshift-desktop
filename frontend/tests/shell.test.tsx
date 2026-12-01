@@ -17,6 +17,7 @@ describe("Module registry and shell", () => {
       "engines-quota",
       "pipeline-ledger",
       "lessons",
+      "ledger",
       "gallery",
       "settings",
     ]);
