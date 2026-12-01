@@ -5,7 +5,9 @@ attempts take precedence over event-derived state when their timestamps overlap.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+import hashlib
+import json
 from typing import Any
 
 from nightshift.lessons import ERROR_TAXONOMY
@@ -306,6 +308,40 @@ def lesson_error_occurrences(store: Store, scope: str, identifier: str | int) ->
             result.append({'tag': item['error_type'], 'occurred_at': timestamp,
                            'source': item['source'], 'record_id': record.get('id')})
     return result
+
+
+def record_run_lesson_occurrences(store: Store, run_start_id: int) -> None:
+    """Record derived failures once per phase, signature and UTC minute.
+
+    Different durable sources can describe one failure. The minute bucket groups
+    those records conservatively; matching failures in the same phase and minute
+    may consequently be counted as one. IDs are stable across hook retries.
+    """
+    result = derive_errors(store, run_start_id)
+    grouped: dict[str, tuple[str, str]] = {}
+    for item in result['classified'] + result['unclassified']:
+        record = item['record']
+        timestamp = (record.get('ts') or record.get('created_at') or
+                     record.get('finished_at') or record.get('updated_at') or record.get('started_at'))
+        if not timestamp:
+            raise ValueError('error record has no timestamp')
+        when = _time(timestamp).astimezone(timezone.utc)
+        bucket = when.replace(second=0, microsecond=0).isoformat()
+        tag = item['error_type']
+        signature = tag if tag != 'unclassified' else str(item.get('value') or '').strip().casefold().replace('.', '_').replace('-', '_').replace(' ', '_')
+        phase = _error_phase(store, item)
+        # Without a phase, retain source identity rather than merging unrelated errors.
+        identity = phase if phase else [item['source'], record.get('id')]
+        key = json.dumps([identity, tag, signature, bucket], separators=(',', ':'), ensure_ascii=False)
+        occurrence_id = 'ledger:' + hashlib.sha256(key.encode('utf-8')).hexdigest()
+        previous = grouped.get(occurrence_id)
+        if previous is None or when < _time(previous[1]):
+            grouped[occurrence_id] = (tag, when.isoformat())
+    with store.connection:
+        for occurrence_id, (tag, timestamp) in grouped.items():
+            store.connection.execute(
+                'INSERT OR IGNORE INTO lesson_occurrences (id, tag, occurred_at) VALUES (?, ?, ?)',
+                (occurrence_id, tag, timestamp))
 
 
 def time_errors_text(summary: dict[str, Any]) -> str:

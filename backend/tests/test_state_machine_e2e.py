@@ -14,7 +14,7 @@ from nightshift.engine.pipeline_contracts import MergeGate
 from nightshift.engine.planner import PhaseDefinition
 from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig, SingleInstanceLock
 from nightshift.engine.vcs import FakeGitGh
-from nightshift.events import EventBus
+from nightshift.events import Event, EventBus
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.runners import FakeRunner
 from nightshift.store import Store
@@ -522,3 +522,52 @@ async def test_digest_failure_does_not_interrupt_run(
         assert warnings[0].level == "warn"
         assert warnings[0].plain_text == "The morning digest could not be updated. The run is unaffected."
         assert warnings[0].payload == {"project_id": project.id}
+
+
+@pytest.mark.asyncio
+async def test_lesson_occurrence_failure_does_not_interrupt_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import nightshift.engine.state_machine as state_machine
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    def fail(*args, **kwargs):
+        raise OSError("lesson storage unavailable")
+    monkeypatch.setattr(state_machine, "record_run_lesson_occurrences", fail)
+    with Store(tmp_path / "occurrences.db") as store:
+        store.migrate()
+        events = EventBus(store)
+        warnings = []
+        events.subscribe("lessons.occurrences_failed", warnings.append)
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner.success("agy")})
+        monkeypatch.setattr(engine, "pre_flight_checks", lambda project: (True, "OK"))
+        async def execute_phase(project, phase, plan_id, base_branch, **kwargs):
+            events.emit(Event(kind="timeout", plain_text="Timeout", level="error", phase_id=phase.id))
+            return {"phase_id": phase.id, "title": phase.title, "runner": "agy", "status": "COMPLETED", "detail": "Done"}
+        monkeypatch.setattr(engine, "_execute_phase", execute_phase)
+        project = ProjectConfig(id="lesson-project", name="Test", repo="owner/repo", local_path=tmp_path, output_dir=tmp_path / "out")
+        results = await engine.execute_plan(project, [PhaseDefinition(id="p1", title="First", branch="feat/p1", prompt="First")])
+        assert results[0]["status"] == "COMPLETED"
+        assert len(warnings) == 1
+        assert warnings[0].level == "warn"
+        assert warnings[0].plain_text == "Lesson statistics could not be updated. The run is unaffected."
+
+
+@pytest.mark.asyncio
+async def test_run_records_lesson_occurrences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nightshift.lessons import LessonsLibrary
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    with Store(tmp_path / "automatic.db") as store:
+        store.migrate()
+        library = LessonsLibrary(store)
+        library.add(id="timeout", kind="lesson", text="Avoid timeout", tags={"error_type": ["timeout"]}, replay={"x": 1}, created_at="2020-01-01T00:00:00+00:00")
+        events = EventBus(store)
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner.success("agy")})
+        monkeypatch.setattr(engine, "pre_flight_checks", lambda project: (True, "OK"))
+        async def execute_phase(project, phase, plan_id, base_branch, **kwargs):
+            events.emit(Event(kind="timeout", plain_text="Timeout", level="error", phase_id=phase.id))
+            return {"phase_id": phase.id, "title": phase.title, "runner": "agy", "status": "COMPLETED", "detail": "Done"}
+        monkeypatch.setattr(engine, "_execute_phase", execute_phase)
+        project = ProjectConfig(id="automatic-project", name="Test", repo="owner/repo", local_path=tmp_path, output_dir=tmp_path / "out")
+        results = await engine.execute_plan(project, [PhaseDefinition(id="p1", title="First", branch="feat/p1", prompt="First")])
+        assert results[0]["status"] == "COMPLETED"
+        assert library.repeat_mistake_rate() == {"occurrences": 1, "repeats": 1, "rate": 1.0}
