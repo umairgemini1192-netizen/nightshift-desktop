@@ -97,12 +97,23 @@ class QuotaLedger:
     @staticmethod
     def _is_error_line(line: str) -> bool:
         text = line.strip()
-        if re.match(r"^(?:error\b|stream error\b|fatal\b)", text, re.IGNORECASE):
+        if re.match(r"^(?:\[error\]|(?:api|stream) error\b|(?:error|fatal)\s*[:\[])", text, re.IGNORECASE):
             return True
         if text.startswith("{"):
             try:
                 obj = json.loads(text)
-                return isinstance(obj, dict) and any(key.lower() in {"error", "status"} for key in obj)
+                if not isinstance(obj, dict):
+                    return False
+                status = obj.get("status")
+                status_text = str(status).strip().lower()
+                return (
+                    obj.get("type") == "error"
+                    or obj.get("is_error") is True
+                    or obj.get("level") == "error"
+                    or bool(obj.get("error"))
+                    or status_text in {"error", "failed", "failure"}
+                    or (status_text.isdecimal() and int(status_text) >= 400)
+                )
             except (ValueError, TypeError):
                 pass
         return False
@@ -120,10 +131,10 @@ class QuotaLedger:
         layer; the engine separately verifies actual commits and PRs.
         """
         stdout_lines = stdout.splitlines()
-        if rc == 0 and any(line.strip() and not self._is_error_line(line) for line in stdout_lines):
-            return ""
         patterns = [p.lower() for p in QUOTA_PATTERNS + (custom_patterns or []) if p]
-        candidates = [line for line in stdout_lines if self._is_error_line(line)] + stderr.splitlines()
+        has_deliverable = any(line.strip() and not self._is_error_line(line) for line in stdout_lines)
+        candidates = [line for line in stdout_lines if self._is_error_line(line) and (rc != 0 or not has_deliverable)]
+        candidates += [line for line in stderr.splitlines() if rc != 0 or self._is_error_line(line)]
         return "\n".join(line for line in candidates if any(p in line.lower() for p in patterns))
 
     def is_quota_or_transient_error(
@@ -134,7 +145,7 @@ class QuotaLedger:
         custom_patterns: list[str] | None = None,
     ) -> bool:
         """Return whether eligible CLI error output indicates quota exhaustion."""
-        return bool(self.quota_error_text(rc, stdout, stderr, custom_patterns))
+        return rc == 127 or bool(self.quota_error_text(rc, stdout, stderr, custom_patterns))
 
     def record_quota_error(
         self,

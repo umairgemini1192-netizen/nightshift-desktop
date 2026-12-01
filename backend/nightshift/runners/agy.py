@@ -56,7 +56,7 @@ class AgyRunner:
         reset_at = None
         if self._quota_ledger is not None:
             quota_text = self._quota_ledger.quota_error_text(rc, out, err)
-            is_quota = bool(quota_text)
+            is_quota = rc == 127 or bool(quota_text)
             if rc == 0 and not timed_out and not is_quota:
                 record_cli_usage(self._quota_ledger, self.name, model or "default", out)
             if is_quota:

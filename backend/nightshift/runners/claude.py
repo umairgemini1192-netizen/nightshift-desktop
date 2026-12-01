@@ -50,7 +50,7 @@ class ClaudeRunner:
         reset_at = None
         if self._quota_ledger is not None:
             quota_text = self._quota_ledger.quota_error_text(rc, out, err)
-            is_quota = bool(quota_text)
+            is_quota = rc == 127 or bool(quota_text)
             if is_quota:
                 reset_at = self._quota_ledger.record_quota_error(self.name, model or "default", quota_text)
             else:
