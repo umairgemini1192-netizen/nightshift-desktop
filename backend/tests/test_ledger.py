@@ -211,6 +211,37 @@ def test_digest_and_phone_show_latest_completed_run(db, tmp_path):
     assert expected in write_morning_digest(tmp_path, 'P', [], deck).read_text(encoding='utf-8')
 
 
+@pytest.mark.parametrize('activity', ['ci_wait', 'ci_run', 'ci_rerun', 'merge', 'release',
+                                       'owner_wait', 'quota_wait', 'internet_down', 'sleep_pause'])
+def test_paired_timing_markers_and_unmatched_start(db, activity):
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, f'timing.{activity}.start')
+    emit(db, 3, f'timing.{activity}.end')
+    emit(db, 4, f'timing.{activity}.start')
+    emit(db, 6, 'run.finished')
+    intervals = derive_timeline(db, start)
+    measured = next(i for i in intervals if i['kind'] == activity)
+    assert (measured['start'], measured['end']) == (stamp(1), stamp(3))
+    assert measured['classification'] == ('waiting' if activity in {'ci_wait', 'owner_wait', 'quota_wait', 'internet_down', 'sleep_pause'} else 'working')
+    assert intervals[-1]['kind'] == 'unattributed'
+    assert intervals[-1]['end'] == stamp(6)
+    assert all(a['end'] == b['start'] for a, b in zip(intervals, intervals[1:]))
+
+
+def test_timed_activity_closes_on_exception_and_ignores_emission_errors():
+    from nightshift.events import timed_activity
+    events = []
+    bus = EventBus()
+    bus.subscribe('*', events.append)
+    with pytest.raises(ValueError), timed_activity(bus, 'merge', phase_id='phase'):
+        raise ValueError('operation failed')
+    assert [event.kind for event in events] == ['timing.merge.start', 'timing.merge.end']
+    assert events[0].payload['activity'] == 'merge'
+    bus.subscribe('*', lambda event: (_ for _ in ()).throw(RuntimeError('subscriber failed')))
+    with timed_activity(bus, 'release'):
+        pass
+
+
 def test_automatic_occurrences_deduplicate_and_keep_unknown(db):
     from nightshift.ledger import record_run_lesson_occurrences
     from nightshift.lessons import LessonsLibrary

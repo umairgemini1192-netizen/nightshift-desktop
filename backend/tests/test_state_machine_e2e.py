@@ -100,6 +100,8 @@ async def test_full_multi_phase_execution_and_digest(tmp_path: Path) -> None:
             results = await engine.execute_plan(project, phases, plan_id="plan_1")
 
         assert len(results) == 3
+        timing = [row["kind"] for row in store.connection.execute("SELECT kind FROM events ORDER BY id") if row["kind"].startswith("timing.merge.")]
+        assert timing == ["timing.merge.start", "timing.merge.end"] * 2
         # p1 completed and released
         assert results[0]["phase_id"] == "p1"
         assert results[0]["status"] == "COMPLETED"
@@ -443,6 +445,10 @@ async def test_merged_phase_resumes_pending_release(tmp_path: Path) -> None:
         assert rows[0]["status"] == "COMPLETED"
         assert store.get_phase("p1")["status"] == "completed"
         assert publish.call_args.kwargs["merge_sha"] == "merge-sha"
+        kinds = [row["kind"] for row in store.connection.execute("SELECT kind FROM events ORDER BY id")]
+        for activity in ("ci_wait", "release"):
+            assert kinds.count(f"timing.{activity}.start") == 1
+            assert kinds.count(f"timing.{activity}.end") == 1
         assert store.get_parked("p1") is None
 
 
