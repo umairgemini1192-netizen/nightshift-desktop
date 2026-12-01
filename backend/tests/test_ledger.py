@@ -111,3 +111,15 @@ def test_errors_preserve_unknown_and_failed_records(db):
     assert [r['error_type'] for r in result['classified']] == ['quota']
     assert {r['value'] for r in result['unclassified']} == {'new.failure', 'retry'}
     assert classify_errors([{'source': 'guard', 'value': 'new_guard'}])['classified'][0]['error_type'] == 'gate_blocked'
+
+
+def test_historical_block_and_guard_are_retained_after_resume(db):
+    start = emit(db, 0, 'run.started')
+    with db.connection:
+        db.connection.execute("INSERT INTO task_transitions (task_id,from_status,to_status,idempotency_key,reason,actor,created_at) VALUES ('task','RUNNING','BLOCKED','key','previous_unknown_block','engine',?)", (stamp(2),))
+        db.connection.execute("INSERT INTO guard_results (phase_id,guard,passed,detail,created_at) VALUES ('phase','new_guard',0,'failed',?)", (stamp(3),))
+        db.connection.execute("INSERT INTO guard_results (phase_id,guard,passed,detail,created_at) VALUES ('phase','passed_guard',1,'ok',?)", (stamp(3),))
+    emit(db, 4, 'run.finished')
+    result = derive_errors(db, start)
+    assert [(r['value'], r['error_type']) for r in result['classified']] == [('new_guard', 'gate_blocked')]
+    assert [r['value'] for r in result['unclassified']] == ['previous_unknown_block']

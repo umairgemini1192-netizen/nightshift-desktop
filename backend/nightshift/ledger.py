@@ -169,10 +169,18 @@ def derive_errors(store: Store, run_start_id: int) -> dict[str, list[dict[str, A
         for task in store.list_tasks_for_phase(phase):
             for attempt in store.connection.execute('SELECT * FROM task_attempts WHERE task_id = ?', (task['id'],)):
                 attempt = dict(attempt)
-                if (start <= _time(attempt['started_at']) <= end and
+                if (_time(attempt['started_at']) <= end and
+                        (not attempt['finished_at'] or _time(attempt['finished_at']) >= start) and
                         (attempt['outcome'].lower() not in ('ok', 'success', 'accepted', 'passed')
                          or (attempt['rc'] is not None and attempt['rc'] != 0))):
                     records.append({'source': 'outcome', 'value': attempt['outcome'], 'record': attempt})
+            # Transitions retain prior blocks after the mutable task row is resumed.
+            for row in store.connection.execute(
+                    "SELECT * FROM task_transitions WHERE task_id = ? AND to_status IN ('BLOCKED', 'FAILED') ORDER BY id",
+                    (task['id'],)):
+                transition = dict(row)
+                if start <= _time(transition['created_at']) <= end:
+                    records.append({'source': 'transition', 'value': transition['reason'], 'record': transition})
             if task['block_reason'] and start <= _time(task['updated_at']) <= end:
                 records.append({'source': 'block_reason', 'value': task['block_reason'], 'record': task})
     return classify_errors(records)
