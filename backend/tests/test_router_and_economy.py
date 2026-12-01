@@ -393,3 +393,36 @@ def test_zai_flash_env_key_is_process_scoped_and_redacted(test_store: Store, quo
     assert env["ANTHROPIC_BASE_URL"] == "https://api.z.ai/api/anthropic"
     assert "test-zai-secret-value" not in redact_known_secrets("test-zai-secret-value")
     assert "test-zai-secret-value" not in str(test_store.get_engine("zai-glm-flash"))
+
+
+def test_claude_seed_templates_allow_pipeline_tools() -> None:
+    from nightshift.engine.router import SEED_ENGINES
+
+    templates = [e["command_template"] for e in SEED_ENGINES if e["command_template"][:2] == ["claude", "-p"]]
+    assert len(templates) == 6
+    for template in templates:
+        assert template[template.index("--allowedTools") + 1].split() == [
+            "Read", "Edit", "Write", "MultiEdit", "Glob", "Grep", "Bash", "NotebookEdit"
+        ]
+        assert template[template.index("--permission-mode") + 1] == "bypassPermissions"
+
+
+def test_seed_upgrades_only_untouched_legacy_claude_templates(test_store: Store) -> None:
+    from nightshift.engine.router import SEED_ENGINES
+
+    seed_default_engines(test_store)
+    for engine_id in ("zai-glm-flash", "deepseek"):
+        row = test_store.get_engine(engine_id)
+        template = json.loads(row["command_template"])
+        index = template.index("--allowedTools")
+        del template[index:index + 2]
+        if engine_id == "deepseek":
+            template.append("--custom")
+        test_store._conn.execute("UPDATE engines SET command_template = ?, enabled = 0 WHERE id = ?",
+                                 (json.dumps(template), engine_id))
+    test_store._conn.commit()
+    seed_default_engines(test_store)
+    zai = test_store.get_engine("zai-glm-flash")
+    assert json.loads(zai["command_template"]) == next(e["command_template"] for e in SEED_ENGINES if e["id"] == "zai-glm-flash")
+    assert zai["enabled"] == 0
+    assert json.loads(test_store.get_engine("deepseek")["command_template"])[-1] == "--custom"

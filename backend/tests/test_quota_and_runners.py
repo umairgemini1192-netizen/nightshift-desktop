@@ -114,7 +114,8 @@ def test_proven_runner_command_lines(tmp_path: Path) -> None:
     claude = ClaudeRunner()
     claude_cmd = claude.build_command(prompt, model="claude-3-7-sonnet", effort="high")
     assert claude_cmd == [
-        "claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--output-format", "text",
+        "claude", "-p", prompt, "--permission-mode", "bypassPermissions",
+        "--allowedTools", "Read Edit Write MultiEdit Glob Grep Bash NotebookEdit", "--output-format", "text",
         "--model", "claude-3-7-sonnet", "--effort", "high"
     ]
 
