@@ -814,3 +814,9 @@ export function parseScenarioParam(search: string): ScenarioName {
   }
   return "idle";
 }
+
+// Example data used only by MockBridge.
+export const LESSON_FIXTURES = [
+  { id: "lesson-1", kind: "lesson" as const, text: "Check the exact commit before merging.", tags: { stage: ["merge"] }, replay: { source: "example" }, created_at: "2026-01-01T00:00:00Z", archived_at: null as string | null },
+  { id: "lesson-2", kind: "check" as const, text: "Verify the build artifact.", tags: { stage: ["release"] }, replay: { source: "example" }, created_at: "2026-01-01T00:00:00Z", archived_at: null as string | null },
+];
