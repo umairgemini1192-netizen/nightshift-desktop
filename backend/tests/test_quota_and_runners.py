@@ -199,3 +199,4 @@ def test_cli_subprocesses_never_open_console_windows(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(base, "resolve_bin", lambda name: name)
     base.run_subprocess_with_timeout(["git", "--version"], cwd=tmp_path, timeout_seconds=5)
     assert seen.get("creationflags") == getattr(_sp, "CREATE_NO_WINDOW", 0)
+    assert seen.get("stdin") == _sp.DEVNULL
