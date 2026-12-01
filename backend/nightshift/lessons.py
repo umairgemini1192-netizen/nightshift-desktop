@@ -10,6 +10,10 @@ from typing import Any
 
 from nightshift.store import Store
 
+ERROR_TAXONOMY = ('ci_test_failure', 'build_failure', 'review_p1', 'review_p2',
+                  'timeout', 'quota', 'login', 'internet', 'merge_conflict',
+                  'flaky', 'gate_blocked', 'owner_rejected', 'unclassified')
+
 DIMENSIONS = frozenset({'project', 'language', 'file_area', 'stage', 'error_type'})
 
 

@@ -1,0 +1,133 @@
+﻿from datetime import datetime
+
+import pytest
+
+from nightshift.events import Event, EventBus
+from nightshift.ledger import classify_error, classify_errors, derive_errors, derive_timeline
+from nightshift.lessons import ERROR_TAXONOMY
+from nightshift.store import Store
+
+
+def stamp(n):
+    return f'2026-11-30T00:00:{n:02d}+00:00'
+
+
+@pytest.fixture
+def db(tmp_path):
+    with Store(tmp_path / 'ledger.db') as store:
+        store.migrate()
+        with store.connection:
+            store.connection.execute("INSERT INTO projects (id,name,repo,local_path,created_at,updated_at) VALUES ('p','P','r','x',?,?)", (stamp(0), stamp(0)))
+            store.connection.execute("INSERT INTO plans (id,project_id,title,created_at,updated_at) VALUES ('plan','p','Plan',?,?)", (stamp(0), stamp(0)))
+            store.connection.execute("INSERT INTO phases (id,plan_id,title,branch) VALUES ('phase','plan','Phase','branch')")
+        store.create_task_with_contract(task_id='task', phase_id='phase', plan_id='plan', title='Task', branch='branch')
+        yield store
+
+
+def emit(store, n, kind, *, level='info', phase='phase'):
+    return EventBus(store).emit(Event(kind=kind, plain_text=kind, level=level, phase_id=phase, ts=stamp(n)))
+
+
+def attempt(store, stage, start, end, outcome='ok', rc=0):
+    return store.record_task_attempt(task_id='task', stage=stage, role='coder', engine_id='fake',
+                                     provider='fake', started_at=stamp(start), finished_at=stamp(end),
+                                     outcome=outcome, rc=rc)
+
+
+def test_timeline_coverage_from_recorded_events_and_attempts(db):
+    start = emit(db, 0, 'run.started', phase=None)
+    emit(db, 1, 'phase.started')
+    emit(db, 2, 'phase.implementing')
+    first = attempt(db, 'CODE', 3, 5)
+    fix1 = attempt(db, 'FIX', 7, 8)
+    fix2 = attempt(db, 'FIX', 9, 10)
+    emit(db, 6, 'runner.completed')
+    emit(db, 11, 'ci.waiting')
+    emit(db, 12, 'ci.started')
+    emit(db, 13, 'ci.rerun')
+    emit(db, 14, 'review.started')
+    emit(db, 15, 'review.completed')
+    emit(db, 16, 'owner.waiting')
+    emit(db, 17, 'quota.exhausted')
+    emit(db, 18, 'internet.down')
+    emit(db, 19, 'sleep.paused')
+    emit(db, 20, 'phase.merging')
+    emit(db, 21, 'release.started')
+    emit(db, 22, 'release.published')
+    emit(db, 23, 'run.finished', phase=None)
+    assert db.verify_event_chain()
+    intervals = derive_timeline(db, start)
+    assert intervals[0]['start'] == stamp(0)
+    assert intervals[-1]['end'] == stamp(23)
+    assert all(a['end'] == b['start'] for a, b in zip(intervals, intervals[1:]))
+    assert all(datetime.fromisoformat(i['start']) < datetime.fromisoformat(i['end']) for i in intervals)
+    assert {i['kind'] for i in intervals} == {'unattributed', 'coding', 'fix', 'ci_wait', 'ci_run', 'ci_rerun', 'review', 'owner_wait', 'quota_wait', 'internet_down', 'sleep_pause', 'merge', 'release'}
+    assert {i['attempt_id'] for i in intervals if i['kind'] == 'fix'} == {fix1, fix2}
+    code = next(i for i in intervals if i['attempt_id'] == first)
+    assert (code['phase'], code['task'], code['stage'], code['engine']) == ('phase', 'task', 'CODE', 'fake')
+    assert all(i['classification'] == 'waiting' for i in intervals if i['kind'] in {'ci_wait', 'owner_wait', 'quota_wait', 'internet_down', 'sleep_pause'})
+    assert all(i['classification'] == 'working' for i in intervals if i['kind'] in {'coding', 'fix', 'review', 'ci_run', 'ci_rerun', 'merge', 'release'})
+    assert all(i['classification'] == 'unknown' for i in intervals if i['kind'] == 'unattributed')
+
+
+def test_overlap_and_completed_pause_are_deterministic(db):
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, 'phase.implementing')
+    attempt(db, 'CODE', 2, 8)
+    later = attempt(db, 'REVIEW', 4, 6)
+    emit(db, 9, 'run.paused')
+    intervals = derive_timeline(db, start)
+    assert [(i['start'], i['end']) for i in intervals if i['attempt_id'] == later] == [(stamp(4), stamp(6))]
+    assert intervals[-1]['end'] == stamp(9)
+
+
+def test_empty_missing_and_invalid_runs(db):
+    assert derive_timeline(db, 1) == []
+    assert derive_errors(db, 1) == {'classified': [], 'unclassified': []}
+    start = emit(db, 0, 'run.started')
+    assert derive_timeline(db, start) == []
+    emit(db, 1, 'run.started')
+    assert derive_timeline(db, start) == []
+
+
+@pytest.mark.parametrize(('value', 'category'), [
+    ('ci.failed', 'ci_test_failure'), ('build_failed', 'build_failure'), ('p1', 'review_p1'),
+    ('p2', 'review_p2'), ('timed_out', 'timeout'), ('quota.exhausted', 'quota'),
+    ('auth_loss', 'login'), ('network_error', 'internet'), ('merge_conflict', 'merge_conflict'),
+    ('flaky_infra', 'flaky'), ('branch_protection.missing', 'gate_blocked'), ('owner_rejected', 'owner_rejected'),
+])
+def test_error_mapping(value, category):
+    assert classify_error(value) == category
+    assert category in ERROR_TAXONOMY
+
+
+def test_errors_preserve_unknown_and_failed_records(db):
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, 'quota.exhausted', level='warn')
+    emit(db, 2, 'new.failure', level='error')
+    attempt(db, 'CODE', 3, 4, outcome='retry', rc=1)
+    emit(db, 5, 'run.finished')
+    result = derive_errors(db, start)
+    assert [r['error_type'] for r in result['classified']] == ['quota']
+    assert {r['value'] for r in result['unclassified']} == {'new.failure', 'retry'}
+    assert classify_errors([{'source': 'guard', 'value': 'new_guard'}])['classified'][0]['error_type'] == 'gate_blocked'
+
+
+def test_historical_block_and_guard_are_retained_after_resume(db):
+    start = emit(db, 0, 'run.started')
+    with db.connection:
+        db.connection.execute("INSERT INTO task_transitions (task_id,from_status,to_status,idempotency_key,reason,actor,created_at) VALUES ('task','RUNNING','BLOCKED','key','previous_unknown_block','engine',?)", (stamp(2),))
+        db.connection.execute("INSERT INTO guard_results (phase_id,guard,passed,detail,created_at) VALUES ('phase','new_guard',0,'failed',?)", (stamp(3),))
+        db.connection.execute("INSERT INTO guard_results (phase_id,guard,passed,detail,created_at) VALUES ('phase','passed_guard',1,'ok',?)", (stamp(3),))
+    emit(db, 4, 'run.finished')
+    result = derive_errors(db, start)
+    assert [(r['value'], r['error_type']) for r in result['classified']] == [('new_guard', 'gate_blocked')]
+    assert [r['value'] for r in result['unclassified']] == ['previous_unknown_block']
+
+
+def test_current_failure_reason_is_not_dropped(db):
+    start = emit(db, 0, 'run.started')
+    with db.connection:
+        db.connection.execute("UPDATE tasks SET failure_reason = 'new_failure', updated_at = ? WHERE id = 'task'", (stamp(2),))
+    emit(db, 3, 'run.finished')
+    assert [r['value'] for r in derive_errors(db, start)['unclassified']] == ['new_failure']
