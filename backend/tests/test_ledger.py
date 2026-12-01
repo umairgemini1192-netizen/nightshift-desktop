@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 
 import pytest
 
@@ -131,3 +131,46 @@ def test_current_failure_reason_is_not_dropped(db):
         db.connection.execute("UPDATE tasks SET failure_reason = 'new_failure', updated_at = ? WHERE id = 'task'", (stamp(2),))
     emit(db, 3, 'run.finished')
     assert [r['value'] for r in derive_errors(db, start)['unclassified']] == ['new_failure']
+
+
+def test_scoped_summaries_and_lesson_feed(db):
+    from nightshift.ledger import summarize_ledger, lesson_error_occurrences
+    from nightshift.lessons import LessonsLibrary
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, 'phase.implementing')
+    attempt(db, 'CODE', 2, 3, outcome='timeout', rc=1)
+    emit(db, 4, 'ci.waiting')
+    emit(db, 5, 'timeout', level='error')
+    emit(db, 6, 'unknown.problem', level='error')
+    emit(db, 7, 'run.finished')
+    summary = summarize_ledger(db, 'night', start)
+    assert summary['time_seconds'] == {'unknown': 1, 'working': 3, 'waiting': 3}
+    assert summary['time_by_kind']['ci_wait'] == 3
+    assert summary['errors_by_type'] == {'timeout': 2, 'unclassified': 1}
+    assert summary['errors_by_engine'] == {'fake': 1}
+    assert summary['repeat_errors'] == [{'error_type': 'timeout', 'signature': 'timeout', 'occurrences': 2}]
+    assert len(summary['unclassified']) == 1
+    phase = summarize_ledger(db, 'phase', 'phase')
+    assert phase['time_seconds'] == {'working': 3, 'waiting': 3}
+    assert phase['errors_by_type'] == summary['errors_by_type']
+    assert summarize_ledger(db, 'night', '2026-11-30') == summary
+    assert summarize_ledger(db, 'project', 'p')['time_seconds'] == {}
+    library = LessonsLibrary(db)
+    library.add(id='l', kind='lesson', text='Avoid timeout', tags={'error_type': ['timeout']}, replay={'x': 1}, created_at=stamp(1))
+    occurrences = lesson_error_occurrences(db, 'night', start)
+    assert len(occurrences) == 2
+    for entry in occurrences:
+        library.record_occurrence(entry['tag'], occurred_at=entry['occurred_at'])
+    assert library.repeat_mistake_rate() == {'occurrences': 2, 'repeats': 2, 'rate': 1.0}
+    with pytest.raises(ValueError):
+        summarize_ledger(db, 'invalid', 'p')
+
+
+def test_project_runs_use_persisted_marker(db):
+    from nightshift.ledger import summarize_ledger
+    start = EventBus(db).emit(Event(kind='run.started', plain_text='Started run for P (project p).', ts=stamp(0)))
+    emit(db, 1, 'phase.implementing')
+    emit(db, 3, 'run.finished')
+    assert summarize_ledger(db, 'project', 'p') == summarize_ledger(db, 'night', start)
+    assert summarize_ledger(db, 'project', 'missing')['time_seconds'] == {}
+

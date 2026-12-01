@@ -186,3 +186,109 @@ def derive_errors(store: Store, run_start_id: int) -> dict[str, list[dict[str, A
                     if task[field]:
                         records.append({'source': field, 'value': task[field], 'record': task})
     return classify_errors(records)
+
+
+def run_ids(store: Store, project_id: str | None = None) -> list[int]:
+    """Find run starts; project identity comes from the persisted start marker."""
+    project = store.get_project(project_id) if project_id else None
+    if project_id and not project:
+        return []
+    markers = ({f"Started run for {project['name']} (project {project_id}).",
+                f"Started run for {project['name']}."} if project else None)
+    return [r['id'] for r in store.connection.execute(
+        "SELECT id, plain_text FROM events WHERE kind = 'run.started' ORDER BY id")
+        if markers is None or r['plain_text'] in markers]
+
+
+def _error_phase(store: Store, item: dict[str, Any]) -> str | None:
+    record = item['record']
+    if record.get('phase_id'):
+        return record['phase_id']
+    task_id = record.get('task_id') or (record.get('id') if item['source'] in ('block_reason', 'failure_reason') else None)
+    if task_id:
+        row = store.connection.execute('SELECT phase_id FROM tasks WHERE id = ?', (task_id,)).fetchone()
+        return row['phase_id'] if row else None
+    return None
+
+
+def scoped_ledger(store: Store, scope: str, identifier: str | int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select recorded intervals and errors for a phase, project, run ID, or UTC date.
+
+    A night ID is either a run start event ID or the date prefix of its start timestamp.
+    Project-wide run time includes unattributed intervals only when the start marker identifies the project.
+    """
+    if scope not in ('phase', 'night', 'project') or not str(identifier).strip():
+        raise ValueError('scope must be phase, night, or project with an id')
+    ids = run_ids(store, str(identifier) if scope == 'project' else None)
+    if scope == 'night':
+        key = str(identifier)
+        ids = [i for i in ids if str(i) == key or store.connection.execute(
+            'SELECT ts FROM events WHERE id = ?', (i,)).fetchone()['ts'][:10] == key]
+    intervals, errors = [], []
+    for run_id in ids:
+        timeline = derive_timeline(store, run_id)
+        result = derive_errors(store, run_id)
+        records = result['classified'] + result['unclassified']
+        if scope == 'phase':
+            timeline = [i for i in timeline if i['phase'] == str(identifier)]
+            records = [e for e in records if _error_phase(store, e) == str(identifier)]
+        intervals.extend(timeline)
+        errors.extend(records)
+    return intervals, errors
+
+
+def summarize_ledger(store: Store, scope: str, identifier: str | int) -> dict[str, Any]:
+    """Summarize measured seconds and recorded errors without filling missing data."""
+    intervals, errors = scoped_ledger(store, scope, identifier)
+    totals: dict[str, float] = {}
+    kinds: dict[str, float] = {}
+    types: dict[str, int] = {}
+    engines: dict[str, int] = {}
+    signatures: dict[tuple[str, str], int] = {}
+    for item in intervals:
+        seconds = (_time(item['end']) - _time(item['start'])).total_seconds()
+        totals[item['classification']] = totals.get(item['classification'], 0) + seconds
+        kinds[item['kind']] = kinds.get(item['kind'], 0) + seconds
+    for item in errors:
+        category = item['error_type']
+        types[category] = types.get(category, 0) + 1
+        engine = item['record'].get('engine_id')
+        if engine:
+            engines[engine] = engines.get(engine, 0) + 1
+        signature = str(item.get('value') or '').strip().casefold()
+        if signature:
+            key = (category, signature)
+            signatures[key] = signatures.get(key, 0) + 1
+    return {'time_seconds': totals, 'time_by_kind': kinds, 'errors_by_type': types,
+            'errors_by_engine': engines,
+            'repeat_errors': [{'error_type': k[0], 'signature': k[1], 'occurrences': n}
+                              for k, n in sorted(signatures.items()) if n > 1],
+            'unclassified': [e for e in errors if e['error_type'] == 'unclassified']}
+
+
+def lesson_error_occurrences(store: Store, scope: str, identifier: str | int) -> list[dict[str, Any]]:
+    """Expose timestamped error tags for the lessons occurrence feed.
+
+    No writes are made: derived sources may describe the same failure more than once,
+    so automatically recording them would inflate the existing rate.
+    """
+    _, errors = scoped_ledger(store, scope, identifier)
+    result = []
+    for item in errors:
+        record = item['record']
+        timestamp = record.get('ts') or record.get('created_at') or record.get('finished_at') or record.get('updated_at')
+        if timestamp and item['error_type'] != 'unclassified':
+            result.append({'tag': item['error_type'], 'occurred_at': timestamp,
+                           'source': item['source'], 'record_id': record.get('id')})
+    return result
+
+
+def time_errors_text(summary: dict[str, Any]) -> str:
+    """Render a concise, safe status line from measured aggregates."""
+    times, errors = summary['time_seconds'], summary['errors_by_type']
+    if not times and not errors:
+        return 'No time or errors recorded yet.'
+    top = sorted(((k, v) for k, v in errors.items() if k != 'unclassified'), key=lambda x: (-x[1], x[0]))[:3]
+    labels = ', '.join(f"{k.replace('_', ' ')}: {v}" for k, v in top) or 'none'
+    return (f"Working: {times.get('working', 0):g} s; waiting: {times.get('waiting', 0):g} s; "
+            f"top errors: {labels}; unclassified: {len(summary['unclassified'])}.")
