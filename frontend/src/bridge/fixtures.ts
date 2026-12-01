@@ -827,7 +827,10 @@ export const LEDGER_INTERVALS = [
   { start: "2026-01-01T00:02:00+00:00", end: "2026-01-01T00:03:00+00:00", phase: "p1", task: null, stage: null, engine: null, attempt_id: null, kind: "ci_wait", classification: "waiting" },
 ];
 export const LEDGER_ERRORS = {
-  classified: [{ source: "outcome", value: "timeout", error_type: "timeout", record: { engine_id: "codex" } }],
+  classified: [
+    { source: "outcome", value: "timeout", error_type: "timeout", record: { engine_id: "codex" } },
+    { source: "outcome", value: "timeout", error_type: "timeout", record: { engine_id: "codex" } },
+  ],
   unclassified: [{ source: "event", value: "unexpected_failure", error_type: "unclassified", record: { plain_text: "Unexpected failure recorded." } }],
 };
 export const LEDGER_SUMMARY = {
