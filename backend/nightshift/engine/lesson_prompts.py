@@ -1,7 +1,7 @@
 """Best-effort lesson context for coding prompts."""
 from pathlib import PurePosixPath
 
-from nightshift.events import Event, EventBus
+from nightshift.events import Event
 from nightshift.lessons import ERROR_TAXONOMY, LessonsLibrary, render_prompt_section
 
 LESSON_PROMPT_MAX_CHARS = 2000
