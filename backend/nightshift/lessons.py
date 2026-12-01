@@ -1,0 +1,156 @@
+"""Durable, portable lessons with explicit owner-approved archival."""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from nightshift.store import Store
+
+DIMENSIONS = frozenset({'project', 'language', 'file_area', 'stage', 'error_type'})
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _tags(tags: dict[str, list[str]]) -> dict[str, list[str]]:
+    if not isinstance(tags, dict) or not tags or set(tags) - DIMENSIONS:
+        raise ValueError('tags must contain known dimensions')
+    result = {}
+    for key, values in tags.items():
+        if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError('tag values must be nonempty strings')
+        result[key] = sorted({v.strip().casefold() for v in values})
+    return result
+
+
+class LessonsLibrary:
+    def __init__(self, store: Store):
+        self.store = store
+
+    def add(self, *, id: str, kind: str, text: str, tags: dict[str, list[str]], replay: dict[str, Any], created_at: str | None = None) -> None:
+        if not id or kind not in ('check', 'lesson') or not text.strip() or not isinstance(replay, dict) or not replay:
+            raise ValueError('lesson requires an id, kind, text, tags and replay')
+        created_at = created_at or _now()
+        if datetime.fromisoformat(created_at.replace('Z', '+00:00')).utcoffset() is None:
+            raise ValueError('timestamp must include timezone')
+        with self.store.connection:
+            self.store.connection.execute(
+                'INSERT INTO lessons (id, kind, text, tags_json, replay_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                (id, kind, text, json.dumps(_tags(tags), sort_keys=True), json.dumps(replay, sort_keys=True), created_at))
+
+    def list_lessons(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        query = 'SELECT * FROM lessons' + ('' if include_archived else ' WHERE archived_at IS NULL') + ' ORDER BY id'
+        return [dict(id=r['id'], kind=r['kind'], text=r['text'], tags=json.loads(r['tags_json']),
+                     replay=json.loads(r['replay_json']), created_at=r['created_at'], archived_at=r['archived_at'])
+                for r in self.store.connection.execute(query)]
+
+    def select_relevant_lessons(self, tags: dict[str, list[str]], max_chars: int) -> list[dict[str, Any]]:
+        """Match shared dimensions, reject conflicts, and include only complete entries within the rendered cap."""
+        query = _tags(tags)
+        if max_chars < 0:
+            raise ValueError('max_chars must be nonnegative')
+        selected: list[dict[str, Any]] = []
+        for lesson in self.list_lessons():
+            shared = query.keys() & lesson['tags'].keys()
+            if not shared or any(not set(query[k]).intersection(lesson['tags'][k]) for k in shared):
+                continue
+            candidate = selected + [lesson]
+            if len(render_prompt_section(candidate)) <= max_chars:
+                selected = candidate
+        return selected
+
+    def request_archive(self, lesson_id: str, requested_by: str) -> str:
+        if not requested_by.strip():
+            raise ValueError('requester required')
+        request_id = str(uuid.uuid4())
+        with self.store.connection:
+            self.store.connection.execute('INSERT INTO archive_requests VALUES (?, ?, ?, ?, NULL, NULL)',
+                                          (request_id, lesson_id, requested_by, _now()))
+        return request_id
+
+    def approve_archive(self, request_id: str, owner: str) -> None:
+        if not owner.strip():
+            raise ValueError('owner approval required')
+        now = _now()
+        with self.store.connection:
+            row = self.store.connection.execute('SELECT * FROM archive_requests WHERE id = ?', (request_id,)).fetchone()
+            if row is None or row['approved_at'] is not None:
+                raise ValueError('pending archive request required')
+            self.store.connection.execute('UPDATE archive_requests SET approved_by = ?, approved_at = ? WHERE id = ?', (owner, now, request_id))
+            self.store.connection.execute('UPDATE lessons SET archived_at = ? WHERE id = ? AND archived_at IS NULL', (now, row['lesson_id']))
+
+    def record_occurrence(self, tag: str, *, occurred_at: str | None = None, id: str | None = None) -> None:
+        if not tag.strip():
+            raise ValueError('tag required')
+        when = occurred_at or _now()
+        dt = datetime.fromisoformat(when.replace('Z', '+00:00'))
+        if dt.utcoffset() is None:
+            raise ValueError('timestamp must include timezone')
+        with self.store.connection:
+            self.store.connection.execute('INSERT INTO lesson_occurrences VALUES (?, ?, ?)', (id or str(uuid.uuid4()), tag.strip().casefold(), when))
+
+    def repeat_mistake_rate(self) -> dict[str, float | int]:
+        """Fraction of occurrences whose tag belonged to a lesson created strictly earlier."""
+        lessons = self.list_lessons(include_archived=True)
+        rows = self.store.connection.execute('SELECT tag, occurred_at FROM lesson_occurrences').fetchall()
+        earliest: dict[str, datetime] = {}
+        for lesson in lessons:
+            created = datetime.fromisoformat(lesson['created_at'].replace('Z', '+00:00'))
+            for values in lesson['tags'].values():
+                for tag in values:
+                    earliest[tag] = min(earliest.get(tag, created), created)
+        repeats = sum(1 for r in rows if r['tag'] in earliest and datetime.fromisoformat(r['occurred_at'].replace('Z', '+00:00')) > earliest[r['tag']])
+        return {'occurrences': len(rows), 'repeats': repeats, 'rate': repeats / len(rows) if rows else 0.0}
+
+    def export_library(self) -> str:
+        # Archive state and approvals stay local: importing cannot impersonate an owner.
+        lessons = self.list_lessons()
+        return json.dumps({'version': 1, 'lessons': [{k: v for k, v in lesson.items() if k != 'archived_at'} for lesson in lessons]}, sort_keys=True)
+
+    def import_library(self, payload: str) -> int:
+        data = json.loads(payload)
+        if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('lessons'), list):
+            raise ValueError('invalid library')
+        added = 0
+        # Savepoint makes conflicts and malformed imports atomic, including inside a caller transaction.
+        conn = self.store.connection
+        conn.execute('SAVEPOINT lesson_import')
+        try:
+            existing = {row['id']: row for row in self.list_lessons(include_archived=True)}
+            for item in data['lessons']:
+                if set(item) != {'id', 'kind', 'text', 'tags', 'replay', 'created_at'}:
+                    raise ValueError('invalid lesson fields')
+                normalized = dict(item, tags=_tags(item['tags']))
+                if item['id'] in existing:
+                    prior = {k: v for k, v in existing[item['id']].items() if k != 'archived_at'}
+                    if prior != normalized:
+                        raise ValueError('conflicting lesson id')
+                    continue
+                # Do not use add(): its transaction context would end the savepoint.
+                if item['kind'] not in ('check', 'lesson') or not item['id'] or not item['text'].strip() or not isinstance(item['replay'], dict) or not item['replay']:
+                    raise ValueError('invalid lesson')
+                dt = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
+                if dt.utcoffset() is None:
+                    raise ValueError('timestamp must include timezone')
+                conn.execute('INSERT INTO lessons VALUES (?, ?, ?, ?, ?, ?, NULL)', (item['id'], item['kind'], item['text'], json.dumps(normalized['tags'], sort_keys=True), json.dumps(item['replay'], sort_keys=True), item['created_at']))
+                existing[item['id']] = dict(normalized, archived_at=None)
+                added += 1
+            conn.execute('RELEASE lesson_import')
+        except Exception:
+            conn.execute('ROLLBACK TO lesson_import')
+            conn.execute('RELEASE lesson_import')
+            raise
+        return added
+
+    def seed(self) -> int:
+        return self.import_library(Path(__file__).with_name('lessons_seed.json').read_text(encoding='utf-8'))
+
+
+def render_prompt_section(lessons: list[dict[str, Any]]) -> str:
+    if not lessons:
+        return ''
+    return 'Relevant lessons:\n' + ''.join(f"- [{lesson['kind']}] {lesson['text']}\n" for lesson in lessons)
