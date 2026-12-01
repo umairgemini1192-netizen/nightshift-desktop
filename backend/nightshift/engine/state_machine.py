@@ -600,8 +600,7 @@ class EngineStateMachine:
                     self.scheduler.circuit_breaker.record_phase_result(parked=True)
 
                 # Update deck data & morning digest after each phase
-                deck = generate_deck_data(self.store, project.id, current_phase_title=phase.title)
-                write_morning_digest(project.output_dir, project.name, summary_rows, deck)
+                self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
 
         finally:
             set_keep_awake(False)
@@ -621,9 +620,29 @@ class EngineStateMachine:
                 ))
 
         if summary_rows:
-            deck = generate_deck_data(self.store, project.id)
-            write_morning_digest(project.output_dir, project.name, summary_rows, deck)
+            self._write_digest_safely(project, summary_rows)
         return summary_rows
+
+    def _write_digest_safely(
+        self, project: ProjectConfig, summary_rows: list[dict[str, Any]], *, current_phase_title: str | None = None,
+    ) -> None:
+        try:
+            if current_phase_title is None:
+                deck = generate_deck_data(self.store, project.id)
+            else:
+                deck = generate_deck_data(self.store, project.id, current_phase_title=current_phase_title)
+            write_morning_digest(project.output_dir, project.name, summary_rows, deck)
+        except Exception:
+            logger.warning("Could not write the morning digest.", exc_info=True)
+            try:
+                self.events.emit(Event(
+                    kind="digest.failed",
+                    level="warn",
+                    plain_text="The morning digest could not be updated. The run is unaffected.",
+                    payload={"project_id": project.id},
+                ))
+            except Exception:
+                logger.warning("Could not record the morning digest warning.", exc_info=True)
 
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)
