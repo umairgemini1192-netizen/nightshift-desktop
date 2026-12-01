@@ -182,6 +182,7 @@ function sanitizeDeck_(raw) {
     },
     needs_you: capList_(raw.needs_you, 3, 120),
     done_tonight: capList_(raw.done_tonight, 12, 100),
+    time_errors: capStr_(raw.time_errors, 240),
     next: capList_(raw.next, 3, 100),
     phases: phases,
   };
@@ -354,6 +355,7 @@ function renderProjectCard_(body, entry, nowMs) {
     appendSection_(cell, 'NEEDS YOU', deck.needs_you.join(' | '), TOKENS.red);
   }
   appendSection_(cell, 'DONE THIS RUN', deck.done_tonight.length ? deck.done_tonight.join(', ') : 'None yet');
+  appendSection_(cell, 'TIME AND ERRORS', deck.time_errors || 'No time or errors recorded yet.');
   appendSection_(cell, 'NEXT', deck.next.length ? deck.next.join(', ') : 'None queued');
 
   const minsAgo = Math.floor(ageMs / 60000);

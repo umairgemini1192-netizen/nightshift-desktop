@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 
 import pytest
 
@@ -131,3 +131,81 @@ def test_current_failure_reason_is_not_dropped(db):
         db.connection.execute("UPDATE tasks SET failure_reason = 'new_failure', updated_at = ? WHERE id = 'task'", (stamp(2),))
     emit(db, 3, 'run.finished')
     assert [r['value'] for r in derive_errors(db, start)['unclassified']] == ['new_failure']
+
+
+def test_scoped_summaries_and_lesson_feed(db):
+    from nightshift.ledger import summarize_ledger, lesson_error_occurrences
+    from nightshift.lessons import LessonsLibrary
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, 'phase.implementing')
+    attempt(db, 'CODE', 2, 3, outcome='timeout', rc=1)
+    emit(db, 4, 'ci.waiting')
+    emit(db, 5, 'timeout', level='error')
+    emit(db, 6, 'unknown.problem', level='error')
+    emit(db, 7, 'run.finished')
+    summary = summarize_ledger(db, 'night', start)
+    assert summary['time_seconds'] == {'unknown': 1, 'working': 3, 'waiting': 3}
+    assert summary['time_by_kind']['ci_wait'] == 3
+    assert summary['errors_by_type'] == {'timeout': 2, 'unclassified': 1}
+    assert summary['errors_by_engine'] == {'fake': 1}
+    assert summary['repeat_errors'] == [{'error_type': 'timeout', 'signature': 'timeout', 'occurrences': 2}]
+    assert len(summary['unclassified']) == 1
+    phase = summarize_ledger(db, 'phase', 'phase')
+    assert phase['time_seconds'] == {'working': 3, 'waiting': 3}
+    assert phase['errors_by_type'] == summary['errors_by_type']
+    assert summarize_ledger(db, 'night', '2026-11-30') == summary
+    assert summarize_ledger(db, 'project', 'p')['time_seconds'] == {}
+    library = LessonsLibrary(db)
+    library.add(id='l', kind='lesson', text='Avoid timeout', tags={'error_type': ['timeout']}, replay={'x': 1}, created_at=stamp(1))
+    occurrences = lesson_error_occurrences(db, 'night', start)
+    assert len(occurrences) == 2
+    for entry in occurrences:
+        library.record_occurrence(entry['tag'], occurred_at=entry['occurred_at'])
+    assert library.repeat_mistake_rate() == {'occurrences': 2, 'repeats': 2, 'rate': 1.0}
+    with pytest.raises(ValueError):
+        summarize_ledger(db, 'invalid', 'p')
+
+
+def test_project_runs_use_persisted_marker(db):
+    from nightshift.ledger import summarize_ledger
+    start = EventBus(db).emit(Event(kind='run.started', plain_text='Started run for P (project p).', ts=stamp(0)))
+    emit(db, 1, 'phase.implementing')
+    emit(db, 3, 'run.finished')
+    assert summarize_ledger(db, 'project', 'p') == summarize_ledger(db, 'night', start)
+    assert summarize_ledger(db, 'project', 'missing')['time_seconds'] == {}
+
+
+
+def test_bridge_ledger_calls_and_validation(db):
+    from nightshift.bridge import BridgeAPI
+    from nightshift.modules.registry import ModuleRegistry
+    bridge = BridgeAPI(db, EventBus(db), ModuleRegistry())
+    start = emit(db, 0, 'run.started')
+    emit(db, 1, 'phase.implementing')
+    emit(db, 2, 'timeout', level='error')
+    emit(db, 3, 'run.finished')
+    assert bridge.call('ledger.timeline', {'runId': start})['data'] == derive_timeline(db, start)
+    assert bridge.call('ledger.summary', {'scope': 'phase', 'id': 'phase'})['data']['errors_by_type'] == {'timeout': 1}
+    assert bridge.call('ledger.errors', {'scope': 'night', 'id': start})['data']['classified'][0]['error_type'] == 'timeout'
+    assert not bridge.call('ledger.timeline', {})['ok']
+    assert not bridge.call('ledger.summary', {'scope': 'bad', 'id': 'x'})['ok']
+
+
+def test_digest_and_phone_show_latest_completed_run(db, tmp_path):
+    from nightshift.engine.deck import generate_deck_data, write_morning_digest
+    from nightshift.engine.phone_deck import build_phone_deck
+    empty_phone = build_phone_deck(db, 'p')
+    assert empty_phone['time_errors'] == 'No time or errors recorded yet.'
+    empty_digest = write_morning_digest(tmp_path, 'P', []).read_text(encoding='utf-8')
+    assert '## Time and errors\n\nNo time or errors recorded yet.' in empty_digest
+    EventBus(db).emit(Event(kind='run.started', plain_text='Started run for P (project p).', ts=stamp(0)))
+    emit(db, 1, 'phase.implementing')
+    emit(db, 3, 'ci.waiting')
+    emit(db, 4, 'timeout', level='error')
+    emit(db, 5, 'unknown.problem', level='error')
+    emit(db, 6, 'run.finished')
+    expected = 'Working: 2 s; waiting: 3 s; top errors: timeout: 1; unclassified: 1.'
+    assert build_phone_deck(db, 'p')['time_errors'] == expected
+    deck = generate_deck_data(db, 'p')
+    assert deck['time_errors'] == expected
+    assert expected in write_morning_digest(tmp_path, 'P', [], deck).read_text(encoding='utf-8')

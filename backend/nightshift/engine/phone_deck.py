@@ -8,6 +8,7 @@ from typing import Any
 
 from nightshift.engine.verify import redact_secrets
 from nightshift.store import Store
+from nightshift.ledger import latest_project_summary, time_errors_text
 
 PAUSE_MESSAGES = {
     "owner_pause": "You paused the run. Resume when you are ready.",
@@ -112,6 +113,7 @@ def build_phone_deck(store: Store, project_id: str) -> dict[str, Any]:
         now_eta = _label(_estimate_eta(store, 1 + len(upcoming), now_step, now_engine), 40)
 
     return {
+        "time_errors": _label(time_errors_text(latest_project_summary(store, resolved_id)), 240) if hasattr(store, "connection") else "No time or errors recorded yet.",
         "project": _label(project.get("name") or resolved_id or "nightshift", 60),
         "state": state,
         "headline": _label(headline, 140),
