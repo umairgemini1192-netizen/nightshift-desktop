@@ -123,3 +123,11 @@ def test_historical_block_and_guard_are_retained_after_resume(db):
     result = derive_errors(db, start)
     assert [(r['value'], r['error_type']) for r in result['classified']] == [('new_guard', 'gate_blocked')]
     assert [r['value'] for r in result['unclassified']] == ['previous_unknown_block']
+
+
+def test_current_failure_reason_is_not_dropped(db):
+    start = emit(db, 0, 'run.started')
+    with db.connection:
+        db.connection.execute("UPDATE tasks SET failure_reason = 'new_failure', updated_at = ? WHERE id = 'task'", (stamp(2),))
+    emit(db, 3, 'run.finished')
+    assert [r['value'] for r in derive_errors(db, start)['unclassified']] == ['new_failure']

@@ -181,6 +181,8 @@ def derive_errors(store: Store, run_start_id: int) -> dict[str, list[dict[str, A
                 transition = dict(row)
                 if start <= _time(transition['created_at']) <= end:
                     records.append({'source': 'transition', 'value': transition['reason'], 'record': transition})
-            if task['block_reason'] and start <= _time(task['updated_at']) <= end:
-                records.append({'source': 'block_reason', 'value': task['block_reason'], 'record': task})
+            if start <= _time(task['updated_at']) <= end:
+                for field in ('block_reason', 'failure_reason'):
+                    if task[field]:
+                        records.append({'source': field, 'value': task[field], 'record': task})
     return classify_errors(records)
