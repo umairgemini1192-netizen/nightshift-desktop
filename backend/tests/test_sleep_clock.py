@@ -35,7 +35,12 @@ def test_runner_timeout_survives_suspend(monkeypatch):
 
     monkeypatch.setattr(base, "SleepClock", lambda: clock)
     monkeypatch.setattr(base, "resolve_bin", lambda _: "runner")
-    monkeypatch.setattr(base.subprocess, "Popen", lambda *a, **kw: Process())
+    def popen(*args, **kwargs):
+        kwargs["stdout"].write(b"done")
+        kwargs["stdout"].flush()
+        return Process()
+
+    monkeypatch.setattr(base.subprocess, "Popen", popen)
     monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda _: None)
     assert base.run_subprocess_with_timeout(["runner"], timeout_seconds=10) == (0, "done", "", False)
     assert calls == [5.0, 5.0]

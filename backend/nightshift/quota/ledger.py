@@ -102,6 +102,8 @@ class QuotaLedger:
         custom_patterns: list[str] | None = None,
     ) -> bool:
         """Return True if the runner output indicates a quota, rate limit, or transient failure."""
+        if stderr.startswith("Runner idle hang:"):
+            return False
         if rc == 127:
             return True
         blob = f"{stdout}\n{stderr}".lower()

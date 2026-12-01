@@ -246,23 +246,24 @@ def reset_runner_stop(thread_id: int) -> None:
         _stopped_threads.discard(thread_id)
 
 
+def _kill_process_tree(proc: subprocess.Popen, job: int | None) -> None:
+    if sys.platform == "win32":
+        if job is not None:
+            ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(job), 1)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
+    else:
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass
+
+
 def stop_runner_process(thread_id: int) -> None:
     with _process_lock:
         _stopped_threads.add(thread_id)
         active = _active_processes.get(thread_id)
-        if active is None:
-            return
-        proc, job = active
-        if sys.platform == "win32":
-            if job is not None:
-                # Terminating the job kills descendants even if the parent exits first.
-                ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(job), 1)
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
-        else:
-            try:
-                os.killpg(proc.pid, 9)
-            except ProcessLookupError:
-                pass
+        if active is not None:
+            _kill_process_tree(*active)
 
 
 def _process_cpu_time(proc: subprocess.Popen) -> int | None:
@@ -403,14 +404,13 @@ def run_subprocess_with_timeout(
                             ):
                                 last_activity = now
                             sizes, cpu = new_sizes, new_cpu
-                            if now - last_scan >= 30 or now - last_activity >= idle_limit_seconds:
+                            if now - last_scan >= 30:
                                 scan_started = time.time()
                                 if _worktree_changed(cwd, scan_since):
                                     last_activity = now
                                 scan_since, last_scan = scan_started, now
                             if now - last_activity >= idle_limit_seconds:
-                                stop_runner_process(threading.get_ident())
-                                reset_runner_stop(threading.get_ident())
+                                _kill_process_tree(proc, job_handle)
                                 try:
                                     proc.communicate(timeout=10)
                                 except Exception:
@@ -424,15 +424,7 @@ def run_subprocess_with_timeout(
                     raw_out, raw_err = raw_out.strip(), raw_err.strip()
                 return proc.returncode, _truncate_output(raw_out, max_output_bytes), _truncate_output(raw_err, max_output_bytes), False
             except subprocess.TimeoutExpired:
-                _close_windows_job(job_handle)
-                job_handle = None
-                if sys.platform == "win32":
-                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
-                else:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                _kill_process_tree(proc, job_handle)
                 try:
                     proc.communicate(timeout=10)
                 except Exception:

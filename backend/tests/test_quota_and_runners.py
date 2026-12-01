@@ -244,3 +244,81 @@ def test_agy_isolation_probe_launch_closes_stdin(monkeypatch, tmp_path):
     monkeypatch.setattr(base.subprocess, "Popen", lambda cmd, **kwargs: calls.append((cmd, kwargs)) or Process())
     assert _default_exec(["agy", "--version"], tmp_path, {}, 5)[0] == 0
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
+
+
+@pytest.mark.parametrize("activity", ["silent", "output", "file", "cpu", "disabled"])
+def test_idle_watchdog_activity_and_cleanup(tmp_path, monkeypatch, activity):
+    import os
+    import subprocess
+    from nightshift.runners import base
+
+    ticks = {"value": 0, "calls": 0, "killed": False}
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    temp_root = tmp_path / "capture"
+    temp_root.mkdir()
+    monkeypatch.setattr(base.tempfile, "tempdir", str(temp_root))
+    monkeypatch.setattr(base, "resolve_bin", lambda _: "runner")
+    monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda _: None)
+    monkeypatch.setattr(base, "_process_cpu_time", lambda _: ticks["value"] if activity == "cpu" else None)
+    monkeypatch.setattr(base, "_kill_process_tree", lambda *args: ticks.update(killed=True))
+    monkeypatch.setattr(base, "SleepClock", lambda: type("Clock", (), {"elapsed": lambda self: ticks["value"]})())
+
+    class Process:
+        pid = 42
+        returncode = 0
+
+        def __init__(self, **kwargs):
+            self.output = kwargs["stdout"]
+
+        def communicate(self, timeout):
+            if ticks["killed"]:
+                return None, None
+            ticks["calls"] += 1
+            if ticks["calls"] == 9:
+                return None, None
+            ticks["value"] += 5
+            if activity == "output":
+                self.output.write(b"working\n")
+                self.output.flush()
+            if activity == "file":
+                path = worktree / "change"
+                path.write_text(str(ticks["calls"]))
+                os.utime(path, (base.time.time() + 1, base.time.time() + 1))
+            raise subprocess.TimeoutExpired("runner", timeout)
+
+    monkeypatch.setattr(base.subprocess, "Popen", lambda *args, **kwargs: Process(**kwargs))
+    rc, out, err, timed_out = base.run_subprocess_with_timeout(
+        ["runner"], cwd=worktree, timeout_seconds=60,
+        idle_limit_seconds=0 if activity == "disabled" else 35,
+    )
+    assert ticks["killed"] == (activity == "silent")
+    assert (rc, timed_out) == ((1, False) if activity == "silent" else (0, False))
+    assert err.startswith(base.IDLE_HANG_MARKER) == (activity == "silent")
+    assert out == ("\n".join(["working"] * 8) if activity == "output" else "")
+    assert list(temp_root.iterdir()) == []
+
+
+def test_runner_capture_preserves_output_and_newlines():
+    import sys
+    from nightshift.runners.base import run_subprocess_with_timeout
+
+    cmd = [sys.executable, "-c", "import os; os.write(1, b'  a\\r\\nb\\xff  '); os.write(2, b' error\\r\\n')"]
+    assert run_subprocess_with_timeout(cmd) == (0, "a\nb\ufffd", "error", False)
+    assert run_subprocess_with_timeout(cmd, strip_output=False) == (0, "  a\r\nb\ufffd  ", " error\r\n", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_class", [AgyRunner, ClaudeRunner, CodexRunner, GeminiRunner, TemplateRunner])
+async def test_idle_hang_recorded_as_failure_not_quota(tmp_path, monkeypatch, runner_class):
+    from nightshift.runners.base import IDLE_HANG_MARKER
+    module = runner_class.__module__
+    monkeypatch.setattr(f"{module}.run_subprocess_with_timeout", lambda *a, **k: (1, "quota exceeded", IDLE_HANG_MARKER + " no output", False))
+    with Store(tmp_path / "ledger.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store)
+        runner = TemplateRunner("custom", ["custom"], quota_ledger=ledger, quota_patterns=["idle"]) if runner_class is TemplateRunner else runner_class(ledger)
+        result = await runner.run("work", tmp_path)
+        assert result.idle_hang and result.rc == 1 and not result.quota_error
+        assert not ledger.is_quota_or_transient_error(result.rc, result.stdout, result.stderr, ["idle"])
+        assert [row["event"] for row in store.get_ledger_entries()] == ["idle_hang"]
