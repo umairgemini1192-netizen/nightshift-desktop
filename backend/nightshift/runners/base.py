@@ -433,6 +433,10 @@ def run_subprocess_with_timeout(
             except Exception as e:
                 if proc.poll() is None:
                     _kill_process_tree(proc, job_handle)
+                    try:
+                        proc.communicate(timeout=10)
+                    except Exception:
+                        pass
                 return 1, "", str(e), False
             finally:
                 with _process_lock:
