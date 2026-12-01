@@ -114,7 +114,8 @@ def test_proven_runner_command_lines(tmp_path: Path) -> None:
     claude = ClaudeRunner()
     claude_cmd = claude.build_command(prompt, model="claude-3-7-sonnet", effort="high")
     assert claude_cmd == [
-        "claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--output-format", "text",
+        "claude", "-p", prompt, "--permission-mode", "bypassPermissions",
+        "--allowedTools", "Read Edit Write MultiEdit Glob Grep Bash NotebookEdit", "--output-format", "text",
         "--model", "claude-3-7-sonnet", "--effort", "high"
     ]
 
@@ -447,3 +448,76 @@ def test_unexpected_watchdog_error_kills_runner_process(tmp_path, monkeypatch):
     rc, out, err, timed_out = base.run_subprocess_with_timeout(["runner"], timeout_seconds=10)
     assert rc == 1 and "boom" in err and not timed_out
     assert len(killed) == 1
+
+
+def test_runner_env_drops_inherited_claude_session_and_preserves_explicit_overrides(monkeypatch):
+    from nightshift.runners.base import build_scrubbed_env
+
+    inherited = {
+        "CLAUDE_CODE_FOO": "session", "CLAUDECODE": "session", "CLAUDE_SESSION_ID": "session",
+        "ANTHROPIC_BASE_URL": "inherited", "ANTHROPIC_API_KEY": "inherited",
+        "ANTHROPIC_AUTH_TOKEN": "inherited",
+    }
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PATH", "test-path")
+    # Even callers extending the allowlist cannot accidentally inherit these values.
+    env = build_scrubbed_env(allowed_keys=("PATH", *inherited))
+    assert env["PATH"] == "test-path"
+    assert not inherited.keys() & env.keys()
+    explicit = {"ANTHROPIC_BASE_URL": "configured", "ANTHROPIC_AUTH_TOKEN": "configured-token"}
+    assert all(build_scrubbed_env(extra_env=explicit)[key] == value for key, value in explicit.items())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", [AgyRunner(), ClaudeRunner(), CodexRunner(), GeminiRunner(),
+                                    TemplateRunner("custom", ["custom-ai", "{prompt}"],
+                                                   env={"ANTHROPIC_BASE_URL": "configured",
+                                                        "ANTHROPIC_AUTH_TOKEN": "configured-token"})])
+async def test_agent_child_receives_scrubbed_environment(runner, monkeypatch, tmp_path):
+    from nightshift.runners import base
+
+    calls = []
+    class Process:
+        pid = 1234
+        returncode = 0
+        def communicate(self, timeout=None):
+            return "ok", ""
+
+    for key in ("CLAUDE_CODE_FOO", "CLAUDECODE", "CLAUDE_SESSION_ID", "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.setenv(key, "inherited")
+    monkeypatch.setattr(base, "resolve_bin", lambda name: name)
+    monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda pid: None)
+    monkeypatch.setattr(base.subprocess, "Popen", lambda cmd, **kwargs: calls.append(kwargs) or Process())
+    await runner.run("work", tmp_path)
+    env = calls[0]["env"]
+    assert "PATH" in env
+    assert all(key not in env for key in ("CLAUDE_CODE_FOO", "CLAUDECODE", "CLAUDE_SESSION_ID", "ANTHROPIC_API_KEY"))
+    if isinstance(runner, TemplateRunner):
+        assert env["ANTHROPIC_BASE_URL"] == "configured"
+        assert env["ANTHROPIC_AUTH_TOKEN"] == "configured-token"
+    else:
+        assert "ANTHROPIC_BASE_URL" not in env
+        assert "ANTHROPIC_AUTH_TOKEN" not in env
+
+
+def test_agent_probes_request_scrubbed_env(monkeypatch, tmp_path):
+    from nightshift.engine import logins, router
+    from nightshift.optimizer import agy_fast
+
+    calls = []
+    def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return 0, "ok", "", False
+
+    monkeypatch.setattr(agy_fast, "run_subprocess_with_timeout", capture)
+    monkeypatch.setattr(logins, "run_subprocess_with_timeout", capture)
+    monkeypatch.setattr(router, "run_subprocess_with_timeout", capture)
+    agy_fast._default_exec(["agy", "--version"], tmp_path, {}, 5)
+    router.test_engine_cli_version("claude")
+    checker = logins.LoginHealthChecker()
+    checker._runner(["claude", "auth", "status"], 5)
+    assert all(kwargs["scrub_env"] is True for _, kwargs in calls)
+    checker._runner(["gh", "auth", "status"], 5)
+    assert calls[-1][1]["scrub_env"] is False

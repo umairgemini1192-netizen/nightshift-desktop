@@ -9,6 +9,9 @@ from nightshift.quota.usage import record_cli_usage
 from nightshift.runners.base import IDLE_HANG_MARKER, RunnerResult, run_subprocess_with_timeout
 
 
+CLAUDE_ALLOWED_TOOLS = ("--allowedTools", "Read Edit Write MultiEdit Glob Grep Bash NotebookEdit")
+
+
 class ClaudeRunner:
     """Invokes the Claude Code CLI with proven unattended flags."""
 
@@ -24,7 +27,7 @@ class ClaudeRunner:
         model: str | None = None,
         effort: str = "medium",
     ) -> list[str]:
-        cmd = ["claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--output-format", "text"]
+        cmd = ["claude", "-p", prompt, "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text"]
         if model:
             cmd.extend(["--model", model])
         if effort:

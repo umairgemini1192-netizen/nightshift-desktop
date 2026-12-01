@@ -48,7 +48,9 @@ class LoginHealthChecker:
     ) -> None:
         self._store = store
         self._quota_ledger = quota_ledger
-        self._runner = command_runner or (lambda cmd, to: run_subprocess_with_timeout(cmd, timeout_seconds=to))
+        self._runner = command_runner or (lambda cmd, to: run_subprocess_with_timeout(
+            cmd, timeout_seconds=to, scrub_env=cmd[0] not in ("git", "gh")
+        ))
         self._cache: dict[tuple[str, str], tuple[datetime, LoginCheckResult]] = {}
 
     def clear_cache(self) -> None:

@@ -32,6 +32,7 @@ from nightshift.engine.pipeline_review import STRONG_TIERS, tier_for_engine
 from nightshift.events import Event, EventBus
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.runners.base import run_subprocess_with_timeout
+from nightshift.runners.claude import CLAUDE_ALLOWED_TOOLS
 from nightshift.store import Store
 
 # Cost tiers
@@ -118,7 +119,7 @@ SEED_ENGINES: list[dict[str, Any]] = [
         "cost_tier": TIER_GOLD,
         "skills": {"review": 5, "plan": 5, "backend": 5, "ui": 4, "fix_ci": 4, "docs": 4},
         "budget": {"weekly_percent": 20, "max_runs_today": 5},
-        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", "--output-format", "text", "--model", "{model}", "--effort", "{effort}"],
+        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text", "--model", "{model}", "--effort", "{effort}"],
         "quota_patterns": ["rate limit", "usage limit", "credit balance"],
     },
     # Economy Engines (BLUEPRINT 5h)
@@ -141,7 +142,7 @@ SEED_ENGINES: list[dict[str, Any]] = [
         "cost_tier": TIER_ECONOMY,
         "skills": {"backend": 4, "fix_ci": 4, "review": 3, "docs": 3, "plan": 3, "ui": 2},
         "budget": {},
-        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", "--output-format", "text"],
+        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text"],
         "quota_patterns": ["rate limit", "insufficient_quota", "429"],
     },
     {
@@ -152,7 +153,7 @@ SEED_ENGINES: list[dict[str, Any]] = [
         "cost_tier": TIER_ECONOMY,
         "skills": {"docs": 4, "plan": 3, "review": 3, "backend": 3, "ui": 2, "fix_ci": 2},
         "budget": {},
-        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", "--output-format", "text"],
+        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text"],
         "quota_patterns": ["rate limit", "quota error"],
     },
     {
@@ -163,7 +164,7 @@ SEED_ENGINES: list[dict[str, Any]] = [
         "cost_tier": TIER_ECONOMY,
         "skills": {"docs": 4, "review": 3, "backend": 3, "plan": 2, "ui": 2, "fix_ci": 2},
         "budget": {},
-        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", "--output-format", "text"],
+        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text"],
         "quota_patterns": ["rate limit", "quota error"],
     },
     {
@@ -174,7 +175,7 @@ SEED_ENGINES: list[dict[str, Any]] = [
         "cost_tier": TIER_ECONOMY,
         "skills": {"docs": 4, "review": 3, "backend": 3, "plan": 2, "ui": 2, "fix_ci": 2},
         "budget": {},
-        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", "--output-format", "text"],
+        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text"],
         "quota_patterns": ["rate limit", "quota error", "429"],
     },
     {
@@ -185,7 +186,7 @@ SEED_ENGINES: list[dict[str, Any]] = [
         "cost_tier": TIER_ECONOMY,
         "skills": {"docs": 4, "ui": 3, "backend": 2, "plan": 2, "review": 2, "fix_ci": 2},
         "budget": {},
-        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", "--output-format", "text"],
+        "command_template": ["claude", "-p", "{instruction}", "--permission-mode", "bypassPermissions", *CLAUDE_ALLOWED_TOOLS, "--output-format", "text"],
         "quota_patterns": ["rate limit", "quota error"],
     },
 ]
@@ -193,7 +194,27 @@ SEED_ENGINES: list[dict[str, Any]] = [
 
 def seed_default_engines(store: Store) -> None:
     """Populate default engine catalogue in the database if empty."""
-    existing = {e["id"] for e in store.list_engines()}
+    existing_rows = {e["id"]: e for e in store.list_engines()}
+    # Upgrade only untouched legacy Claude templates; preserve owner customizations.
+    for eng in SEED_ENGINES:
+        row = existing_rows.get(eng["id"])
+        template = eng["command_template"]
+        if not row or template[:2] != ["claude", "-p"]:
+            continue
+        legacy = [arg for arg in template if arg not in CLAUDE_ALLOWED_TOOLS]
+        try:
+            stored = json.loads(row.get("command_template") or "[]")
+        except (TypeError, ValueError):
+            continue
+        if stored == legacy:
+            store.upsert_engine(
+                engine_id=row["id"], runner=row["runner"], model=row["model"],
+                effort=row["effort"], skills_json=row["skills_json"], cost_tier=row["cost_tier"],
+                budget_json=row["budget_json"], enabled=row["enabled"], pinned=row["pinned"],
+                command_template=json.dumps(template), usage_parser=row["usage_parser"],
+                quota_patterns_json=row["quota_patterns_json"],
+            )
+    existing = set(existing_rows)
     for eng in SEED_ENGINES:
         if eng["id"] not in existing:
             store.upsert_engine(
@@ -969,7 +990,7 @@ def test_engine_cli_version(runner: str, custom_cmd: list[str] | None = None) ->
     if runner == "claude-compatible":
         cmd = ["claude", "--version"]
     try:
-        rc, out, err, timed_out = run_subprocess_with_timeout(cmd, timeout_seconds=10)
+        rc, out, err, timed_out = run_subprocess_with_timeout(cmd, timeout_seconds=10, scrub_env=True)
         if rc == 0:
             version_str = (out or err).strip().splitlines()[0] if (out or err) else "OK"
             return True, f"Verified: {version_str}"
