@@ -71,3 +71,26 @@ class EventBus:
         for callback in list(self._subscribers.get(safe_event.kind, [])) + list(self._subscribers.get("*", [])):
             callback(safe_event)
         return event_id
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def timed_activity(bus: EventBus, activity: str, *, phase_id: str | None = None,
+                   task_id: str | None = None, engine: str | None = None):
+    """Record a best-effort pair without affecting the operation being measured."""
+    payload = {"activity": activity, "phase_id": phase_id, "task_id": task_id, "engine": engine}
+
+    def emit(edge: str) -> None:
+        try:
+            bus.emit(Event(kind=f"timing.{activity}.{edge}", plain_text=f"{activity} {edge}",
+                           phase_id=phase_id, payload=payload))
+        except Exception:
+            pass
+
+    emit("start")
+    try:
+        yield
+    finally:
+        emit("end")

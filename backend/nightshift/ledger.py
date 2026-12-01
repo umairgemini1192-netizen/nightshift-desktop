@@ -74,6 +74,24 @@ def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
             a_start, a_end = _time(a['started_at']), _time(a['finished_at'])
             if a_end > a_start and a_start < end and a_end > start:
                 attempts.append((a_start, a_end, a, task['phase_id']))
+    # Pair markers by activity and phase. An unmatched start remains unknown until
+    # the run ends; a partial observation is not evidence of its duration.
+    timing_kinds = _WAITING | {'ci_run', 'ci_rerun', 'merge', 'release'}
+    pending: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+    timed = []
+    for event in events:
+        parts = event['kind'].split('.')
+        if len(parts) != 3 or parts[0] != 'timing' or parts[1] not in timing_kinds:
+            continue
+        key = (parts[1], event['phase_id'])
+        if parts[2] == 'start':
+            pending.setdefault(key, []).append(event)
+        elif parts[2] == 'end' and pending.get(key):
+            begin = pending[key].pop()
+            timed.append((_time(begin['ts']), _time(event['ts']), parts[1], begin))
+    for (activity, _), starts in pending.items():
+        for begin in starts:
+            timed.append((_time(begin['ts']), end, 'unattributed', begin))
     boundaries = {start, end}
     boundaries.update(_time(e['ts']) for e in events)
     for a_start, a_end, _, _ in attempts:
@@ -92,6 +110,13 @@ def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
         kind = _EVENT_STATES[state['kind']] if state else 'unattributed'
         phase = state['phase_id'] if state else None
         task_id = stage = engine = attempt_id = None
+        markers = [t for t in timed if t[0] <= left and t[1] >= right]
+        if markers:
+            _, _, kind, marker = max(markers, key=lambda t: (t[0], t[3]['id']))
+            phase = marker['phase_id']
+        elif state and any(e['kind'].startswith('timing.') and _time(e['ts']) <= left
+                           and _time(e['ts']) >= _time(state['ts']) for e in events):
+            kind, phase = 'unattributed', None
         active = [a for a in attempts if a[0] <= left and a[1] >= right]
         if active:
             _, _, attempt, phase = max(active, key=lambda a: (a[0], a[2]['id']))
