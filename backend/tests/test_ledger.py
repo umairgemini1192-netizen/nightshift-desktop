@@ -209,3 +209,21 @@ def test_digest_and_phone_show_latest_completed_run(db, tmp_path):
     deck = generate_deck_data(db, 'p')
     assert deck['time_errors'] == expected
     assert expected in write_morning_digest(tmp_path, 'P', [], deck).read_text(encoding='utf-8')
+
+
+def test_automatic_occurrences_deduplicate_and_keep_unknown(db):
+    from nightshift.ledger import record_run_lesson_occurrences
+    from nightshift.lessons import LessonsLibrary
+
+    library = LessonsLibrary(db)
+    library.add(id='timeout', kind='lesson', text='Avoid timeout', tags={'error_type': ['timeout']}, replay={'x': 1}, created_at=stamp(3))
+    start = emit(db, 0, 'run.started')
+    attempt(db, 'CODE', 1, 2, outcome='timeout', rc=1)
+    emit(db, 2, 'timeout', level='error')
+    emit(db, 4, 'unknown.problem', level='error')
+    emit(db, 5, 'run.finished')
+    record_run_lesson_occurrences(db, start)
+    record_run_lesson_occurrences(db, start)
+    rows = [dict(row) for row in db.connection.execute('SELECT tag, occurred_at FROM lesson_occurrences ORDER BY tag')]
+    assert rows == [{'tag': 'timeout', 'occurred_at': stamp(2)}, {'tag': 'unclassified', 'occurred_at': stamp(4)}]
+    assert library.repeat_mistake_rate() == {'occurrences': 2, 'repeats': 0, 'rate': 0.0}

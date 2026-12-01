@@ -23,6 +23,7 @@ from typing import Any, Callable
 from nightshift.clock import active_time, SleepClock
 from nightshift.engine.ci import CiPipelineManager, CiWatchResult
 from nightshift.engine.deck import generate_deck_data, write_morning_digest
+from nightshift.ledger import record_run_lesson_occurrences
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_contracts import MergeGate, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
@@ -378,6 +379,7 @@ class EngineStateMachine:
 
         summary_rows: list[dict[str, Any]] = []
         stopped_emitted = False
+        run_start_id = None
 
         try:
             # Validate plan DAG
@@ -432,7 +434,7 @@ class EngineStateMachine:
                     pr_number=previous.get("pr_number"),
                 )
 
-            self.events.emit(Event(
+            run_start_id = self.events.emit(Event(
                 kind="run.started",
                 plain_text=f"Started run for {project.name} (project {project.id}).",
                 level="info",
@@ -618,10 +620,27 @@ class EngineStateMachine:
                     level="info",
                     payload={"project_id": project.id},
                 ))
+            if run_start_id is not None:
+                self._record_lessons_safely(project, run_start_id)
 
         if summary_rows:
             self._write_digest_safely(project, summary_rows)
         return summary_rows
+
+    def _record_lessons_safely(self, project: ProjectConfig, run_start_id: int) -> None:
+        try:
+            record_run_lesson_occurrences(self.store, run_start_id)
+        except Exception:
+            logger.warning("Could not record lesson occurrences.", exc_info=True)
+            try:
+                self.events.emit(Event(
+                    kind="lessons.occurrences_failed",
+                    level="warn",
+                    plain_text="Lesson statistics could not be updated. The run is unaffected.",
+                    payload={"project_id": project.id},
+                ))
+            except Exception:
+                logger.warning("Could not record the lesson statistics warning.", exc_info=True)
 
     def _write_digest_safely(
         self, project: ProjectConfig, summary_rows: list[dict[str, Any]], *, current_phase_title: str | None = None,
