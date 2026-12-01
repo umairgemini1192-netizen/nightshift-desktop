@@ -50,11 +50,12 @@ class ClaudeRunner:
         is_quota = False
         reset_at = None
         if self._quota_ledger is not None:
-            is_quota = not idle_hang and self._quota_ledger.is_quota_or_transient_error(rc, out, err)
+            quota_text = "" if idle_hang else self._quota_ledger.quota_error_text(rc, out, err)
+            is_quota = not idle_hang and (rc == 127 or bool(quota_text))
             if idle_hang:
                 self._quota_ledger.record_usage(self.name, model or "default", event="idle_hang")
             elif is_quota:
-                reset_at = self._quota_ledger.record_quota_error(self.name, model or "default", f"{out}\n{err}")
+                reset_at = self._quota_ledger.record_quota_error(self.name, model or "default", quota_text)
             else:
                 record_cli_usage(self._quota_ledger, self.name, model or "default", out)
 

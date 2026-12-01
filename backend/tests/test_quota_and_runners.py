@@ -246,6 +246,103 @@ def test_agy_isolation_probe_launch_closes_stdin(monkeypatch, tmp_path):
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_name", ["codex", "claude", "agy", "gemini", "template"])
+async def test_runner_quota_detection_uses_only_cli_errors(tmp_path, monkeypatch, runner_name):
+    import importlib
+
+    module = importlib.import_module(f"nightshift.runners.{runner_name}")
+    with Store(tmp_path / "runner-quota.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store, default_cooldown_seconds=300)
+        classes = {"codex": CodexRunner, "claude": ClaudeRunner, "agy": AgyRunner, "gemini": GeminiRunner}
+        runner = (TemplateRunner("template", ["custom"], quota_ledger=ledger, quota_patterns=["special limit"])
+                  if runner_name == "template" else classes[runner_name](ledger))
+        transcript = "Implemented handling for rate limit errors and HTTP 429.\nDocs excerpt: retry on 429; reset at 2099-01-01T00:00:00Z."
+        result_data = [1, transcript, "", False]
+        monkeypatch.setattr(module, "run_subprocess_with_timeout", lambda *a, **k: tuple(result_data))
+
+        result = await runner.run("work", tmp_path)
+        assert not result.quota_error
+        assert not ledger.is_cooling_down(runner_name)
+
+        result_data[:] = [1, transcript, "Usage limit reached. Reset at 2099-02-03T04:05:06Z", False]
+        result = await runner.run("work", tmp_path)
+        assert result.quota_error
+        assert result.reset_at == "2099-02-03T04:05:06+00:00"
+
+        result_data[:] = [1, "ERROR: rate limit exceeded", "", False]
+        before = datetime.now(timezone.utc)
+        result = await runner.run("work", tmp_path)
+        assert result.quota_error
+        assert 299 <= (datetime.fromisoformat(result.reset_at) - before).total_seconds() <= 301
+
+        result_data[:] = [0, "ERROR: rate limit exceeded\nDelivered the requested change.", "", False]
+        result = await runner.run("work", tmp_path)
+        assert not result.quota_error
+        assert result.reset_at is None
+
+        result_data[:] = [127, "", "command not found", False]
+        result = await runner.run("work", tmp_path)
+        assert result.quota_error
+        assert result.reset_at is not None
+
+
+def test_quota_error_line_formats_and_custom_patterns(tmp_path):
+    with Store(tmp_path / "formats.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store)
+        for line in ('Error: 429', 'stream error: usage limit', 'fatal: rate limit',
+                     '{"error": "quota exceeded"}', '{"status": 429}'):
+            assert ledger.is_quota_or_transient_error(1, line, "")
+            assert ledger.is_quota_or_transient_error(0, line, "")
+        assert ledger.is_quota_or_transient_error(1, "ERROR: special limit", "", ["special limit"])
+        assert not ledger.is_quota_or_transient_error(1, 'Docs: {"status": 429}', "")
+        assert not ledger.is_quota_or_transient_error(0, "done", "usage limit reached")
+        assert ledger.is_quota_or_transient_error(1, "", "rate limit reached")
+        assert not ledger.is_quota_or_transient_error(0, "", "rate limit reached")
+
+
+@pytest.mark.parametrize("line", [
+    '{"type":"error","message":"429 Too Many Requests"}',
+    '{"type":"result","is_error":true,"result":"API Error: 429"}',
+    '{"level":"error","message":"429"}',
+    '{"error":{"message":"429"}}',
+    '{"status":"failure","message":"429"}',
+    '{"status":"failed","message":"429"}',
+    '{"status":"error","message":"429"}',
+    '{"status":500,"message":"rate limit"}',
+    'API Error: 429',
+    '[error] usage limit reached',
+])
+def test_structured_and_prefixed_quota_errors(tmp_path, line):
+    with Store(tmp_path / "structured.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store)
+        assert ledger.quota_error_text(0, line, "") == line
+        assert ledger.quota_error_text(0, "banner", line) == line
+
+
+def test_quota_error_excludes_prose_and_successful_json(tmp_path):
+    with Store(tmp_path / "prose.db") as store:
+        store.migrate()
+        ledger = QuotaLedger(store)
+        prose = "Error handling for HTTP 429 rate limit was implemented."
+        successful_json = '{"status":"ok","note":"added 429 rate limit retry"}'
+        for line in (prose, successful_json, '{"error":null,"note":"429"}'):
+            assert not ledger.is_quota_or_transient_error(1, line, "")
+            assert not ledger.is_quota_or_transient_error(0, "", line)
+        assert ledger.is_quota_or_transient_error(0, "banner", "ERROR: 429")
+        assert not ledger.is_quota_or_transient_error(0, "banner\nERROR: 429", "")
+
+
+def test_missing_binary_is_transient(tmp_path):
+    with Store(tmp_path / "missing.db") as store:
+        store.migrate()
+        assert QuotaLedger(store).is_quota_or_transient_error(127, "", "command not found")
+
+
 @pytest.mark.parametrize("activity", ["silent", "output", "file", "cpu", "disabled"])
 def test_idle_watchdog_activity_and_cleanup(tmp_path, monkeypatch, activity):
     import os
