@@ -60,6 +60,8 @@ async def test_ci_watch_clean_pass(tmp_path: Path) -> None:
         assert res.passed is True
         assert res.rounds_used == 0
         assert res.flaky is False
+        kinds = [row["kind"] for row in store.connection.execute("SELECT kind FROM events ORDER BY id")]
+        assert [kind for kind in kinds if kind.startswith("timing.")] == ["timing.ci_wait.start", "timing.ci_wait.end"]
 
 
 @pytest.mark.asyncio
@@ -421,7 +423,6 @@ def test_resume_reconciles_remote_and_preserves_dirty_work(tmp_path: Path) -> No
     assert (worktree / "unfinished.txt").read_text() == "unfinished"
     assert (worktree / "remote.txt").read_text() == "remote"
     assert vcs.local_head_sha(worktree) == vcs.remote_branch_sha(repo, "feat/test")
-
 
 def test_worktree_reuses_unpushed_local_checkpoint(tmp_path: Path) -> None:
     import subprocess

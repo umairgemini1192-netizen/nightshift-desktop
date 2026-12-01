@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from nightshift.clock import active_time, SleepClock
+from nightshift.events import EventBus, timed_activity
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.engine.pipeline_review import (
@@ -88,9 +89,11 @@ class CiPipelineManager:
         scheduler: Scheduler,
         runners: dict[str, Runner],
         runner_resolver: Callable[[str], Runner | None] | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         self.vcs = vcs
         self.store = store
+        self.events = event_bus or EventBus(store)
         self.scheduler = scheduler
         self.runners = runners
         # Lazily constructs a configured engine's runner (the engine only instantiates the
@@ -252,14 +255,16 @@ class CiPipelineManager:
             if not checked_sha or self.vcs.local_head_sha(worktree_dir) != checked_sha:
                 return CiWatchResult(passed=False, detail="Local checkout does not match the PR head.", last_engine=active_engine)
             wake_clock = SleepClock()
-            passed, ci_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+            with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
+                passed, ci_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
             await asyncio.sleep(0)
             if wake_clock.jumped() and self.scheduler.login_checker is not None:
                 self.scheduler.login_checker.check_all(repo=repo, force=True)
 
             # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
             if not passed and round_num == 0:
-                rerun_passed, rerun_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+                with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
+                    rerun_passed, rerun_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
                 await asyncio.sleep(0)
                 if rerun_passed:
                     flaky_detected = True

@@ -48,7 +48,7 @@ from nightshift.engine.release import ReleaseManager, SmokeRunnerFn
 from nightshift.engine.scheduler import Scheduler
 from nightshift.engine.vcs import GitGhClient, SubprocessGitGh
 from nightshift.engine.verify import assess_diff_risk, check_diff_guards, redact_secrets, verify_deliverable
-from nightshift.events import Event, EventBus
+from nightshift.events import Event, EventBus, timed_activity
 from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.optimizer.repomix import RepomixAdapter, ensure_worktree_git_excluded
 from nightshift.optimizer.tool_manager import ToolManager
@@ -277,6 +277,7 @@ class EngineStateMachine:
             scheduler=self.scheduler,
             runners=self.runners,
             runner_resolver=self._resolve_runner,
+            event_bus=event_bus,
         )
         self.release_mgr = ReleaseManager(vcs=self.vcs, smoke_runner=smoke_runner)
 
@@ -545,7 +546,11 @@ class EngineStateMachine:
                             level="warn",
                             phase_id=phase.id,
                         ))
-                        await asyncio.sleep(self._network_backoff_seconds)
+                        if "network" in pf_msg.lower():
+                            with timed_activity(self.events, "internet_down", phase_id=phase.id):
+                                await asyncio.sleep(self._network_backoff_seconds)
+                        else:
+                            await asyncio.sleep(self._network_backoff_seconds)
                         pf_ok, pf_msg = self.pre_flight_checks(project)
                     if not pf_ok:
                         self._park_phase(project.id, phase, reason=f"Pre-flight failed: {pf_msg}", next_step="Fix pre-flight issue")
@@ -1541,9 +1546,10 @@ class EngineStateMachine:
                     except RerunError:
                         pass
                     else:
-                        await asyncio.to_thread(
-                            rerun_ui_contract, self.store, project, phase.id, ci_res.checked_sha, shot_manifest_bytes
-                        )
+                        with timed_activity(self.events, "ci_rerun", phase_id=phase.id, task_id=task_id, engine=ci_res.last_engine):
+                            await asyncio.to_thread(
+                                rerun_ui_contract, self.store, project, phase.id, ci_res.checked_sha, shot_manifest_bytes
+                            )
                 if not shot_ev.verified:
                     shot_reason = f"Screenshot manifest rejected ({shot_ev.rejection_reason}): {'; '.join(shot_ev.details)}"
                     self.store.record_guard_result(phase.id, f"screenshot:{shot_ev.rejection_reason}", passed=False, detail=shot_reason)
@@ -1765,12 +1771,13 @@ class EngineStateMachine:
                     payload={"project_id": project.id},
                 ))
                 try:
-                    merge_ok, merge_msg = self.vcs.merge_pr(
-                        project.repo,
-                        pr_number,
-                        project.local_path,
-                        match_head_commit=ci_res.checked_sha,
-                    )
+                    with timed_activity(self.events, "merge", phase_id=phase.id, task_id=task_id, engine=ci_res.last_engine):
+                        merge_ok, merge_msg = self.vcs.merge_pr(
+                            project.repo,
+                            pr_number,
+                            project.local_path,
+                            match_head_commit=ci_res.checked_sha,
+                        )
                 except Exception as merge_exc:
                     merge_ok, merge_msg = False, str(merge_exc)
 
@@ -2033,11 +2040,12 @@ class EngineStateMachine:
                 ).start()
 
             circleci_main = self._uses_circleci_main_check(project)
-            if circleci_main:
-                ok, msg = self._wait_for_circleci_main(project, str(merge_sha), timeout_seconds=3600)
-                run_id = None
-            else:
-                ok, msg, run_id = self.vcs.watch_workflow_run(project.repo, branch="main", workflow=project.release_workflow, timeout_seconds=3600, commit_sha=merge_sha)
+            with timed_activity(self.events, "ci_wait", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):
+                if circleci_main:
+                    ok, msg = self._wait_for_circleci_main(project, str(merge_sha), timeout_seconds=3600)
+                    run_id = None
+                else:
+                    ok, msg, run_id = self.vcs.watch_workflow_run(project.repo, branch="main", workflow=project.release_workflow, timeout_seconds=3600, commit_sha=merge_sha)
             if ok is False:
                 reverted, revert_msg = self.ci_pipeline.handle_post_merge_failure(project.local_path, merge_sha, phase.id, msg, project.repo)
                 if reverted:
@@ -2421,7 +2429,8 @@ class EngineStateMachine:
             if prepared_artifacts is not None:
                 publish_kwargs["prepared_artifacts"] = prepared_artifacts
                 publish_kwargs["temp_dir"] = rel_work_tmp
-            tag, files = self.release_mgr.publish_verified_release(**publish_kwargs)
+            with timed_activity(self.events, "release", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):
+                tag, files = self.release_mgr.publish_verified_release(**publish_kwargs)
             if task is not None and rel_op_key and asset_op_key:
                 self.task_orchestrator.complete_remote_operation(
                     rel_op_key,
