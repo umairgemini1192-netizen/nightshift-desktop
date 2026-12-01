@@ -28,7 +28,7 @@ def _default_exec(
     env: dict[str, str],
     timeout_seconds: int,
 ) -> tuple[int, str, str, bool]:
-    return run_subprocess_with_timeout(cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
+    return run_subprocess_with_timeout(cmd, cwd=cwd, timeout_seconds=timeout_seconds, env=env, scrub_env=True)
 
 
 def snapshot_directory_hashes(directory: Path) -> dict[str, str]:

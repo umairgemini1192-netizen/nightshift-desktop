@@ -990,7 +990,7 @@ def test_engine_cli_version(runner: str, custom_cmd: list[str] | None = None) ->
     if runner == "claude-compatible":
         cmd = ["claude", "--version"]
     try:
-        rc, out, err, timed_out = run_subprocess_with_timeout(cmd, timeout_seconds=10)
+        rc, out, err, timed_out = run_subprocess_with_timeout(cmd, timeout_seconds=10, scrub_env=True)
         if rc == 0:
             version_str = (out or err).strip().splitlines()[0] if (out or err) else "OK"
             return True, f"Verified: {version_str}"

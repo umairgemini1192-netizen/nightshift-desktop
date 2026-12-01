@@ -36,7 +36,7 @@ from nightshift.events import Event, EventBus
 from nightshift.lessons import LessonsLibrary
 from nightshift.modules.registry import ModuleRegistry
 from nightshift.quota.ledger import QuotaLedger
-from nightshift.runners.base import resolve_bin
+from nightshift.runners.base import build_scrubbed_env, resolve_bin
 from nightshift.store import Store
 
 logger = logging.getLogger(__name__)
@@ -485,7 +485,10 @@ class BridgeAPI:
             else:
                 launch_cmd = [exe] + command[1:]
             try:
-                subprocess.Popen(launch_cmd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                subprocess.Popen(
+                    launch_cmd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                    env=build_scrubbed_env() if tool != "gh" else None,
+                )
             except OSError:
                 return {"ok": False, "error": "Could not open the login command. Check that the tool is installed."}
             return {"ok": True, "data": {"opened": True}}
