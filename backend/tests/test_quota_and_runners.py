@@ -199,6 +199,53 @@ def test_cli_subprocesses_never_open_console_windows(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(base, "resolve_bin", lambda name: name)
     base.run_subprocess_with_timeout(["git", "--version"], cwd=tmp_path, timeout_seconds=5)
     assert seen.get("creationflags") == getattr(_sp, "CREATE_NO_WINDOW", 0)
+    assert seen.get("stdin") == _sp.DEVNULL
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", [AgyRunner(), ClaudeRunner(), CodexRunner(), GeminiRunner(), TemplateRunner("custom", ["custom-ai", "{prompt}"])])
+async def test_agent_launches_close_stdin(runner, monkeypatch, tmp_path):
+    import subprocess
+    from nightshift.runners import base
+
+    calls = []
+
+    class Process:
+        pid = 1234
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "ok", ""
+
+    monkeypatch.setattr(base, "resolve_bin", lambda name: name)
+    monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda pid: None)
+    monkeypatch.setattr(base.subprocess, "Popen", lambda cmd, **kwargs: calls.append((cmd, kwargs)) or Process())
+    result = await runner.run("work", tmp_path)
+    assert result.rc == 0
+    assert len(calls) == 1
+    assert calls[0][1]["stdin"] == subprocess.DEVNULL
+
+
+def test_agy_isolation_probe_launch_closes_stdin(monkeypatch, tmp_path):
+    import subprocess
+    from nightshift.optimizer.agy_fast import _default_exec
+    from nightshift.runners import base
+
+    calls = []
+
+    class Process:
+        pid = 1234
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "ok", ""
+
+    monkeypatch.setattr(base, "resolve_bin", lambda name: name)
+    monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda pid: None)
+    monkeypatch.setattr(base.subprocess, "Popen", lambda cmd, **kwargs: calls.append((cmd, kwargs)) or Process())
+    assert _default_exec(["agy", "--version"], tmp_path, {}, 5)[0] == 0
+    assert calls[0][1]["stdin"] == subprocess.DEVNULL
+
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner_name", ["codex", "claude", "agy", "gemini", "template"])
