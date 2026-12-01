@@ -685,10 +685,18 @@ def test_lessons_bridge_filters_archive_and_repeat_rate(tmp_path):
         assert [r['id'] for r in bridge.call('lessons.list', {'tag': 'CI'})['data']] == ['a']
         assert bridge.call('lessons.list', {'status': 'invalid'})['ok'] is False
         assert bridge.call('lessons.requestArchive', {'lessonId': 'missing', 'requestedBy': 'x'})['ok'] is False
-        request = bridge.call('lessons.requestArchive', {'lessonId': 'a', 'requestedBy': 'requester'})['data']['requestId']
+        result = bridge.call('lessons.requestArchive', {'lessonId': 'a', 'requestedBy': ' requester ', 'reason': ' obsolete '})
+        assert result['data']['reason'] == 'obsolete'
+        request = result['data']['requestId']
+        pending = bridge.call('lessons.list')['pendingArchiveRequests']
+        assert len(pending) == 1
+        assert {k: pending[0][k] for k in ('id', 'lesson_id', 'reason', 'requested_by')} == {'id': request, 'lesson_id': 'a', 'reason': 'obsolete', 'requested_by': 'requester'}
+        assert pending[0]['requested_at']
+        assert len(bridge.call('lessons.list')['data']) == 1
         assert not bridge.call('lessons.approveArchive', {'requestId': request, 'owner': ''})['ok']
         assert bridge.call('lessons.approveArchive', {'requestId': request, 'owner': 'owner'})['ok']
         assert bridge.call('lessons.list')['data'] == []
+        assert bridge.call('lessons.list')['pendingArchiveRequests'] == []
         assert [r['id'] for r in bridge.call('lessons.list', {'status': 'archived'})['data']] == ['a']
         assert bridge.call('lessons.repeatRate')['data'] == {'occurrences': 0, 'repeats': 0, 'rate': 0.0}
         assert not bridge.call('lessons.delete', {'lessonId': 'a'})['ok']

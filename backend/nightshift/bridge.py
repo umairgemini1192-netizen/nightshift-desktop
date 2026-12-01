@@ -357,10 +357,10 @@ class BridgeAPI:
                     if tag is not None:
                         needle = tag.strip().casefold()
                         rows = [row for row in rows if any(needle in values for values in row["tags"].values())]
-                    return {"ok": True, "data": rows}
+                    return {"ok": True, "data": rows, "pendingArchiveRequests": library.pending_archive_requests()}
                 if method == "lessons.requestArchive":
-                    request_id = library.request_archive(payload.get("lessonId", ""), payload.get("requestedBy", ""))
-                    return {"ok": True, "data": {"requestId": request_id}}
+                    request_id = library.request_archive(payload.get("lessonId", ""), payload.get("requestedBy", ""), payload.get("reason", ""))
+                    return {"ok": True, "data": {"requestId": request_id, "reason": payload.get("reason", "").strip()}}
                 if method == "lessons.approveArchive":
                     library.approve_archive(payload.get("requestId", ""), payload.get("owner", ""))
                     return {"ok": True, "data": {"approved": True}}
