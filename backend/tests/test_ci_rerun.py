@@ -210,3 +210,14 @@ def test_ui_contract_rerun_records_nonpassing_results(tmp_path, monkeypatch, res
         monkeypatch.setattr(store, "record_guard_result", lambda phase, guard, *, passed, detail: rows.append((passed, detail)))
         rerun.rerun_ui_contract(store, {"id": "p", "repo": "a/b", "ui_contract": {"job_name": "ui-contract"}}, "phase", "head", b"manifest")
         assert rows == [(False, f"UI contract job {result}")]
+
+
+def test_stale_candidate_pipeline_does_not_hide_authoritative_one():
+    data = fixtures()
+    data["/project/gh/acme/app/pipeline?page-token=next"]["items"] = [
+        {"id": "e", "vcs": {"revision": "head"}},
+        {"id": "b", "vcs": {"revision": "head"}},
+    ]
+    data["/pipeline/e"] = {"id": "e", "vcs": {"revision": "other"}}
+    assert resolve_rerun_target("head", "ui-contract", FakeCircle(data)) == ("c", "d")
+

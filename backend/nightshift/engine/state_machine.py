@@ -1519,7 +1519,9 @@ class EngineStateMachine:
                     except RerunError:
                         pass
                     else:
-                        rerun_ui_contract(self.store, project, phase.id, ci_res.checked_sha, shot_manifest_bytes)
+                        await asyncio.to_thread(
+                            rerun_ui_contract, self.store, project, phase.id, ci_res.checked_sha, shot_manifest_bytes
+                        )
                 if not shot_ev.verified:
                     shot_reason = f"Screenshot manifest rejected ({shot_ev.rejection_reason}): {'; '.join(shot_ev.details)}"
                     self.store.record_guard_result(phase.id, f"screenshot:{shot_ev.rejection_reason}", passed=False, detail=shot_reason)

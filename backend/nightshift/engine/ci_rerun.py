@@ -116,7 +116,7 @@ def resolve_rerun_target(head_sha: str, job_name: str, client: Any) -> tuple[str
         # Fetch authoritative pipeline detail, as in the 8d evidence adapter.
         detail = client.get(f"/pipeline/{pipeline_id}")
         if not isinstance(detail.get("vcs"), dict) or detail["vcs"].get("revision") != head_sha:
-            break
+            continue
         for workflow in _pages(client, f"/pipeline/{pipeline_id}/workflow"):
             workflow_id = _id(workflow.get("id"))
             for job in _pages(client, f"/workflow/{workflow_id}/job"):
