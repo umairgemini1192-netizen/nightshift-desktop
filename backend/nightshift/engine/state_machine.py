@@ -24,6 +24,7 @@ from nightshift.clock import active_time, SleepClock
 from nightshift.engine.ci import CiPipelineManager, CiWatchResult
 from nightshift.engine.deck import generate_deck_data, write_morning_digest
 from nightshift.ledger import record_run_lesson_occurrences
+from nightshift.engine.lesson_prompts import append_lessons
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_contracts import MergeGate, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
@@ -948,6 +949,11 @@ class EngineStateMachine:
                         level="warn",
                         phase_id=phase.id,
                     ))
+            prompt_body = append_lessons(
+                prompt_body, store=self.store, events=self.events, phase_id=phase.id,
+                task_id=task_id, stage="implement",
+                context=lambda: {"project_id": project.id, "paths": contract_allowed_globs},
+            )
             prompt_path.write_text(prompt_body, encoding="utf-8")
 
             implement_attempts = 0
@@ -1229,7 +1235,11 @@ class EngineStateMachine:
                     diff_guard_retries += 1
                     findings_summary = "\n".join(f"- [{f.guard}] {f.message}" for f in non_split_findings)
                     prompt_path.write_text(
-                        guardrail_header + phase.prompt + f"\n\nDIFF GUARD FINDINGS TO FIX:\n{findings_summary}\n",
+                        append_lessons(
+                            guardrail_header + phase.prompt + f"\n\nDIFF GUARD FINDINGS TO FIX:\n{findings_summary}\n",
+                            store=self.store, events=self.events, phase_id=phase.id, task_id=task_id,
+                            stage="implement", context=lambda: {"project_id": project.id, "paths": changed_files},
+                        ),
                         encoding="utf-8",
                     )
                     if diff_guard_retries < 2:

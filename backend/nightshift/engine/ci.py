@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from nightshift.clock import active_time, SleepClock
+from nightshift.engine.lesson_prompts import append_lessons, task_context
 from nightshift.events import EventBus, timed_activity
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
@@ -93,7 +94,7 @@ class CiPipelineManager:
     ) -> None:
         self.vcs = vcs
         self.store = store
-        self.events = event_bus or EventBus(store)
+        self.events = event_bus if event_bus is not None else EventBus(store)
         self.scheduler = scheduler
         self.runners = runners
         # Lazily constructs a configured engine's runner (the engine only instantiates the
@@ -529,6 +530,11 @@ class CiPipelineManager:
                                 f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}`."
                             )
                             prompt_path = worktree_dir / ".nightshift_prompt.md"
+                            fix_review_prompt = append_lessons(
+                                fix_review_prompt, store=self.store, events=self.events, phase_id=phase_id,
+                                task_id=task_id_val, stage="review_fix",
+                                context=lambda: task_context(self.store, phase_id, changed_files, "review_p1"),
+                            )
                             prompt_path.write_text(fix_review_prompt, encoding="utf-8")
 
                             if not self.scheduler.has_run_budget_remaining():
@@ -645,6 +651,11 @@ class CiPipelineManager:
                                 f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}`."
                             )
                             prompt_path = worktree_dir / ".nightshift_prompt.md"
+                            fix_review_prompt = append_lessons(
+                                fix_review_prompt, store=self.store, events=self.events, phase_id=phase_id,
+                                task_id=task_id_val, stage="review_fix",
+                                context=lambda: task_context(self.store, phase_id, changed_files, "review_p1"),
+                            )
                             prompt_path.write_text(fix_review_prompt, encoding="utf-8")
 
                             if not self.scheduler.has_run_budget_remaining():
@@ -827,6 +838,12 @@ class CiPipelineManager:
                 f"Failed CI Log Tail:\n```\n{failed_log[-2000:]}\n```"
             )
             prompt_file = worktree_dir / ".nightshift_prompt.md"
+            fix_prompt = append_lessons(
+                fix_prompt, store=self.store, events=self.events, phase_id=phase_id,
+                task_id=task_id_val, stage="ci_fix",
+                context=lambda: task_context(self.store, phase_id, self.vcs.list_changed_files(worktree_dir),
+                                             "merge_conflict" if not merge_ok else None),
+            )
             prompt_file.write_text(fix_prompt, encoding="utf-8")
 
             runner = self.runners.get(active_engine) or self.runners.get(active_engine.split("-")[0])
