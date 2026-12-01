@@ -703,6 +703,15 @@ def _migration_011_lessons(conn: sqlite3.Connection) -> None:
         ) BEGIN SELECT RAISE(ABORT, 'archive requires owner approval'); END;
     """)
 
+def _migration_012_lesson_archive_insert_guard(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TRIGGER lessons_archive_insert_approval BEFORE INSERT ON lessons
+        WHEN NEW.archived_at IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM archive_requests WHERE lesson_id = NEW.id
+              AND approved_by IS NOT NULL AND approved_at IS NOT NULL
+        ) BEGIN SELECT RAISE(ABORT, 'archive requires owner approval'); END;
+    """)
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -715,6 +724,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (9, "009_project_ladders_and_codex_review", _migration_009_project_ladders_and_codex_review),
     (10, "010_ci_rerun_reservations", _migration_010_ci_rerun_reservations),
     (11, "011_lessons", _migration_011_lessons),
+    (12, "012_lesson_archive_insert_guard", _migration_012_lesson_archive_insert_guard),
 ]
 
 

@@ -32,8 +32,9 @@ class LessonsLibrary:
         self.store = store
 
     def add(self, *, id: str, kind: str, text: str, tags: dict[str, list[str]], replay: dict[str, Any], created_at: str | None = None) -> None:
-        if not id or kind not in ('check', 'lesson') or not text.strip() or not isinstance(replay, dict) or not replay:
+        if not isinstance(id, str) or not id.strip() or not isinstance(text, str) or not text.strip() or kind not in ('check', 'lesson') or not isinstance(replay, dict) or not replay:
             raise ValueError('lesson requires an id, kind, text, tags and replay')
+        id, text = id.strip(), text.strip()
         created_at = created_at or _now()
         if datetime.fromisoformat(created_at.replace('Z', '+00:00')).utcoffset() is None:
             raise ValueError('timestamp must include timezone')
@@ -107,44 +108,75 @@ class LessonsLibrary:
         return {'occurrences': len(rows), 'repeats': repeats, 'rate': repeats / len(rows) if rows else 0.0}
 
     def export_library(self) -> str:
-        # Archive state and approvals stay local: importing cannot impersonate an owner.
-        lessons = self.list_lessons()
-        return json.dumps({'version': 1, 'lessons': [{k: v for k, v in lesson.items() if k != 'archived_at'} for lesson in lessons]}, sort_keys=True)
+        lessons = self.list_lessons(include_archived=True)
+        requests = [dict(row) for row in self.store.connection.execute(
+            "SELECT * FROM archive_requests WHERE approved_by IS NOT NULL AND approved_at IS NOT NULL ORDER BY id")]
+        return json.dumps({'version': 1, 'lessons': lessons, 'archive_requests': requests}, sort_keys=True)
 
     def import_library(self, payload: str) -> int:
         data = json.loads(payload)
-        if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('lessons'), list):
+        if (not isinstance(data, dict) or set(data) - {'version', 'lessons', 'archive_requests'}
+                or data.get('version') != 1 or not isinstance(data.get('lessons'), list)
+                or not isinstance(data.get('archive_requests', []), list)):
             raise ValueError('invalid library')
-        added = 0
-        # Savepoint makes conflicts and malformed imports atomic, including inside a caller transaction.
         conn = self.store.connection
         conn.execute('SAVEPOINT lesson_import')
         try:
             existing = {row['id']: row for row in self.list_lessons(include_archived=True)}
+            imported = {}
+            added = 0
+            required = {'id', 'kind', 'text', 'tags', 'replay', 'created_at'}
             for item in data['lessons']:
-                if set(item) != {'id', 'kind', 'text', 'tags', 'replay', 'created_at'}:
+                if not isinstance(item, dict) or set(item) not in (required, required | {'archived_at'}):
                     raise ValueError('invalid lesson fields')
-                normalized = dict(item, tags=_tags(item['tags']))
-                if item['id'] in existing:
-                    prior = {k: v for k, v in existing[item['id']].items() if k != 'archived_at'}
-                    if prior != normalized:
-                        raise ValueError('conflicting lesson id')
-                    continue
-                # Do not use add(): its transaction context would end the savepoint.
-                if item['kind'] not in ('check', 'lesson') or not item['id'] or not item['text'].strip() or not isinstance(item['replay'], dict) or not item['replay']:
+                if (not isinstance(item['id'], str) or not item['id'].strip()
+                        or not isinstance(item['text'], str) or not item['text'].strip()
+                        or item['kind'] not in ('check', 'lesson')
+                        or not isinstance(item['replay'], dict) or not item['replay']
+                        or not isinstance(item['created_at'], str)
+                        or (item.get('archived_at') is not None and not isinstance(item['archived_at'], str))):
                     raise ValueError('invalid lesson')
                 dt = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
                 if dt.utcoffset() is None:
                     raise ValueError('timestamp must include timezone')
-                conn.execute('INSERT INTO lessons VALUES (?, ?, ?, ?, ?, ?, NULL)', (item['id'], item['kind'], item['text'], json.dumps(normalized['tags'], sort_keys=True), json.dumps(item['replay'], sort_keys=True), item['created_at']))
-                existing[item['id']] = dict(normalized, archived_at=None)
-                added += 1
+                normalized = dict(item, id=item['id'].strip(), text=item['text'].strip(), tags=_tags(item['tags']))
+                normalized.setdefault('archived_at', None)
+                lesson_id = normalized['id']
+                if lesson_id in imported:
+                    raise ValueError('duplicate lesson id')
+                imported[lesson_id] = normalized
+                if lesson_id in existing:
+                    if {k: v for k, v in existing[lesson_id].items() if k != 'archived_at'} != {k: v for k, v in normalized.items() if k != 'archived_at'}:
+                        raise ValueError('conflicting lesson id')
+                else:
+                    conn.execute('INSERT INTO lessons VALUES (?, ?, ?, ?, ?, ?, NULL)',
+                        (lesson_id, normalized['kind'], normalized['text'], json.dumps(normalized['tags'], sort_keys=True), json.dumps(normalized['replay'], sort_keys=True), normalized['created_at']))
+                    added += 1
+            approved = set()
+            fields = {'id', 'lesson_id', 'requested_by', 'requested_at', 'approved_by', 'approved_at'}
+            for request in data.get('archive_requests', []):
+                if (not isinstance(request, dict) or set(request) != fields
+                        or any(not isinstance(request[k], str) or not request[k].strip() for k in ('id', 'lesson_id', 'requested_by', 'requested_at'))
+                        or any(request[k] is not None and (not isinstance(request[k], str) or not request[k].strip()) for k in ('approved_by', 'approved_at'))
+                        or bool(request['approved_by']) != bool(request['approved_at'])
+                        or request['lesson_id'] not in imported):
+                    raise ValueError('invalid archive request')
+                prior = conn.execute('SELECT * FROM archive_requests WHERE id = ?', (request['id'],)).fetchone()
+                if prior is not None and dict(prior) != request:
+                    raise ValueError('conflicting archive request id')
+                if prior is None:
+                    conn.execute('INSERT INTO archive_requests VALUES (?, ?, ?, ?, ?, ?)', tuple(request[k] for k in ('id', 'lesson_id', 'requested_by', 'requested_at', 'approved_by', 'approved_at')))
+                if request['approved_by'] and request['approved_at']:
+                    approved.add(request['lesson_id'])
+            for lesson_id, item in imported.items():
+                if item['archived_at'] and lesson_id in approved:
+                    conn.execute('UPDATE lessons SET archived_at = ? WHERE id = ? AND archived_at IS NULL', (item['archived_at'], lesson_id))
             conn.execute('RELEASE lesson_import')
+            return added
         except Exception:
             conn.execute('ROLLBACK TO lesson_import')
             conn.execute('RELEASE lesson_import')
             raise
-        return added
 
     def seed(self) -> int:
         return self.import_library(Path(__file__).with_name('lessons_seed.json').read_text(encoding='utf-8'))

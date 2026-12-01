@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import threading
 from dataclasses import asdict
@@ -32,6 +33,7 @@ from nightshift.engine.planner import (
 from nightshift.engine.router import Router, test_engine_cli_version
 from nightshift.engine.state_machine import ProjectConfig, set_keep_awake
 from nightshift.events import Event, EventBus
+from nightshift.lessons import LessonsLibrary
 from nightshift.modules.registry import ModuleRegistry
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.runners.base import resolve_bin
@@ -341,6 +343,31 @@ class BridgeAPI:
     def call(self, method: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Dispatch a ``<module>.<action>`` or ``app.<action>`` RPC call."""
         payload = args or {}
+        if method.startswith("lessons."):
+            library = LessonsLibrary(self._store)
+            try:
+                if method == "lessons.list":
+                    status = payload.get("status", "active")
+                    tag = payload.get("tag")
+                    if status not in ("active", "archived", "all") or (tag is not None and (not isinstance(tag, str) or not tag.strip())):
+                        raise ValueError("Invalid lesson filter")
+                    rows = library.list_lessons(include_archived=status != "active")
+                    if status == "archived":
+                        rows = [row for row in rows if row["archived_at"] is not None]
+                    if tag is not None:
+                        needle = tag.strip().casefold()
+                        rows = [row for row in rows if any(needle in values for values in row["tags"].values())]
+                    return {"ok": True, "data": rows}
+                if method == "lessons.requestArchive":
+                    request_id = library.request_archive(payload.get("lessonId", ""), payload.get("requestedBy", ""))
+                    return {"ok": True, "data": {"requestId": request_id}}
+                if method == "lessons.approveArchive":
+                    library.approve_archive(payload.get("requestId", ""), payload.get("owner", ""))
+                    return {"ok": True, "data": {"approved": True}}
+                if method == "lessons.repeatRate":
+                    return {"ok": True, "data": library.repeat_mistake_rate()}
+            except (ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as exc:
+                return {"ok": False, "error": str(exc)}
         if method == "app.info":
             return {
                 "ok": True,
