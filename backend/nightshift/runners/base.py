@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import threading
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -60,6 +62,8 @@ SENSITIVE_ENV_PREFIXES: tuple[str, ...] = (
 )
 
 MAX_RUNNER_OUTPUT_BYTES: int = 10 * 1024 * 1024  # 10 MB per attempt (AGENT_PIPELINE §8.1)
+IDLE_HANG_MARKER = "Runner idle hang:"
+DEFAULT_IDLE_LIMIT_SECONDS = 20 * 60
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,7 @@ class RunnerResult:
     quota_error: bool = False
     reset_at: str | None = None
     command: list[str] = field(default_factory=list)
+    idle_hang: bool = False
 
 
 def resolve_bin(name: str) -> str | None:
@@ -260,6 +265,52 @@ def stop_runner_process(thread_id: int) -> None:
                 pass
 
 
+def _process_cpu_time(proc: subprocess.Popen) -> int | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel = ctypes.windll.kernel32
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x1000, False, proc.pid)
+        if not handle:
+            return None
+        try:
+            creation, exit_time, kernel_time, user_time = (ctypes.c_uint64() for _ in range(4))
+            if not kernel.GetProcessTimes(ctypes.c_void_p(handle), ctypes.byref(creation), ctypes.byref(exit_time), ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                return None
+            return kernel_time.value + user_time.value
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        return None
+
+
+def _worktree_changed(cwd: Path | None, since: float, cap: int = 10000) -> bool:
+    if cwd is None:
+        return False
+    pending = [str(cwd)]
+    count = 0
+    while pending and count < cap:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > cap:
+                        break
+                    if entry.name in {".git", "node_modules", ".venv", "__pycache__"}:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime > since:
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
 def run_subprocess_with_timeout(
     args: list[str],
     cwd: Path | None = None,
@@ -269,6 +320,7 @@ def run_subprocess_with_timeout(
     scrub_env: bool = False,
     max_output_bytes: int = MAX_RUNNER_OUTPUT_BYTES,
     strip_output: bool = True,
+    idle_limit_seconds: float | None = DEFAULT_IDLE_LIMIT_SECONDS,
 ) -> tuple[int, str, str, bool]:
     """Execute command with strict timeout, optional env scrubbing, and process-tree termination.
 
@@ -297,8 +349,6 @@ def run_subprocess_with_timeout(
     popen_kwargs: dict[str, object] = {
         "cwd": str(cwd) if cwd else None,
         "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
         "shell": False,
         "env": exec_env,
         "creationflags": NO_WINDOW,
@@ -308,64 +358,92 @@ def run_subprocess_with_timeout(
     if strip_output:
         popen_kwargs.update({"text": True, "encoding": "utf-8", "errors": "replace"})
 
-    with _process_lock:
-        if threading.get_ident() in _stopped_threads:
-            return 1, "", "Runner stopped", False
-        try:
-            proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-        except Exception as e:
-            return 1, "", str(e), False
-        job_handle = _attach_windows_kill_on_close_job(proc.pid)
-        _active_processes[threading.get_ident()] = (proc, job_handle)
+    with tempfile.TemporaryDirectory(prefix="nightshift-runner-") as temp_dir:
+        with open(Path(temp_dir) / "stdout", "w+b") as stdout_file, open(Path(temp_dir) / "stderr", "w+b") as stderr_file:
+            popen_kwargs.update(stdout=stdout_file, stderr=stderr_file)
+            with _process_lock:
+                if threading.get_ident() in _stopped_threads:
+                    return 1, "", "Runner stopped", False
+                try:
+                    proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+                except Exception as e:
+                    return 1, "", str(e), False
+                job_handle = _attach_windows_kill_on_close_job(proc.pid)
+                _active_processes[threading.get_ident()] = (proc, job_handle)
 
-    try:
-        clock = SleepClock()
-        while True:
-            remaining = timeout_seconds - clock.elapsed()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+            def read_output(file):
+                file.seek(0)
+                output = file.read().decode("utf-8", errors="replace")
+                if strip_output:
+                    output = output.replace("\r\n", "\n").replace("\r", "\n")
+                return output
+
             try:
-                out, err = proc.communicate(timeout=min(remaining, 5.0))
-                break
+                clock = SleepClock()
+                last_activity = last_scan = 0.0
+                scan_since = time.time()
+                sizes = (0, 0)
+                cpu = _process_cpu_time(proc)
+                while True:
+                    remaining = timeout_seconds - clock.elapsed()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+                    try:
+                        proc.communicate(timeout=min(remaining, 5.0))
+                        break
+                    except subprocess.TimeoutExpired:
+                        now = clock.elapsed()
+                        if now >= timeout_seconds:
+                            raise
+                        if idle_limit_seconds and idle_limit_seconds > 0:
+                            new_sizes = (os.fstat(stdout_file.fileno()).st_size, os.fstat(stderr_file.fileno()).st_size)
+                            new_cpu = _process_cpu_time(proc)
+                            if any(new > old for new, old in zip(new_sizes, sizes)) or (
+                                cpu is not None and new_cpu is not None and new_cpu > cpu
+                            ):
+                                last_activity = now
+                            sizes, cpu = new_sizes, new_cpu
+                            if now - last_scan >= 30 or now - last_activity >= idle_limit_seconds:
+                                scan_started = time.time()
+                                if _worktree_changed(cwd, scan_since):
+                                    last_activity = now
+                                scan_since, last_scan = scan_started, now
+                            if now - last_activity >= idle_limit_seconds:
+                                stop_runner_process(threading.get_ident())
+                                reset_runner_stop(threading.get_ident())
+                                try:
+                                    proc.communicate(timeout=10)
+                                except Exception:
+                                    pass
+                                output = read_output(stdout_file)
+                                if strip_output:
+                                    output = output.strip()
+                                return 1, _truncate_output(output, max_output_bytes), f"{IDLE_HANG_MARKER} no output, CPU or file changes for {idle_limit_seconds / 60:g} minutes", False
+                raw_out, raw_err = read_output(stdout_file), read_output(stderr_file)
+                if strip_output:
+                    raw_out, raw_err = raw_out.strip(), raw_err.strip()
+                return proc.returncode, _truncate_output(raw_out, max_output_bytes), _truncate_output(raw_err, max_output_bytes), False
             except subprocess.TimeoutExpired:
-                if clock.elapsed() >= timeout_seconds:
-                    raise
-        if strip_output:
-            raw_out = (out or "").strip()
-            raw_err = (err or "").strip()
-        else:
-            raw_out = (out or b"").decode("utf-8", errors="replace") if isinstance(out, bytes) else (out or "")
-            raw_err = (err or b"").decode("utf-8", errors="replace") if isinstance(err, bytes) else (err or "")
-        return (
-            proc.returncode,
-            _truncate_output(raw_out, max_output_bytes),
-            _truncate_output(raw_err, max_output_bytes),
-            False,
-        )
-    except subprocess.TimeoutExpired:
-        # Full process-tree kill on timeout (Job Object close + taskkill fallback on Windows)
-        _close_windows_job(job_handle)
-        job_handle = None
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
-        else:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            out, err = proc.communicate(timeout=10)
-        except Exception:
-            out, err = "", ""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", errors="replace")
-        return 124, (out or "").strip()[-2000:], f"Command timed out after {timeout_seconds}s", True
-    except Exception as e:
-        return 1, "", str(e), False
-    finally:
-        with _process_lock:
-            _active_processes.pop(threading.get_ident(), None)
-        _close_windows_job(job_handle)
+                _close_windows_job(job_handle)
+                job_handle = None
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
+                else:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.communicate(timeout=10)
+                except Exception:
+                    pass
+                return 124, read_output(stdout_file).strip()[-2000:], f"Command timed out after {timeout_seconds}s", True
+            except Exception as e:
+                return 1, "", str(e), False
+            finally:
+                with _process_lock:
+                    _active_processes.pop(threading.get_ident(), None)
+                _close_windows_job(job_handle)
 
 
 class Runner(Protocol):
