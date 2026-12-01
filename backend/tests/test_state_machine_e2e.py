@@ -468,3 +468,51 @@ async def test_reverted_merge_resumes_implementation(tmp_path: Path) -> None:
             rows = await engine.execute_plan(project, [PhaseDefinition(id="p1", title="P1", branch="feat/p1")])
         assert runner.calls
         assert rows[0]["status"] == "COMPLETED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_function", ["generate_deck_data", "write_morning_digest"])
+@pytest.mark.parametrize("failure_call", [1, 3], ids=["during-run", "after-run"])
+async def test_digest_failure_does_not_interrupt_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_function: str, failure_call: int,
+) -> None:
+    import nightshift.engine.state_machine as state_machine
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    original = getattr(state_machine, failing_function)
+    calls = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == failure_call:
+            raise OSError("digest unavailable")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(state_machine, failing_function, fail_once)
+    with Store(tmp_path / "digest.db") as store:
+        store.migrate()
+        events = EventBus(store)
+        warnings = []
+        events.subscribe("digest.failed", warnings.append)
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner.success("agy")})
+        monkeypatch.setattr(engine, "pre_flight_checks", lambda project: (True, "OK"))
+
+        async def execute_phase(project, phase, plan_id, base_branch, **kwargs):
+            return {"phase_id": phase.id, "title": phase.title, "runner": "agy", "status": "COMPLETED", "detail": "Done"}
+
+        monkeypatch.setattr(engine, "_execute_phase", execute_phase)
+        project = ProjectConfig(id="digest-project", name="Test", repo="owner/repo", local_path=tmp_path, output_dir=tmp_path / "out")
+        phases = [
+            PhaseDefinition(id="p1", title="First", branch="feat/p1", prompt="First"),
+            PhaseDefinition(id="p2", title="Second", branch="feat/p2", prompt="Second"),
+        ]
+        results = await engine.execute_plan(project, phases)
+
+        assert [row["phase_id"] for row in results] == ["p1", "p2"]
+        assert [row["status"] for row in results] == ["COMPLETED", "COMPLETED"]
+        assert calls == 3
+        assert len(warnings) == 1
+        assert warnings[0].level == "warn"
+        assert warnings[0].plain_text == "The morning digest could not be updated. The run is unaffected."
+        assert warnings[0].payload == {"project_id": project.id}
