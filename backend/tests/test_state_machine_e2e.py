@@ -543,3 +543,25 @@ async def test_lesson_occurrence_failure_does_not_interrupt_run(tmp_path: Path, 
         assert len(warnings) == 1
         assert warnings[0].level == "warn"
         assert warnings[0].plain_text == "Lesson statistics could not be updated. The run is unaffected."
+
+
+@pytest.mark.asyncio
+async def test_run_records_lesson_occurrences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nightshift.lessons import LessonsLibrary
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    with Store(tmp_path / "automatic.db") as store:
+        store.migrate()
+        library = LessonsLibrary(store)
+        library.add(id="timeout", kind="lesson", text="Avoid timeout", tags={"error_type": ["timeout"]}, replay={"x": 1}, created_at="2020-01-01T00:00:00+00:00")
+        events = EventBus(store)
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner.success("agy")})
+        monkeypatch.setattr(engine, "pre_flight_checks", lambda project: (True, "OK"))
+        async def execute_phase(project, phase, plan_id, base_branch, **kwargs):
+            events.emit(Event(kind="timeout", plain_text="Timeout", level="error", phase_id=phase.id))
+            return {"phase_id": phase.id, "title": phase.title, "runner": "agy", "status": "COMPLETED", "detail": "Done"}
+        monkeypatch.setattr(engine, "_execute_phase", execute_phase)
+        project = ProjectConfig(id="automatic-project", name="Test", repo="owner/repo", local_path=tmp_path, output_dir=tmp_path / "out")
+        results = await engine.execute_plan(project, [PhaseDefinition(id="p1", title="First", branch="feat/p1", prompt="First")])
+        assert results[0]["status"] == "COMPLETED"
+        assert library.repeat_mistake_rate() == {"occurrences": 1, "repeats": 1, "rate": 1.0}
