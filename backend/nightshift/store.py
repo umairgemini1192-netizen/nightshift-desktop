@@ -669,6 +669,31 @@ def _migration_009_project_ladders_and_codex_review(conn: sqlite3.Connection) ->
                     )
 
 
+def _migration_010_learning_library(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS learning_entries (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('check', 'lesson', 'archived')),
+            tags_json TEXT NOT NULL,
+            replay_json TEXT NOT NULL,
+            check_reference TEXT,
+            archive_requested INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS learning_entries_no_delete
+        BEFORE DELETE ON learning_entries BEGIN
+            SELECT RAISE(ABORT, 'Learning entries cannot be deleted');
+        END;
+        CREATE TABLE IF NOT EXISTS learning_occurrences (
+            id INTEGER PRIMARY KEY,
+            entry_id TEXT NOT NULL REFERENCES learning_entries(id),
+            tag TEXT NOT NULL,
+            occurred_at TEXT NOT NULL
+        );
+    """)
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -679,6 +704,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (7, "007_project_release_smoke_columns", _migration_007_project_release_smoke_columns),
     (8, "008_release_verifications_repo_tag_pk", _migration_008_release_verifications_repo_tag_pk),
     (9, "009_project_ladders_and_codex_review", _migration_009_project_ladders_and_codex_review),
+    (10, "010_learning_library", _migration_010_learning_library),
 ]
 
 
