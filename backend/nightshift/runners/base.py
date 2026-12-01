@@ -296,6 +296,7 @@ def run_subprocess_with_timeout(
 
     popen_kwargs: dict[str, object] = {
         "cwd": str(cwd) if cwd else None,
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
