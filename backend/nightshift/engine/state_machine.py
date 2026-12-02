@@ -472,6 +472,8 @@ class EngineStateMachine:
 
             completed_ids: set[str] = set()
             parked_ids: set[str] = set()
+            # Pressing Start run is a fresh decision: a breaker tripped by an earlier run must not block it.
+            self.scheduler.circuit_breaker.reset()
 
             for phase in ordered_phases:
                 # 1. Honour Stop-after-current-phase at boundary
@@ -500,6 +502,8 @@ class EngineStateMachine:
                 # 3. Skip already merged phases unless force_rerun
                 if not phase.force_rerun:
                     merged_pr = self.vcs.find_merged_pr(project.repo, phase.branch)
+                    if not merged_pr:
+                        merged_pr = self._merged_pr_from_stored_number(project, phase)
                     merge_sha = ((merged_pr or {}).get("mergeCommit") or {}).get("oid")
                     if merge_sha and self.vcs.find_merged_pr(project.repo, f"nightshift/revert-{merge_sha}"):
                         merged_pr = None
@@ -632,6 +636,25 @@ class EngineStateMachine:
         if summary_rows:
             self._write_digest_safely(project, summary_rows)
         return summary_rows
+
+    def _merged_pr_from_stored_number(self, project: ProjectConfig, phase: PhaseDefinition) -> dict[str, Any] | None:
+        """Find a merged PR by the number stored on the phase when the branch lookup finds nothing.
+
+        Branches are often deleted or renamed after merge, so ``gh pr list --head <branch>`` can come back
+        empty for a phase whose PR was merged long ago. The stored PR number is the stronger evidence.
+        """
+        prior = self.store.get_phase(phase.id) or {}
+        number = prior.get("pr_number")
+        if not number:
+            return None
+        try:
+            state = self.vcs.get_pr_state(project.repo, int(number))
+        except Exception:
+            logger.warning("Could not check stored PR #%s for phase %s.", number, phase.id, exc_info=True)
+            return None
+        if state and str(state.get("state", "")).upper() == "MERGED":
+            return {"number": int(number), "url": state.get("url", ""), "mergeCommit": state.get("mergeCommit")}
+        return None
 
     def _record_lessons_safely(self, project: ProjectConfig, run_start_id: int) -> None:
         try:

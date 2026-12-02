@@ -51,7 +51,7 @@ function mapTaskStatusToPill(status: string): StatusPillState {
   const s = status.toUpperCase();
   if (s === "RELEASED" || s === "MERGED" || s === "APPROVED") return "done";
   if (s === "RUNNING" || s === "VERIFYING" || s === "REVIEWING") return "running";
-  if (s === "FAILED" || s === "BLOCKED") return "failed";
+  if (s === "FAILED" || s === "BLOCKED" || s === "PARKED") return "failed";
   if (s === "QUEUED") return "waiting";
   return "idle";
 }
