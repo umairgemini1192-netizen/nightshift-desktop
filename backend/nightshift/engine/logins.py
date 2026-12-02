@@ -62,6 +62,7 @@ class LoginHealthChecker:
         repo: str = "umairgemini1192-netizen/drivelift-android",
         force: bool = False,
         in_run: bool = False,
+        owner_recheck: bool = False,
     ) -> LoginCheckResult:
         """Check login health of a specific tool, respecting cache and cooldowns."""
         now = datetime.now(timezone.utc)
@@ -94,7 +95,9 @@ class LoginHealthChecker:
                 return res
 
         # Check if cooling down first (skip probes during cooldown per BLUEPRINT 5f)
-        if self._quota_ledger is not None and self._quota_ledger.is_cooling_down(tool):
+        # An owner-triggered recheck (Fix button or re-login) probes for real: a stale cooldown must not hide a
+        # working login. Routine forced checks inside a run still respect real cooldowns.
+        if not owner_recheck and self._quota_ledger is not None and self._quota_ledger.is_cooling_down(tool):
             back_at = self._quota_ledger.get_reset_at(tool)
             back_str = back_at.strftime("%H:%M") if back_at else "soon"
             state = f"Limit reached (back at {back_str})"
@@ -120,6 +123,8 @@ class LoginHealthChecker:
             )
         else:
             res = checker_fn(repo=repo)
+            if owner_recheck and res.state == "Ready" and self._quota_ledger is not None:
+                self._quota_ledger.clear_cooldown(tool)
 
         self._cache[cache_key] = (now, res)
         if self._store:
@@ -131,11 +136,12 @@ class LoginHealthChecker:
         tools: list[str] | None = None,
         repo: str = "umairgemini1192-netizen/drivelift-android",
         force: bool = False,
+        owner_recheck: bool = False,
     ) -> dict[str, LoginCheckResult]:
         target_tools = tools or ["git", "gh", "claude", "codex", "gemini", "agy"]
         results: dict[str, LoginCheckResult] = {}
         for t in target_tools:
-            results[t] = self.check_tool(t, repo=repo, force=force)
+            results[t] = self.check_tool(t, repo=repo, force=force or owner_recheck, owner_recheck=owner_recheck)
         return results
 
     # Free check: git

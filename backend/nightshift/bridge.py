@@ -20,6 +20,7 @@ from nightshift.autostart import AutostartManager
 from nightshift.engine.council import CouncilRoleResult, CouncilSessionResult, PlanningCouncil
 from nightshift.engine.credentials import CredentialStore, get_credential_store
 from nightshift.engine.deck import generate_deck_data
+from nightshift.engine.router import effective_model
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_economics import PipelineEconomics, is_free_only_engine
 from nightshift.engine.planner import (
@@ -1167,6 +1168,7 @@ class BridgeAPI:
                     **engine,
                     "name": display_name,
                     "costTier": engine.get("cost_tier", "standard"),
+                    "shownModel": effective_model(engine),
                     "state": state,
                     "coolingUntil": cooling_until,
                     "quotaUsedPct": engine.get("quotaUsedPct", 0),
@@ -1293,7 +1295,7 @@ class BridgeAPI:
             active_id = self._active_project_id or (projects[0]["id"] if projects else "")
             proj = self._store.get_project(active_id) if active_id else None
             repo = str(payload.get("repo") or (proj["repo"] if proj else "owner/repo"))
-            checks = self._logins.check_all(repo=repo, force=True)
+            checks = self._logins.check_all(repo=repo, force=True, owner_recheck=True)
             return {"ok": True, "data": {name: asdict(result) for name, result in checks.items()}}
 
         if method == "engines.getLadders":
