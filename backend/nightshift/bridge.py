@@ -557,13 +557,13 @@ class BridgeAPI:
                         while not self._shutdown.is_set():
                             if automatic and not self._wait_for_restart(project_id, recovery_store):
                                 return
+                            reset_breaker, owner_started = owner_started, False
                             try:
                                 asyncio.run(
                                     self._engine.execute_plan(
-                                        config, phases, plan_id=plan["id"], reset_breaker=owner_started
+                                        config, phases, plan_id=plan["id"], reset_breaker=reset_breaker
                                     )
                                 )
-                                owner_started = False
                             except Exception:
                                 logger.exception("Plan execution failed; scheduling recovery")
                                 self._events.emit(Event(kind="run.failed", plain_text="The run stopped unexpectedly. Night-Shift will try to continue it.", level="error"))

@@ -76,3 +76,21 @@ def test_daily_cap_waits_without_increment(tmp_path, monkeypatch):
     assert not bridge._wait_for_restart("p")
     assert json.loads(store.get_setting("restart.count"))["count"] == 3
     store.close()
+
+def test_breaker_reset_only_on_owner_start_not_crash_recovery(tmp_path):
+    resets = []
+
+    class Engine:
+        is_running = False
+
+        async def execute_plan(self, project, phases, *, plan_id, reset_breaker=False):
+            resets.append(reset_breaker)
+            if len(resets) == 1:
+                raise RuntimeError("fake crash")
+
+    store, bridge = setup_bridge(tmp_path, Engine())
+    assert bridge.call("engine.start", {"projectId": "p"})["ok"]
+    bridge._run_thread.join(5)
+    assert resets == [True, False]
+    store.close()
+
