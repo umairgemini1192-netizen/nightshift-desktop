@@ -1287,6 +1287,15 @@ class Store:
         ).fetchall()
         return {str(r["tool"]): dict(r) for r in rows}
 
+    def clear_cooldown(self, runner: str) -> int:
+        """End active cooldowns for a runner by blanking reset_at (the ledger is otherwise append-only)."""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE runner_ledger SET reset_at = NULL WHERE runner = ? AND reset_at IS NOT NULL AND reset_at > ?",
+                (runner, _utc_now()),
+            )
+        return int(cur.rowcount or 0)
+
     def record_ledger_entry(
         self,
         runner: str,

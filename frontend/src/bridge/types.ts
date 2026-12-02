@@ -212,6 +212,8 @@ export interface EngineItem {
   runner: string;
   name: string;
   model: string;
+  /** Model that really runs; empty when the command passes no model and the CLI picks its own. */
+  shownModel?: string;
   effort: "low" | "medium" | "high";
   costTier: "economy" | "standard" | "gold";
   state: "ready" | "cooling" | "no-login" | "unavailable";

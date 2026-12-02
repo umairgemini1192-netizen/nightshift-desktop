@@ -83,6 +83,38 @@ def parse_reset_time(text: str, base_time: datetime | None = None) -> str | None
     return None
 
 
+_ECHO_END = {"codex", "exec", "assistant", "thinking", "tool", "mcp"}
+
+
+def _drop_prompt_echo(text: str) -> str:
+    """Remove the echoed prompt (the block after a lone ``user`` line) from CLI transcript output.
+
+    Codex prints the whole phase prompt to stderr; words in it such as "capacity" or "limit reached"
+    are not errors from the service.
+    """
+    kept: list[str] = []
+    in_echo = False
+    for line in text.splitlines():
+        word = line.strip().lower()
+        if in_echo:
+            if word in _ECHO_END or word.startswith("mcp:"):
+                in_echo = False
+                kept.append(line)
+            continue
+        if word == "user":
+            in_echo = True
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _pattern_in(pattern: str, line: str) -> bool:
+    """Match a quota phrase; numeric codes such as 429 must stand alone (not inside ids or times)."""
+    if pattern.isdigit():
+        return re.search(rf"(?<![\w.:-]){re.escape(pattern)}(?![\w.:-])", line) is not None
+    return pattern in line
+
+
 class QuotaLedger:
     """Manages AI engine cooldowns, rate-limit error detection, and budget tracking."""
 
@@ -134,8 +166,8 @@ class QuotaLedger:
         patterns = [p.lower() for p in QUOTA_PATTERNS + (custom_patterns or []) if p]
         has_deliverable = any(line.strip() and not self._is_error_line(line) for line in stdout_lines)
         candidates = [line for line in stdout_lines if self._is_error_line(line) and (rc != 0 or not has_deliverable)]
-        candidates += [line for line in stderr.splitlines() if rc != 0 or self._is_error_line(line)]
-        return "\n".join(line for line in candidates if any(p in line.lower() for p in patterns))
+        candidates += [line for line in _drop_prompt_echo(stderr).splitlines() if rc != 0 or self._is_error_line(line)]
+        return "\n".join(line for line in candidates if any(_pattern_in(p, line.lower()) for p in patterns))
 
     def is_quota_or_transient_error(
         self,
@@ -172,6 +204,10 @@ class QuotaLedger:
             reset_at=reset_at,
         )
         return reset_at
+
+    def clear_cooldown(self, runner: str) -> int:
+        """Forget any active cooldown for a runner (after a successful login check). Returns rows cleared."""
+        return self._store.clear_cooldown(runner)
 
     def record_usage(
         self,

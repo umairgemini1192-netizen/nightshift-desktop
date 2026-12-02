@@ -45,6 +45,7 @@ from nightshift.engine.pipeline_orchestrator import (
     TaskOrchestrator,
     is_process_alive,
 )
+from nightshift.engine.router import effective_model
 from nightshift.engine.planner import PhaseDefinition, get_runnable_phases, resolve_base_branch, validate_plan_dag
 from nightshift.engine.release import ReleaseManager, SmokeRunnerFn
 from nightshift.engine.scheduler import Scheduler
@@ -1933,7 +1934,7 @@ class EngineStateMachine:
                 quota_ledger=self.quota,
                 quota_patterns=patterns,
                 env=env,
-                default_model=str(eng_row.get("model") or ""),
+                default_model=effective_model(eng_row),
             )
         self.runners[engine_name] = runner_obj
         return runner_obj
