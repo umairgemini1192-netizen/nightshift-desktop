@@ -2110,6 +2110,13 @@ class Store:
         assert updated_task is not None and new_contract is not None
         return updated_task, new_contract
 
+    def retitle_task(self, task_id: str, title: str) -> None:
+        """Keep the durable task title in step with an edited phase title (the contract is revised separately)."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?", (title, _utc_now(), task_id)
+            )
+
     def record_task_contributing_provider(self, task_id: str, provider: str) -> dict[str, Any]:
         """Idempotently add a contributing provider to ``tasks.contributing_providers_json``."""
         norm = (provider or "").strip().lower()

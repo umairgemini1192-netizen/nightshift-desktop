@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -39,6 +39,7 @@ describe("Phase 5 Core Modules UI", () => {
     render(<MemoryRouter><PlanBuilderPage /></MemoryRouter>);
     await screen.findByText(/Foundation & Schema Migrations/i);
     await user.click(screen.getByRole("button", { name: "Add phase" }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Add phase" }));
     await user.click(screen.getByRole("checkbox", { name: /All / }));
     await user.click(screen.getByRole("button", { name: "Set implementer" }));
     await waitFor(() => expect(call.mock.calls.some(([method]) => method === "plan.setImplementer")).toBe(true));

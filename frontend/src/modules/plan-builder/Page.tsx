@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
   Checkbox,
   CodeEditor,
+  ConfirmDialog,
   EmptyState,
   GlassCard,
   Icon,
@@ -39,8 +40,12 @@ const EFFORT_OPTIONS = [
   { value: "high", label: "High effort" },
 ];
 
+const DEFAULT_PHASE_TITLE = /^Phase \d+: New Feature$/;
+
 export default function PlanBuilderPage() {
   const bridge = useAppStore((s) => s.bridge);
+  const snapshotProjects = useAppStore((s) => s.snapshot.projects);
+  const activeProjectId = useAppStore((s) => s.snapshot.activeProjectId);
   const pushToast = useAppStore((s) => s.pushToast);
   const refreshSnapshot = useAppStore((s) => s.refreshSnapshot);
 
@@ -54,6 +59,10 @@ export default function PlanBuilderPage() {
   const [isValidated, setIsValidated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [customLadderNames, setCustomLadderNames] = useState<string[]>([]);
+
+  // Which project a new phase or a run would go to has to be confirmed first.
+  const [confirmTarget, setConfirmTarget] = useState<"add" | "start" | null>(null);
+  const selectTitleNext = useRef(false);
 
   // Modals
   const [showImportModal, setShowImportModal] = useState(false);
@@ -280,6 +289,13 @@ export default function PlanBuilderPage() {
     }
   };
 
+  const targetProject = (() => {
+    const id = plan?.project_id ?? activeProjectId ?? null;
+    const found = snapshotProjects.find((p) => p.id === id);
+    if (found) return `${found.name} (${found.repo})`;
+    return id ?? "the active project";
+  })();
+
   const handleAddPhase = () => {
     let nextIdx = phases.length + 1;
     while (phases.some((p) => p.id === `p${nextIdx}`)) {
@@ -301,7 +317,20 @@ export default function PlanBuilderPage() {
     };
     setPhases((prev) => [...prev, newPhase]);
     setSelectedId(newId);
+    selectTitleNext.current = true;
   };
+
+  // A new phase starts with a placeholder title. Select it when the editor opens so pasting a title replaces
+  // the placeholder instead of landing in the middle of it ("Phase 18: N<pasted>ew Feature").
+  useEffect(() => {
+    if (!selectTitleNext.current) return;
+    const input = document.getElementById("phase-title") as HTMLInputElement | null;
+    if (input && DEFAULT_PHASE_TITLE.test(input.value)) {
+      selectTitleNext.current = false;
+      input.focus();
+      input.select();
+    }
+  });
 
   const handleDeletePhase = (id: string) => {
     setPhases((prev) => prev.filter((p) => p.id !== id));
@@ -406,7 +435,7 @@ export default function PlanBuilderPage() {
             <Button
               variant="primary"
               icon="Play"
-              onClick={() => void handleStartRun()}
+              onClick={() => setConfirmTarget("start")}
             >
               Start run
             </Button>
@@ -471,7 +500,7 @@ export default function PlanBuilderPage() {
                 size="sm"
                 variant="ghost"
                 icon="Plus"
-                onClick={handleAddPhase}
+                onClick={() => setConfirmTarget("add")}
               >
                 Add phase
               </Button>
@@ -855,6 +884,26 @@ export default function PlanBuilderPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={confirmTarget !== null}
+        title={confirmTarget === "start" ? "Start run on this project?" : "Add phase to this project?"}
+        description={`Target project: ${targetProject}`}
+        consequence={
+          confirmTarget === "start"
+            ? "The overnight run will work in this project's repository and open pull requests there."
+            : "The new phase will be added to this project's plan."
+        }
+        confirmLabel={confirmTarget === "start" ? "Start run" : "Add phase"}
+        confirmVariant="primary"
+        cancelLabel="Cancel"
+        onCancel={() => setConfirmTarget(null)}
+        onConfirm={() => {
+          const action = confirmTarget;
+          setConfirmTarget(null);
+          if (action === "start") void handleStartRun();
+          else if (action === "add") handleAddPhase();
+        }}
+      />
     </div>
   );
 }
