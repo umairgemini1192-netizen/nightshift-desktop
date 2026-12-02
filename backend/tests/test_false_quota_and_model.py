@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 from nightshift.engine.logins import LoginCheckResult, LoginHealthChecker
 from nightshift.engine.router import effective_model
@@ -33,7 +34,8 @@ def test_real_quota_errors_still_detected(tmp_path: Path) -> None:
     assert ledger.quota_error_text(1, "", "stream error: status 429")
 
 
-def test_owner_recheck_clears_stale_cooldown_but_routine_check_keeps_it(tmp_path: Path) -> None:
+@patch("nightshift.engine.logins.resolve_bin", return_value="codex.exe")
+def test_owner_recheck_clears_stale_cooldown_but_routine_check_keeps_it(_bin: object, tmp_path: Path) -> None:
     ledger = _ledger(tmp_path)
     ledger.record_quota_error("codex", "default", "usage limit; try again in 2 hours")
     checker = LoginHealthChecker(command_runner=lambda cmd, timeout: (0, "Logged in using ChatGPT", "", False), quota_ledger=ledger, store=ledger.store)
