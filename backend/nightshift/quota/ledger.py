@@ -97,7 +97,9 @@ def _drop_prompt_echo(text: str) -> str:
     for line in text.splitlines():
         word = line.strip().lower()
         if in_echo:
-            if word in _ECHO_END or word.startswith("mcp:"):
+            # A real CLI error line is always kept, even right after the echo, so a genuine quota
+            # error is never thrown away with the prompt text.
+            if word in _ECHO_END or word.startswith("mcp") or QuotaLedger._is_error_line(line):
                 in_echo = False
                 kept.append(line)
             continue

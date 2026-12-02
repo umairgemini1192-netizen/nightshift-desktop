@@ -52,3 +52,14 @@ def test_effective_model_follows_the_command_template() -> None:
     with_flag = {"model": "o3-mini", "command_template": ["codex", "exec", "{instruction}", "--model", "{model}"]}
     assert effective_model(with_flag) == "o3-mini"
     assert effective_model({"model": "x", "command_template": "[]"}) == "x"
+
+
+def test_real_error_right_after_prompt_echo_is_still_a_quota_error(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    nl = chr(10)
+    tail = "ERROR: You've hit your usage limit. Try again later."
+    for prefix in ("", "mcp startup: no servers" + nl):
+        err = "user" + nl + "Do the thing with capacity and limit reached words" + nl + prefix + tail
+        assert ledger.quota_error_text(1, "", err), err
+    echo_only = nl.join(["user", "Please handle capacity and limit reached cases", "codex", "all good"])
+    assert not ledger.quota_error_text(1, "", echo_only)
