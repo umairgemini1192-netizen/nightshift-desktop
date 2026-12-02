@@ -20,6 +20,7 @@ from nightshift.autostart import AutostartManager
 from nightshift.engine.council import CouncilRoleResult, CouncilSessionResult, PlanningCouncil
 from nightshift.engine.credentials import CredentialStore, get_credential_store
 from nightshift.engine.deck import generate_deck_data
+from nightshift.engine.router import effective_model
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_economics import PipelineEconomics, is_free_only_engine
 from nightshift.engine.planner import (
@@ -340,6 +341,28 @@ class BridgeAPI:
             },
         }
 
+    def _refresh_contract_for_edited_parked_phase(self, existing: dict[str, Any], incoming: dict[str, Any]) -> None:
+        """Editing a parked phase's title or prompt must not leave it on the old frozen contract.
+
+        The owner changed what the phase asks for, so record a new contract version (which also clears the
+        earlier review and approval for the old text) and keep the task title in step. Attempt counts and every
+        guard are left exactly as they were. Merged or released work is never touched.
+        """
+        if not existing or str(existing.get("status") or "").lower() != "parked":
+            return
+        new_title = str(incoming.get("title", existing.get("title") or ""))
+        new_prompt = str(incoming.get("prompt", existing.get("prompt") or ""))
+        if new_title == str(existing.get("title") or "") and new_prompt == str(existing.get("prompt") or ""):
+            return
+        task = self._store.get_task_by_branch(str(existing.get("branch") or ""))
+        if task is None or str(task.get("phase_id")) != str(existing["id"]):
+            return
+        if str(task.get("status") or "").upper() in ("MERGED", "RELEASED"):
+            return
+        if new_title != str(task.get("title") or ""):
+            self._store.retitle_task(str(task["id"]), new_title)
+        self._store.revise_task_contract(task_id=str(task["id"]))
+
     def call(self, method: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Dispatch a ``<module>.<action>`` or ``app.<action>`` RPC call."""
         payload = args or {}
@@ -657,6 +680,7 @@ class BridgeAPI:
                 raw_deps = p.get("depends_on") or []
                 deps_json = json.dumps(raw_deps) if isinstance(raw_deps, list) else str(raw_deps)
                 existing = self._store.get_phase(str(p["id"])) or {}
+                self._refresh_contract_for_edited_parked_phase(existing, p)
                 self._store.upsert_phase(
                     phase_id=str(p["id"]),
                     plan_id=plan_id,
@@ -1173,6 +1197,7 @@ class BridgeAPI:
                     **engine,
                     "name": display_name,
                     "costTier": engine.get("cost_tier", "standard"),
+                    "shownModel": effective_model(engine),
                     "state": state,
                     "coolingUntil": cooling_until,
                     "quotaUsedPct": engine.get("quotaUsedPct", 0),
@@ -1299,7 +1324,7 @@ class BridgeAPI:
             active_id = self._active_project_id or (projects[0]["id"] if projects else "")
             proj = self._store.get_project(active_id) if active_id else None
             repo = str(payload.get("repo") or (proj["repo"] if proj else "owner/repo"))
-            checks = self._logins.check_all(repo=repo, force=True)
+            checks = self._logins.check_all(repo=repo, force=True, owner_recheck=True)
             return {"ok": True, "data": {name: asdict(result) for name, result in checks.items()}}
 
         if method == "engines.getLadders":

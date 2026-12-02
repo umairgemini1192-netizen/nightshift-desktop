@@ -415,7 +415,7 @@ export default function EnginesQuotaPage() {
             <div key={eng.id} className="flex flex-col gap-3">
               <EngineCard
                 name={eng.name}
-                model={eng.model}
+                model={eng.shownModel === undefined ? eng.model : eng.shownModel || "Chosen by the CLI"}
                 effort={eng.effort || "medium"}
                 state={eng.state as EngineAvailability}
                 coolingUntil={eng.coolingUntil ?? undefined}

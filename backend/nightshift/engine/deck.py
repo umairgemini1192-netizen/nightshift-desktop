@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -404,5 +406,19 @@ def write_morning_digest(
             lines.append(f"- **Note**: {warn}")
         lines.append("")
 
-    digest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_text_with_retry(digest_path, "\n".join(lines) + "\n")
     return digest_path
+
+
+def _write_text_with_retry(path: Path, text: str, attempts: int = 4) -> None:
+    """Write via a temp file and replace, retrying briefly: OneDrive or a viewer can lock the file for a moment."""
+    tmp = path.with_name(path.name + ".tmp")
+    for attempt in range(attempts):
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))

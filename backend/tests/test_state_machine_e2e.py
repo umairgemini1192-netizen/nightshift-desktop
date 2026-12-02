@@ -521,7 +521,8 @@ async def test_digest_failure_does_not_interrupt_run(
         assert len(warnings) == 1
         assert warnings[0].level == "warn"
         assert warnings[0].plain_text == "The morning digest could not be updated. The run is unaffected."
-        assert warnings[0].payload == {"project_id": project.id}
+        assert warnings[0].payload["project_id"] == project.id
+        assert "digest unavailable" in warnings[0].payload["error"]
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,77 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { describe, expect, it } from "vitest";
+import { useAppStore } from "../src/app/store";
+import { MockBridge } from "../src/bridge/mockBridge";
+import type { AppSnapshot } from "../src/bridge/types";
+import MissionControlPage from "../src/modules/mission-control/Page";
+
+const LONG = `Diff guard blocked: ${"src/some/very/long/path.ts changed outside the allowed globs; ".repeat(40)}END`;
+
+function seed(detail: string) {
+  const bridge = new MockBridge("failure");
+  const base = structuredClone(useAppStore.getState().snapshot);
+  const snapshot: AppSnapshot = {
+    ...base,
+    scenario: "failure",
+    runState: "failed",
+    activeProjectId: "proj-x",
+    projects: [{ id: "proj-x", name: "NightShift", repo: "owner/repo" }],
+    deck: {
+      project_id: "proj-x",
+      project_name: "NightShift",
+      state: "attention",
+      headline: "1 phase needs your attention",
+      needs_you: [
+        {
+          phase_id: "p1",
+          project_id: "proj-x",
+          headline: "Diff guard blocked a phase",
+          detail,
+          action: "Configure smoke test",
+          action_kind: "configure_smoke_test",
+        },
+      ],
+      done_tonight: [],
+      now: { phase: null, step: null, engine: null, eta: null },
+      next: [],
+      usage_tonight: {},
+      handoff_count: 0,
+      updated_at: "2026-11-28T03:00:00Z",
+    },
+  };
+  useAppStore.setState({ bridge, snapshot, toasts: [] });
+}
+
+function renderPage() {
+  render(
+    <MemoryRouter initialEntries={["/"]}>
+      <Routes>
+        <Route path="/" element={<MissionControlPage />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe("Needs your attention long detail", () => {
+  it("shows a short preview and expands on request", async () => {
+    const user = userEvent.setup();
+    seed(LONG);
+    renderPage();
+    const detail = screen.getByTestId("needs-attention-detail");
+    expect(detail.textContent!.length).toBeLessThan(400);
+    expect(detail.textContent).not.toContain("END");
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    expect(screen.getByTestId("needs-attention-detail").textContent).toContain("END");
+    await user.click(screen.getByRole("button", { name: "Show less" }));
+    expect(screen.getByTestId("needs-attention-detail").textContent).not.toContain("END");
+  });
+
+  it("short detail has no expand control", () => {
+    seed("Short and sweet.");
+    renderPage();
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+    expect(screen.getByTestId("needs-attention-detail").textContent).toBe("Short and sweet.");
+  });
+});

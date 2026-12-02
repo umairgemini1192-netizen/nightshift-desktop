@@ -192,6 +192,29 @@ SEED_ENGINES: list[dict[str, Any]] = [
 ]
 
 
+def effective_model(eng: dict) -> str:
+    """The model that really runs: the stored name only counts if the command can pass it on.
+
+    A command template with no ``{model}`` placeholder and no ``--model`` flag (the Codex row on
+    ChatGPT accounts) runs whatever the CLI itself defaults to. Showing a stored name such as
+    o3-mini there is wrong, and o3-mini is rejected on ChatGPT accounts if it is ever passed.
+    """
+    model = str(eng.get("model") or "")
+    template = eng.get("command_template")
+    if isinstance(template, str):
+        try:
+            template = json.loads(template or "[]")
+        except ValueError:
+            return model
+    if not isinstance(template, list) or not template:
+        return model
+    for token in template:
+        text = str(token)
+        if "{model}" in text or text in ("--model", "-m") or text.startswith("--model="):
+            return model
+    return ""
+
+
 def seed_default_engines(store: Store) -> None:
     """Populate default engine catalogue in the database if empty."""
     existing_rows = {e["id"]: e for e in store.list_engines()}

@@ -1287,6 +1287,15 @@ class Store:
         ).fetchall()
         return {str(r["tool"]): dict(r) for r in rows}
 
+    def clear_cooldown(self, runner: str) -> int:
+        """End active cooldowns for a runner by blanking reset_at (the ledger is otherwise append-only)."""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE runner_ledger SET reset_at = NULL WHERE runner = ? AND reset_at IS NOT NULL AND reset_at > ?",
+                (runner, _utc_now()),
+            )
+        return int(cur.rowcount or 0)
+
     def record_ledger_entry(
         self,
         runner: str,
@@ -2100,6 +2109,13 @@ class Store:
         new_contract = self.get_task_contract(contract_id)
         assert updated_task is not None and new_contract is not None
         return updated_task, new_contract
+
+    def retitle_task(self, task_id: str, title: str) -> None:
+        """Keep the durable task title in step with an edited phase title (the contract is revised separately)."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?", (title, _utc_now(), task_id)
+            )
 
     def record_task_contributing_provider(self, task_id: str, provider: str) -> dict[str, Any]:
         """Idempotently add a contributing provider to ``tasks.contributing_providers_json``."""
