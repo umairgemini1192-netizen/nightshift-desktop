@@ -66,5 +66,25 @@ async def test_breaker_tripped_by_an_earlier_run_does_not_block_a_new_run(tmp_pa
             engine.scheduler.circuit_breaker.record_phase_result(parked=True)
         assert engine.scheduler.circuit_breaker.is_tripped
         with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
-            rows = await engine.execute_plan(project, [PhaseDefinition(id="new", title="New", branch="feat/new", prompt="x")])
+            rows = await engine.execute_plan(
+                project, [PhaseDefinition(id="new", title="New", branch="feat/new", prompt="x")], reset_breaker=True
+            )
         assert [r["phase_id"] for r in rows] == ["new"]
+
+
+@pytest.mark.asyncio
+async def test_automatic_rerun_keeps_a_tripped_breaker(tmp_path: Path) -> None:
+    with Store(tmp_path / "c.db") as store:
+        store.migrate()
+        store.create_project("proj", "Proj", "o/r", str(tmp_path))
+        store.create_plan("plan_default", "proj", "Plan")
+        vcs = FakeGitGh()
+        calls: list[str] = []
+        runner = FakeRunner(name="agy", on_call=lambda *a: calls.append("ran"))
+        engine, project = _engine(tmp_path, store, vcs, runner)
+        for _ in range(3):
+            engine.scheduler.circuit_breaker.record_phase_result(parked=True)
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            await engine.execute_plan(project, [PhaseDefinition(id="new", title="New", branch="feat/new", prompt="x")])
+        assert calls == []
+        assert engine.scheduler.circuit_breaker.is_tripped

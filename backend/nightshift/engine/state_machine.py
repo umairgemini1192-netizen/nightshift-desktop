@@ -362,8 +362,14 @@ class EngineStateMachine:
         phases: list[PhaseDefinition],
         *,
         plan_id: str = "plan_default",
+        reset_breaker: bool = False,
     ) -> list[dict[str, Any]]:
-        """Run the continuous failover loop across all plan phases."""
+        """Run the continuous failover loop across all plan phases.
+
+        ``reset_breaker`` is True only when the owner pressed Start run. Automatic re-runs (crash recovery,
+        quota or internet waits) keep the breaker state, so an unattended run cannot start new phases after
+        three parked phases in a row.
+        """
         self._stop_requested = False
         self._pause_requested = False
         self._pause_reason = None
@@ -473,7 +479,8 @@ class EngineStateMachine:
             completed_ids: set[str] = set()
             parked_ids: set[str] = set()
             # Pressing Start run is a fresh decision: a breaker tripped by an earlier run must not block it.
-            self.scheduler.circuit_breaker.reset()
+            if reset_breaker:
+                self.scheduler.circuit_breaker.reset()
 
             for phase in ordered_phases:
                 # 1. Honour Stop-after-current-phase at boundary

@@ -24,7 +24,7 @@ def test_crash_mid_stage_restarts_and_app_restart_recovers(tmp_path):
     class Engine:
         is_running = False
 
-        async def execute_plan(self, project, phases, *, plan_id):
+        async def execute_plan(self, project, phases, *, plan_id, reset_breaker=False):
             calls.append((project.id, phases[0].id))
             if len(calls) == 1:
                 raise RuntimeError("fake mid-stage crash")
