@@ -657,14 +657,15 @@ class EngineStateMachine:
             else:
                 deck = generate_deck_data(self.store, project.id, current_phase_title=current_phase_title)
             write_morning_digest(project.output_dir, project.name, summary_rows, deck)
-        except Exception:
+        except Exception as exc:
             logger.warning("Could not write the morning digest.", exc_info=True)
+            reason = f"{type(exc).__name__}: {exc}"[:200]
             try:
                 self.events.emit(Event(
                     kind="digest.failed",
                     level="warn",
                     plain_text="The morning digest could not be updated. The run is unaffected.",
-                    payload={"project_id": project.id},
+                    payload={"project_id": project.id, "error": reason, "output_dir": str(project.output_dir)},
                 ))
             except Exception:
                 logger.warning("Could not record the morning digest warning.", exc_info=True)

@@ -16,7 +16,7 @@
       "version": "15.2.0",
       "artifact": "ccusage-15.2.0.tgz",
       "url": "https://registry.npmjs.org/ccusage/-/ccusage-15.2.0.tgz",
-      "sha256": "8a4f2c91b7e630d5f1a9c4e28b3d7061f5e9a2c8d4b7013f6e8a9c2d5b1f4e70",
+      "sha256": "acc44759278637ec622a9f3d545d0d88a5166c1c4515610ede785279096ae033",
       "executable": "ccusage.cmd",
       "flags": ["--offline", "--json"],
       "runners": ["agy", "gemini", "codex", "claude"],
