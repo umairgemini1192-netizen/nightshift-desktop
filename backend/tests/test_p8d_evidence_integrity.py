@@ -1189,6 +1189,7 @@ def test_desktop_bridge_persists_project_evidence_config_for_android_and_desktop
                 phases: list[PhaseDefinition],
                 *,
                 plan_id: str = "plan_default",
+                reset_breaker: bool = False,
             ) -> list[dict[str, Any]]:
                 started_configs.append(project)
                 started_event.set()

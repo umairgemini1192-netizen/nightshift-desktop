@@ -68,6 +68,32 @@ def _build_stage_segments(task: dict[str, Any], attempts: list[dict[str, Any]]) 
     return segments
 
 
+_HALTED_PHASE_STATES = {"parked": "PARKED", "stopped": "STOPPED"}
+
+
+def _apply_phase_halt(store: Any, task: dict[str, Any], payload: dict[str, Any]) -> None:
+    """A parked or stopped phase is not running, whatever its last task status says.
+
+    The task row keeps its last in-flight status (for example REVIEWING) when the
+    phase is parked, which made the Active Pipeline show a live stage with a growing
+    elapsed time. Show the real state and drop the running stage and its timer.
+    """
+    if str(task.get("status") or "").upper() in ("RELEASED", "MERGED"):
+        return
+    phase = store.get_phase(str(task["phase_id"]))
+    label = _HALTED_PHASE_STATES.get(str((phase or {}).get("status") or "").lower())
+    if not label:
+        return
+    payload["status"] = label
+    payload["stageStartedAt"] = None
+    payload["stages"] = [
+        {**seg, "status": "failed"} if seg["status"] == "running" else seg for seg in payload["stages"]
+    ]
+    parked = store.get_parked(str(task["phase_id"])) if label == "PARKED" else None
+    if parked:
+        payload["blockReason"] = payload["blockReason"] or str(parked.get("reason") or "")
+
+
 class PipelineLedgerService:
     """Builds the Pipeline Ledger & Scores payload from SQLite tables."""
 
@@ -193,6 +219,7 @@ class PipelineLedgerService:
                 "blockReason": str(t.get("block_reason") or ""),
                 "blockDetail": str(t.get("block_detail") or ""),
             }
+            _apply_phase_halt(self._store, t, task_payload)
             task_ledger.append(task_payload)
             if str(t["status"]) not in ("RELEASED",):
                 active_tasks.append(task_payload)

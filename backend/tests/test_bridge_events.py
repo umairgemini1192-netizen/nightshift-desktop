@@ -21,7 +21,7 @@ def test_start_executes_selected_project_plan_and_rejects_duplicate(tmp_path) ->
     class Engine:
         is_running = False
 
-        async def execute_plan(self, project, phases, *, plan_id):
+        async def execute_plan(self, project, phases, *, plan_id, reset_breaker=False):
             calls.append((project.id, [p.id for p in phases], plan_id))
             entered.set()
             release.wait(5)
@@ -665,7 +665,7 @@ def test_resume_starts_selected_plan(tmp_path):
     class Engine:
         is_running = False
 
-        async def execute_plan(self, project, phases, *, plan_id):
+        async def execute_plan(self, project, phases, *, plan_id, reset_breaker=False):
             calls.append((project.id, plan_id, phases[0].id))
 
     bridge = BridgeAPI(store, EventBus(), ModuleRegistry(), Engine())
