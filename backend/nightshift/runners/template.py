@@ -3,11 +3,52 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.quota.usage import record_cli_usage
-from nightshift.runners.base import IDLE_HANG_MARKER, RunnerResult, run_subprocess_with_timeout
+from nightshift.runners.base import IDLE_HANG_MARKER, RunnerResult, resolve_bin, run_subprocess_with_timeout
+
+
+def _is_within(parent: PureWindowsPath, child: PureWindowsPath) -> bool:
+    p = [part.lower() for part in parent.parts]
+    c = [part.lower() for part in child.parts]
+    return len(p) <= len(c) and c[: len(p)] == p
+
+
+def drop_unsafe_codex_add_dirs(cmd: list[str], workdir: Path) -> list[str]:
+    """Remove ``--add-dir`` grants that make Codex's Windows sandbox hang or weaken it.
+
+    Codex's elevated Windows sandbox re-applies write permission to every ``--add-dir`` folder
+    before each shell command. A grant on a folder that contains the phase worktrees (for
+    example the shared temp folder, hundreds of thousands of files) can take longer than
+    Codex waits, so every command fails with "runner handshake task was cancelled". A grant on
+    the folder that holds the Codex program itself would also let the sandbox change the tool.
+    The phase folder is already writable, so these two kinds of grant are never needed.
+    """
+    if not cmd or Path(cmd[0]).stem.lower() != "codex":
+        return cmd
+    work = PureWindowsPath(str(workdir))
+    codex_bin = resolve_bin("codex")
+    install = PureWindowsPath(codex_bin).parent if codex_bin else None
+    cleaned: list[str] = []
+    i = 0
+    while i < len(cmd):
+        token = cmd[i]
+        value: str | None = None
+        width = 1
+        if token == "--add-dir" and i + 1 < len(cmd):
+            value, width = cmd[i + 1], 2
+        elif token.startswith("--add-dir="):
+            value = token.split("=", 1)[1]
+        if value is not None:
+            target = PureWindowsPath(value.strip().strip("\"'"))
+            if _is_within(target, work) or (install is not None and _is_within(target, install)):
+                i += width
+                continue
+        cleaned.append(token)
+        i += 1
+    return cleaned
 
 
 class TemplateRunner:
@@ -53,7 +94,7 @@ class TemplateRunner:
             sub = sub.replace("{effort}", effort or "medium")
             sub = sub.replace("{workdir}", str(workdir))
             cmd.append(sub)
-        return cmd
+        return drop_unsafe_codex_add_dirs(cmd, workdir)
 
     async def run(
         self,
