@@ -40,6 +40,43 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   claude: "Claude Code",
 };
 
+const DETAIL_PREVIEW_CHARS = 280;
+
+/** One "Needs your attention" row. Long detail text (for example a whole diff-guard report) is cut to a
+ * short preview with a Show more / Show less control, so it cannot push the rest of the page away. */
+function NeedsAttentionRow({ item, onAction }: { item: NeedAttentionItem; onAction: () => void }) {
+  const [open, setOpen] = useState(false);
+  const detail = item.detail ?? "";
+  const long = detail.length > DETAIL_PREVIEW_CHARS;
+  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}…` : detail;
+  return (
+    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3">
+      <div className="min-w-0">
+        <p className="text-sm font-semibold text-status-danger">{item.headline}</p>
+        <p
+          className={`mt-0.5 text-xs text-text-secondary whitespace-pre-wrap break-words ${open ? "max-h-72 overflow-y-auto" : ""}`}
+          data-testid="needs-attention-detail"
+        >
+          {shown}
+        </p>
+        {long && (
+          <button
+            type="button"
+            className="mt-1 text-xs font-medium text-accent-primary underline"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? "Show less" : "Show more"}
+          </button>
+        )}
+      </div>
+      <Button size="sm" variant="secondary" onClick={onAction}>
+        {item.action}
+      </Button>
+    </div>
+  );
+}
+
 export default function MissionControlPage() {
   const snapshot = useAppStore((s) => s.snapshot);
   const bridge = useAppStore((s) => s.bridge);
@@ -697,22 +734,7 @@ export default function MissionControlPage() {
         >
           <div className="flex flex-col gap-3">
             {deck.needs_you.slice(0, 3).map((item, idx) => (
-              <div
-                key={idx}
-                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-status-danger">{item.headline}</p>
-                  <p className="mt-0.5 text-xs text-text-secondary">{item.detail}</p>
-                </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => handleNeedsAttentionAction(item)}
-                >
-                  {item.action}
-                </Button>
-              </div>
+              <NeedsAttentionRow key={idx} item={item} onAction={() => handleNeedsAttentionAction(item)} />
             ))}
           </div>
         </GlassCard>
