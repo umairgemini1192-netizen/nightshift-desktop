@@ -1,0 +1,158 @@
+import type { PipelineAttemptItem, PipelineStageSegmentItem, PipelineTaskItem } from "../../bridge/types";
+
+/** One row of the live step list: how long the step took (or is taking) and how long it usually takes. */
+export interface LiveStep {
+  id: string;
+  label: string;
+  status: PipelineStageSegmentItem["status"];
+  /** Seconds spent so far (recorded attempts, plus the live clock for the running step). Null when unknown. */
+  spentSeconds: number | null;
+  /** Median seconds this step took on earlier tasks. Null until there is history. */
+  typicalSeconds: number | null;
+  /** Seconds the running step probably still needs. Null when not running or no history. */
+  remainingSeconds: number | null;
+  /** The engine of the latest attempt at this step, or the executor kind when no AI ran it. */
+  engine: string;
+}
+
+export interface LiveModel {
+  steps: LiveStep[];
+  /** 1-based index of the running (or next pending) step. Equals steps.length + 1 when all are done. */
+  currentIndex: number;
+  doneCount: number;
+  /** Seconds left for the running and pending steps that have history. */
+  timeLeftSeconds: number | null;
+  /** False when at least one unfinished step has no history yet, so timeLeftSeconds is a lower bound. */
+  timeLeftComplete: boolean;
+  /** Seconds the running step has been going. */
+  runningSeconds: number | null;
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function secondsFor(attempts: PipelineAttemptItem[], stageId: string): number | null {
+  const own = attempts.filter((a) => a.stage === stageId && a.wallSeconds > 0);
+  if (own.length === 0) return null;
+  return own.reduce((sum, a) => sum + a.wallSeconds, 0);
+}
+
+/** Median per-stage seconds across past tasks (each task's attempts at one stage are summed first). */
+export function typicalStageSeconds(history: PipelineTaskItem[], excludeTaskId?: string): Record<string, number> {
+  const samples: Record<string, number[]> = {};
+  for (const task of history) {
+    if (task.id === excludeTaskId) continue;
+    const perStage: Record<string, number> = {};
+    for (const attempt of task.attempts ?? []) {
+      if (!(attempt.wallSeconds > 0)) continue;
+      perStage[attempt.stage] = (perStage[attempt.stage] ?? 0) + attempt.wallSeconds;
+    }
+    for (const [stage, seconds] of Object.entries(perStage)) {
+      (samples[stage] ??= []).push(seconds);
+    }
+  }
+  const out: Record<string, number> = {};
+  for (const [stage, values] of Object.entries(samples)) {
+    const m = median(values);
+    if (m !== null) out[stage] = m;
+  }
+  return out;
+}
+
+export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem[], nowMs: number): LiveModel {
+  const typical = typicalStageSeconds(history, task.id);
+  const startedMs = task.stageStartedAt ? Date.parse(task.stageStartedAt) : Number.NaN;
+  const runningSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : null;
+  let timeLeft = 0;
+  let anyKnown = false;
+  let complete = true;
+
+  const steps: LiveStep[] = task.stages.map((stage) => {
+    const recorded = secondsFor(task.attempts ?? [], stage.id);
+    const typicalSeconds = typical[stage.id] ?? null;
+    const latest = [...(task.attempts ?? [])].reverse().find((a) => a.stage === stage.id);
+    const engine = latest?.engineId || stage.executor;
+    let spentSeconds = recorded;
+    let remainingSeconds: number | null = null;
+    if (stage.status === "running") {
+      if (runningSeconds !== null) spentSeconds = (recorded ?? 0) + runningSeconds;
+      if (typicalSeconds !== null) {
+        remainingSeconds = Math.max(0, typicalSeconds - (runningSeconds ?? 0));
+        timeLeft += remainingSeconds;
+        anyKnown = true;
+      } else {
+        complete = false;
+      }
+    } else if (stage.status === "pending" || stage.status === "blocked") {
+      if (typicalSeconds !== null) {
+        timeLeft += typicalSeconds;
+        anyKnown = true;
+      } else {
+        complete = false;
+      }
+    }
+    return { id: stage.id, label: stage.label, status: stage.status, spentSeconds, typicalSeconds, remainingSeconds, engine };
+  });
+
+  const doneCount = steps.filter((s) => s.status === "done").length;
+  const live = steps.findIndex((s) => s.status === "running" || s.status === "failed" || s.status === "blocked");
+  const nextPending = steps.findIndex((s) => s.status === "pending");
+  const currentIndex = (live >= 0 ? live : nextPending >= 0 ? nextPending : steps.length) + 1;
+  const unfinished = steps.some((s) => s.status !== "done");
+
+  return {
+    steps,
+    currentIndex,
+    doneCount,
+    timeLeftSeconds: unfinished ? (anyKnown ? timeLeft : null) : 0,
+    timeLeftComplete: complete,
+    runningSeconds,
+  };
+}
+
+/** "45s", "4m 05s", "1h 12m". */
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "--";
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const minutes = Math.floor(s / 60);
+  if (minutes < 60) return `${minutes}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/** Local clock time such as "03:42". */
+export function formatClock(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** Pick the task the dashboard should follow: a running one first, then any blocked or failed one, then the first. */
+export function pickLiveTask(tasks: PipelineTaskItem[]): PipelineTaskItem | null {
+  return (
+    tasks.find((t) => t.stages.some((s) => s.status === "running")) ??
+    tasks.find((t) => t.stages.some((s) => s.status === "failed" || s.status === "blocked")) ??
+    tasks[0] ??
+    null
+  );
+}
+
+export interface CiCheck {
+  job: string;
+  verified: boolean;
+  reason: string;
+}
+
+/** CircleCI checks recorded as evidence for the task, newest per job. */
+export function circleChecks(task: PipelineTaskItem): CiCheck[] {
+  const byJob = new Map<string, CiCheck>();
+  for (const item of task.evidence ?? []) {
+    if (item.kind !== "ci_check") continue;
+    const job = item.source.startsWith("circleci:") ? item.source.slice("circleci:".length) : item.source;
+    byJob.set(job, { job, verified: item.verified, reason: item.rejectionReason });
+  }
+  return [...byJob.values()];
+}

@@ -20,8 +20,13 @@ import {
   Tabs,
 } from "../../design";
 import { useAppStore } from "../../app/store";
-import type { NeedAttentionItem, PipelineTaskItem, PipelineLedgerOverview } from "../../bridge/types";
+import type { CouncilSessionData, NeedAttentionItem, PipelineTaskItem, PipelineLedgerOverview } from "../../bridge/types";
 import { TokenSavingsCard } from "../token-optimizer/TokenSavingsCard";
+import { CouncilStrip } from "./CouncilStrip";
+import { DeliveryCard, DownloadsCard } from "./DeliveryCard";
+import { LivePhaseCard } from "./LivePhaseCard";
+import { pickLiveTask } from "./liveModel";
+import { ScoresRow } from "./ScoresRow";
 
 const PAUSE_MESSAGES: Record<string, string> = {
   owner_pause: "You paused the run. Resume when you are ready.",
@@ -130,16 +135,25 @@ export default function MissionControlPage() {
   // Owner overrides for which Active Pipeline rows are open (default: only running ones).
   const [pipelineOpen, setPipelineOpen] = useState<Record<string, boolean>>({});
   const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
+  const [ledger, setLedger] = useState<PipelineLedgerOverview | null>(null);
+  const [council, setCouncil] = useState<CouncilSessionData | null>(null);
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
     let active = true;
-    const load = () => void bridge.call<PipelineLedgerOverview>("pipeline_ledger.getOverview", { projectId: snapshot.activeProjectId ?? undefined })
-      .then((data) => { if (active) setPipelineTasks(data.activeTasks); })
-      .catch(() => { if (active) setPipelineTasks([]); });
+    const load = () => {
+      void bridge.call<PipelineLedgerOverview>("pipeline_ledger.getOverview", { projectId: snapshot.activeProjectId ?? undefined })
+        .then((data) => { if (active) { setPipelineTasks(data.activeTasks ?? []); setLedger(data); } })
+        .catch(() => { if (active) { setPipelineTasks([]); setLedger(null); } });
+      void bridge.call<CouncilSessionData | null>("council.session", {})
+        .then((data) => { if (active) setCouncil(data && data.roles ? data : null); })
+        .catch(() => { if (active) setCouncil(null); });
+    };
     load();
     const poll = window.setInterval(load, 5000);
     return () => { active = false; window.clearInterval(poll); };
   }, [bridge, snapshot.activeProjectId]);
+  const liveTask = useMemo(() => pickLiveTask(pipelineTasks), [pipelineTasks]);
+  const activeRepo = snapshot.projects?.find((p) => p.id === snapshot.activeProjectId)?.repo || null;
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -1135,6 +1149,40 @@ export default function MissionControlPage() {
           })()}
         </GlassCard>
       </div>
+
+      {/* 3b. Live phase: step ring, time tiles and the per-step list with elapsed and ETA */}
+      {liveTask && liveTask.stages.length > 0 && (
+        <LivePhaseCard
+          task={liveTask}
+          history={ledger?.taskLedger ?? []}
+          nowMs={clock}
+          phaseStartedAt={deck?.now?.phase_started_at}
+        />
+      )}
+
+      {/* 3c. Council, delivery (GitHub and CircleCI) and downloads */}
+      {(council || ledger) && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {council && (
+            <div className="lg:col-span-12">
+              <CouncilStrip session={council} onOpen={() => navigate("/plan-studio")} />
+            </div>
+          )}
+          {ledger && (
+            <>
+              <div className="lg:col-span-7">
+                <DeliveryCard task={liveTask} repo={activeRepo} />
+              </div>
+              <div className="lg:col-span-5">
+                <DownloadsCard releases={ledger.releaseVerifications ?? []} task={liveTask} repo={activeRepo} />
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 3d. Scores from the Pipeline ledger */}
+      {ledger?.summary && <ScoresRow summary={ledger.summary} onOpen={() => navigate("/pipeline-ledger")} />}
 
       {/* 4. Problems Card (when active) */}
       {deck?.problems && (
