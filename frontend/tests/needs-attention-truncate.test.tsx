@@ -69,6 +69,18 @@ describe("Needs your attention folded behind the header indicator", () => {
     await user.click(indicator);
     expect(screen.queryByTestId("needs-attention-detail")).toBeNull();
   });
+
+  it("counts every warning, not just the ones listed, and says how many are hidden", async () => {
+    const user = userEvent.setup();
+    seed("Short and sweet.");
+    const snap = useAppStore.getState().snapshot;
+    useAppStore.setState({ snapshot: { ...snap, deck: { ...snap.deck!, needs_you_total: 7 } } });
+    renderPage();
+    const indicator = screen.getByTestId("attention-indicator");
+    expect(indicator).toHaveTextContent("7 warnings");
+    await user.click(indicator);
+    expect(screen.getByTestId("attention-more")).toHaveTextContent("6 more not shown here");
+  });
 });
 
 describe("Needs your attention long detail", () => {
@@ -80,6 +92,8 @@ describe("Needs your attention long detail", () => {
     const detail = screen.getByTestId("needs-attention-detail");
     expect(detail.textContent!.length).toBeLessThan(400);
     expect(detail.textContent).not.toContain("END");
+    expect(detail.textContent!.endsWith("…")).toBe(true);
+    expect(detail.textContent).not.toMatch(/Ã|â€/);
     await user.click(screen.getByRole("button", { name: "Show more" }));
     expect(screen.getByTestId("needs-attention-detail").textContent).toContain("END");
     await user.click(screen.getByRole("button", { name: "Show less" }));

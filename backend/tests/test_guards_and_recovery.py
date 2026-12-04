@@ -501,6 +501,8 @@ def test_deck_data_max_3_needs_you_and_digest(tmp_path: Path) -> None:
         deck = generate_deck_data(store, "proj_d")
         assert deck["state"] == "attention"
         assert len(deck["needs_you"]) == 3  # Max 3 items per BLUEPRINT 5e
+        assert deck["needs_you_total"] >= 4  # ...but the total counts every parked phase, not just the three listed
+        assert deck["headline"].startswith(f"{deck['needs_you_total']} item(s) need your attention")
         assert len(deck["done_tonight"]) == 1
         assert deck["handoff_count"] == 1
         assert deck["usage_tonight"]["agy"]["tokens"] == 800

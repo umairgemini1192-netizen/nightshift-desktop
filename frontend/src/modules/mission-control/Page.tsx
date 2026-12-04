@@ -65,7 +65,7 @@ function NeedsAttentionRow({
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
   const long = detail.length > DETAIL_PREVIEW_CHARS;
-  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}Ã¢â‚¬Â¦` : detail;
+  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}\u2026` : detail;
   return (
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3">
       <div className="min-w-0">
@@ -692,7 +692,9 @@ export default function MissionControlPage() {
     );
   }
 
-  const attentionCount = Math.min(deck?.needs_you?.length ?? 0, 3);
+  // The pill shows the true total; the panel lists the first three (BLUEPRINT 5e) and says how many more exist.
+  const shownAttention = Math.min(deck?.needs_you?.length ?? 0, 3);
+  const attentionCount = Math.max(deck?.needs_you_total ?? 0, shownAttention);
 
   return (
     <div className="flex flex-col gap-5">
@@ -867,6 +869,11 @@ export default function MissionControlPage() {
                 onDismiss={() => void handleDismissWarning(item)}
               />
             ))}
+            {attentionCount > shownAttention && (
+              <p data-testid="attention-more" className="text-xs text-text-secondary">
+                {attentionCount - shownAttention} more not shown here. Clear or dismiss the ones above to see the rest.
+              </p>
+            )}
           </div>
         </GlassCard>
         </div>

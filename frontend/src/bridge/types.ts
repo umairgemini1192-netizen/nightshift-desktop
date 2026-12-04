@@ -91,6 +91,8 @@ export interface DeckPayload {
   state: "idle" | "working" | "good" | "attention";
   headline: string;
   needs_you: NeedAttentionItem[];
+  /** Every attention item, including ones beyond the few listed in needs_you. */
+  needs_you_total?: number;
   done_tonight: DoneTonightItem[];
   skipped?: UpcomingPhaseItem[];
   progress?: { done: number; total: number };
