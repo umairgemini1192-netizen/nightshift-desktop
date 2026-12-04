@@ -178,8 +178,21 @@ class Scheduler:
             if eng.get("id") == engine_name
             or (eng.get("runner") == runner_name and not eng.get("model"))
             or (not selected and eng.get("runner") == engine_name and (not model or eng.get("model") == model))
+            # The asked-for model's own row counts even when the engine named is the runner's catch-all row.
+            or (model and eng.get("runner") == runner_name and eng.get("model") == model)
         ]
         if matching_rows:
+            if selected or model:
+                # Asked about one model: its own row decides. An enabled runner-wide (model-less) row must not
+                # make a model the owner disabled look available.
+                own_rows = [
+                    eng
+                    for eng in matching_rows
+                    if eng.get("id") == engine_name
+                    or (model and eng.get("runner") == runner_name and eng.get("model") == model)
+                ]
+                if any(not eng.get("enabled", 1) for eng in own_rows):
+                    return False
             enabled_rows = [eng for eng in matching_rows if eng.get("enabled", 1)]
             if not enabled_rows:
                 return False

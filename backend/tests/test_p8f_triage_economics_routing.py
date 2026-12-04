@@ -697,6 +697,38 @@ def test_budget_capped_model_does_not_block_eligible_sibling(tmp_path: Path) -> 
     assert choice is not None
     assert choice.engine in ("agy", "agy-gemini-4-hydrogen")
     assert choice.engine != "agy-gemini-4-neon"
+    assert choice.model != "gemini-4-neon"
+
+
+def test_disabled_model_stays_unavailable_when_runner_catch_all_row_is_enabled(tmp_path: Path) -> None:
+    """An enabled runner-wide row must not make a model the owner disabled look available."""
+    from nightshift.engine.scheduler import Scheduler
+
+    store, _ = _make_store_with_task(tmp_path, task_id="t-sib-5", risk_class="business_logic")
+    for eng in store.list_engines():
+        store.upsert_engine(str(eng["id"]), str(eng["runner"]), str(eng.get("model") or ""), enabled=0)
+    store.upsert_engine("agy", "agy", "", enabled=1)  # runner-wide catch-all row
+    store.upsert_engine("agy-gemini-4-neon", "agy", "gemini-4-neon", enabled=0)
+    store.upsert_engine("agy-gemini-4-hydrogen", "agy", "gemini-4-hydrogen", enabled=1)
+    sched = Scheduler(store, QuotaLedger(store), runners={"agy": FakeRunner.success(name="agy")})
+
+    assert sched.is_engine_available("agy-gemini-4-neon", "gemini-4-neon") is False
+    assert sched.is_engine_available("agy", "gemini-4-neon") is False
+    assert sched.is_engine_available("agy-gemini-4-hydrogen", "gemini-4-hydrogen") is True
+    assert sched.is_engine_available("agy") is True
+
+    choice = sched.select_engine(
+        phase_id="p8f",
+        step_kind="implement",
+        task_id="t-sib-5",
+        risk_class="business_logic",
+        role="coder",
+        allowed_engines={"agy"},
+        enforce_pipeline_safeguards=True,
+    )
+    assert choice is not None
+    assert choice.engine != "agy-gemini-4-neon"
+    assert choice.model != "gemini-4-neon"
 
 
 def test_runner_with_every_model_over_budget_stays_blocked(tmp_path: Path) -> None:
