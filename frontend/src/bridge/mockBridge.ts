@@ -1408,6 +1408,7 @@ export class MockBridge implements Bridge {
       case "window.minimize":
       case "window.toggleMaximize":
       case "window.close":
+      case "window.beginResize":
         return { ok: true } as T;
 
       default:
