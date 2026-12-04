@@ -137,7 +137,7 @@ def generate_deck_data(
                 seen_ids.add(f"release:{proj_repo}:{tag}")
 
     if proj_repo:
-        for rel in store.list_release_verifications(repo=proj_repo, limit=5):
+        for rel in store.list_release_verifications(repo=proj_repo, limit=-1):
             if str(rel.get("smoke_status") or "") == "failed":
                 rel_key = f"release:{rel['repo']}:{rel['tag']}"
                 if rel_key not in seen_ids:
@@ -295,8 +295,9 @@ def generate_deck_data(
                             if tr["to_status"] == active_task["status"]), stage_start)
 
     # Every attention item is collected so the count is honest; Mission Control lists the first few.
-    needs_you_total = len(needs_you)
-    needs_you = needs_you[:NEEDS_YOU_SHOWN]
+    needs_you_all = list(needs_you)
+    needs_you_total = len(needs_you_all)
+    needs_you = needs_you_all[:NEEDS_YOU_SHOWN]
 
     # 5. One-line plain English headline
     if needs_you:
@@ -323,6 +324,7 @@ def generate_deck_data(
         "headline": headline,
         "needs_you": needs_you,
         "needs_you_total": needs_you_total,
+        "needs_you_all": needs_you_all,
         "done_tonight": done_tonight,
         "skipped": skipped,
         "progress": {"done": len(done_tonight), "total": len(all_phases) - len(skipped)},

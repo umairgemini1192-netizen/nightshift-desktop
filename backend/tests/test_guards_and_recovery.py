@@ -514,6 +514,32 @@ def test_deck_data_max_3_needs_you_and_digest(tmp_path: Path) -> None:
         assert "Handoffs triggered" in content
 
 
+def test_deck_counts_an_old_failed_release_and_sends_every_warning(tmp_path: Path) -> None:
+    """A failed release older than the newest five still needs attention, and every warning reaches the page."""
+    with Store(tmp_path / "deck_rel.db") as store:
+        store.migrate()
+        store.create_project("proj_r", "NightShift", "o/r", str(tmp_path))
+        store.create_plan("plan_r", "proj_r", "Plan")
+        store.record_release_verification(
+            tag="v1.0.0-preview.1", repo="o/r", merge_sha="sha_old", artifact_sha256="a1", smoke_command="selftest", smoke_status="failed",
+            smoke_detail="Self-test exited with code 1.",
+        )
+        for i in range(2, 9):
+            store.record_release_verification(
+                tag=f"v1.0.0-preview.{i}", repo="o/r", merge_sha=f"sha_{i}", artifact_sha256="a2", smoke_command="selftest", smoke_status="passed",
+            )
+        for i in range(1, 5):
+            store.upsert_phase(f"p{i}", "plan_r", f"Phase {i}", f"feat/p{i}", status="parked")
+            store.park_phase(f"p{i}", reason=f"Reason {i}", next_step=f"Fix {i}")
+
+        deck = generate_deck_data(store, "proj_r")
+        assert deck["needs_you_total"] == 5
+        assert len(deck["needs_you"]) == 3
+        assert len(deck["needs_you_all"]) == 5
+        assert any(item.get("release_tag") == "v1.0.0-preview.1" for item in deck["needs_you_all"])
+        assert deck["needs_you"] == deck["needs_you_all"][:3]
+
+
 def test_release_manager_sha256sums_and_output_copy(tmp_path: Path) -> None:
     vcs = FakeGitGh()
     vcs.artifacts_to_create = ["NightShift-v1.zip"]
