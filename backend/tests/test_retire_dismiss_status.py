@@ -57,6 +57,59 @@ def test_save_that_removes_a_phase_with_history_retires_it_instead_of_failing(tm
     store.close()
 
 
+@pytest.mark.parametrize(
+    "trace",
+    ["pr_number", "status", "parked", "handoff", "attempt", "started", "step", "guard_result", "event", "assignment"],
+)
+def test_save_retires_a_phase_with_any_recorded_trace_even_without_tasks(tmp_path, trace):
+    """Codex review: each trace on its own (no task, no other record) is history, so the phase is retired, not deleted."""
+    store = _store(tmp_path)
+    bridge = BridgeAPI(store, EventBus(store=store), ModuleRegistry())
+    if trace in ("step", "guard_result", "event", "assignment"):
+        store.upsert_phase("old", "one", "Old", "feat/old")
+        assert store.phase_has_history("old") is False  # nothing recorded yet
+        if trace == "step":
+            store.record_step("old", "implement", "agy", rc=0)
+        elif trace == "guard_result":
+            store.record_guard_result("old", "allowed_files", True)
+        elif trace == "event":
+            store.append_event(level="info", kind="phase.note", plain_text="Started looking", phase_id="old")
+        else:
+            store.upsert_phase_assignment("old", planned_engine="agy", override_engine="codex", model="o3")
+    elif trace == "pr_number":
+        store.upsert_phase("old", "one", "Old", "feat/old", pr_number=12)
+    elif trace == "status":
+        store.upsert_phase("old", "one", "Old", "feat/old", status="merged")
+    elif trace == "attempt":
+        store.upsert_phase("old", "one", "Old", "feat/old", attempt=2)
+    elif trace == "started":
+        store.upsert_phase("old", "one", "Old", "feat/old")
+        store._conn.execute("UPDATE phases SET started_at = '2026-12-01T00:00:00Z' WHERE id = 'old'")
+    elif trace == "parked":
+        store.upsert_phase("old", "one", "Old", "feat/old")
+        store.park_phase("old", reason="Needs the owner", next_step="Fix it")
+    else:
+        store.upsert_phase("old", "one", "Old", "feat/old")
+        store.record_handoff("old", "claude", "agy", "Quota hit", "sha1234")
+    assert store.phase_has_history("old")
+    resp = bridge.call("plan.save", {"plan": {"id": "one", "project_id": "p"}, "phases": [
+        {"id": "keep", "title": "Keep", "branch": "feat/keep"}]})
+    assert resp["ok"], resp
+    assert resp["data"]["retiredInstead"] == ["old"]
+    assert store.get_phase("old")["retired_at"]
+    if trace == "assignment":
+        assert store.get_phase_assignment("old")["override_engine"] == "codex"  # not cascaded away
+    store.close()
+
+
+def test_a_fresh_pending_phase_still_has_no_history(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_phase("scratch", "one", "Scratch", "feat/scratch")
+    assert store.phase_has_history("scratch") is False
+    assert store.phase_has_history("missing") is False
+    store.close()
+
+
 def test_append_only_trigger_still_blocks_deleting_a_contract(tmp_path):
     import sqlite3
 
