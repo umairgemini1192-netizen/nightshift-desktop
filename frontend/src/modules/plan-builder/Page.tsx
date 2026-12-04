@@ -56,6 +56,7 @@ export default function PlanBuilderPage() {
   const navigate = useNavigate();
   const [starting, setStarting] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [leaveConfirm, setLeaveConfirm] = useState(false);
   const runActive = runState === "running" || runState === "waiting" || runState === "cooling";
   const runPaused = runState === "paused";
 
@@ -236,7 +237,11 @@ export default function PlanBuilderPage() {
   const handlePauseResume = async () => {
     setPauseBusy(true);
     try {
-      await bridge.call(runPaused ? "engine.resume" : "engine.pause", { projectId: plan?.project_id ?? activeProjectId });
+      await bridge.call(runPaused ? "engine.resume" : "engine.pause", {
+        projectId: plan?.project_id ?? activeProjectId,
+        // Resume must continue the plan that was started, not the project's oldest plan.
+        planId: plan?.id,
+      });
       await refreshSnapshot();
     } catch (err) {
       pushToast({ title: runPaused ? "Could not resume" : "Could not pause", description: String(err), tone: "danger" });
@@ -618,7 +623,7 @@ export default function PlanBuilderPage() {
                 >
                   {runPaused ? "Resume" : "Pause"}
                 </Button>
-                <Button variant="primary" icon="Activity" onClick={() => navigate("/")}>
+                <Button variant="primary" icon="Activity" onClick={() => (dirty ? setLeaveConfirm(true) : navigate("/"))}>
                   Open Mission Control
                 </Button>
               </div>
@@ -1160,6 +1165,20 @@ export default function PlanBuilderPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={leaveConfirm}
+        title="Leave without saving?"
+        description="You have unsaved changes in Plan Builder."
+        consequence="Opening Mission Control now throws these edits away. Save first to keep them."
+        confirmLabel="Leave without saving"
+        confirmVariant="danger"
+        cancelLabel="Stay and keep editing"
+        onCancel={() => setLeaveConfirm(false)}
+        onConfirm={() => {
+          setLeaveConfirm(false);
+          navigate("/");
+        }}
+      />
       <ConfirmDialog
         open={retireTarget !== null}
         title={`Retire ${retireTarget?.id ?? "this phase"}?`}

@@ -149,4 +149,37 @@ describe("Plan Builder shows that a run is going", () => {
     await waitFor(() => expect(screen.getByTestId("run-in-progress")).toHaveTextContent("Run paused"));
     expect(within(screen.getByTestId("run-in-progress")).getByRole("button", { name: "Resume" })).toBeInTheDocument();
   });
+
+  it("resumes the plan that was started, and asks before leaving with unsaved edits", async () => {
+    const user = userEvent.setup();
+    const bridge = new MockBridge("idle");
+    const calls: Array<[string, unknown]> = [];
+    const original = bridge.call.bind(bridge);
+    bridge.call = (async (method: string, payload?: unknown) => {
+      calls.push([method, payload]);
+      return original(method as never, payload as never);
+    }) as typeof bridge.call;
+    useAppStore.setState({ bridge, snapshot: { ...useAppStore.getState().snapshot, runState: "idle" } });
+    render(<MemoryRouter><PlanBuilderPage /></MemoryRouter>);
+    await screen.findByText(/Foundation & Schema Migrations/i);
+
+    await user.click(screen.getByRole("button", { name: /Start run/i }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Start run" }));
+    const status = await screen.findByTestId("run-in-progress");
+    await user.click(within(status).getByRole("button", { name: "Pause" }));
+    await user.click(await within(screen.getByTestId("run-in-progress")).findByRole("button", { name: "Resume" }));
+
+    const resume = calls.find(([method]) => method === "engine.resume");
+    expect(resume).toBeDefined();
+    expect((resume?.[1] as { planId?: string }).planId).toBeTruthy();
+
+    // An unsaved edit makes Open Mission Control ask first; staying keeps the page.
+    await user.click(screen.getByLabelText("What should this phase do?"));
+    await user.paste(" Also add an index.");
+    await user.click(within(screen.getByTestId("run-in-progress")).getByRole("button", { name: "Open Mission Control" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("Leave without saving?");
+    await user.click(within(dialog).getByRole("button", { name: "Stay and keep editing" }));
+    expect(screen.getByTestId("run-in-progress")).toBeInTheDocument();
+  });
 });
