@@ -59,13 +59,24 @@ def test_save_that_removes_a_phase_with_history_retires_it_instead_of_failing(tm
 
 @pytest.mark.parametrize(
     "trace",
-    ["pr_number", "status", "parked", "handoff", "attempt", "started"],
+    ["pr_number", "status", "parked", "handoff", "attempt", "started", "step", "guard_result", "event", "assignment"],
 )
 def test_save_retires_a_phase_with_any_recorded_trace_even_without_tasks(tmp_path, trace):
-    """Codex review: a PR number, status or parked record alone (no task, no step) is history too."""
+    """Codex review: each trace on its own (no task, no other record) is history, so the phase is retired, not deleted."""
     store = _store(tmp_path)
     bridge = BridgeAPI(store, EventBus(store=store), ModuleRegistry())
-    if trace == "pr_number":
+    if trace in ("step", "guard_result", "event", "assignment"):
+        store.upsert_phase("old", "one", "Old", "feat/old")
+        assert store.phase_has_history("old") is False  # nothing recorded yet
+        if trace == "step":
+            store.record_step("old", "implement", "agy", rc=0)
+        elif trace == "guard_result":
+            store.record_guard_result("old", "allowed_files", True)
+        elif trace == "event":
+            store.append_event(level="info", kind="phase.note", plain_text="Started looking", phase_id="old")
+        else:
+            store.upsert_phase_assignment("old", planned_engine="agy", override_engine="codex", model="o3")
+    elif trace == "pr_number":
         store.upsert_phase("old", "one", "Old", "feat/old", pr_number=12)
     elif trace == "status":
         store.upsert_phase("old", "one", "Old", "feat/old", status="merged")
@@ -86,6 +97,8 @@ def test_save_retires_a_phase_with_any_recorded_trace_even_without_tasks(tmp_pat
     assert resp["ok"], resp
     assert resp["data"]["retiredInstead"] == ["old"]
     assert store.get_phase("old")["retired_at"]
+    if trace == "assignment":
+        assert store.get_phase_assignment("old")["override_engine"] == "codex"  # not cascaded away
     store.close()
 
 

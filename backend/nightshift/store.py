@@ -1301,16 +1301,23 @@ class Store:
     def phase_has_history(self, phase_id: str) -> bool:
         """True when anything was ever recorded for the phase, so Plan Save must retire it, never delete it.
 
-        History is any row that references the phase (tasks, steps, parked records, handoffs, guard results,
-        events) or any trace on the phase row itself: a PR number, a start or finish time, an attempt, or a
-        status other than a fresh "pending". When unsure, the phase counts as having history: retiring is
-        always safe, deleting cascades through these records.
+        History is any row in any table that references the phase by phase_id (tasks, steps, parked records,
+        handoffs, guard results, events, recorded engine assignments, and any table added later) or any trace
+        on the phase row itself: a PR number, a start or finish time, an attempt, or a status other than a
+        fresh "pending". When unsure, the phase counts as having history: retiring is always safe, deleting
+        cascades through these records.
         """
-        for table in ("tasks", "steps", "parked", "handoffs", "guard_results", "events"):
-            cols = {str(r[1]) for r in self._conn.execute(f"PRAGMA table_info({table})")}
+        tables = [
+            str(r[0])
+            for r in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'phases'"
+            )
+        ]
+        for table in tables:
+            cols = {str(r[1]) for r in self._conn.execute(f'PRAGMA table_info("{table}")')}
             if "phase_id" not in cols:
                 continue
-            if self._conn.execute(f"SELECT 1 FROM {table} WHERE phase_id = ? LIMIT 1", (phase_id,)).fetchone():
+            if self._conn.execute(f'SELECT 1 FROM "{table}" WHERE phase_id = ? LIMIT 1', (phase_id,)).fetchone():
                 return True
         row = self._conn.execute(
             "SELECT status, attempt, pr_number, started_at, finished_at FROM phases WHERE id = ?",
