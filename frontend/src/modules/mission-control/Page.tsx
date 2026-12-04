@@ -65,7 +65,7 @@ function NeedsAttentionRow({
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
   const long = detail.length > DETAIL_PREVIEW_CHARS;
-  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}…` : detail;
+  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}\u2026` : detail;
   return (
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3">
       <div className="min-w-0">
@@ -125,6 +125,11 @@ export default function MissionControlPage() {
   const [pendingRollback, setPendingRollback] = useState<NeedAttentionItem | null>(null);
   const [governanceBusy, setGovernanceBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  // Warnings stay folded behind a header indicator so the orchestrator stays the main view.
+  const [attentionOpen, setAttentionOpen] = useState(false);
+  const [attentionShowAll, setAttentionShowAll] = useState(false);
+  // Owner overrides for which Active Pipeline rows are open (default: only running ones).
+  const [pipelineOpen, setPipelineOpen] = useState<Record<string, boolean>>({});
   const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
@@ -688,6 +693,13 @@ export default function MissionControlPage() {
     );
   }
 
+  // The pill shows the true total; the panel lists the first three (BLUEPRINT 5e) and says how many more exist.
+  const shownAttention = Math.min(deck?.needs_you?.length ?? 0, 3);
+  const attentionCount = Math.max(deck?.needs_you_total ?? 0, shownAttention);
+  // Every warning, so the hidden ones can be opened from the panel (older backends only send the first three).
+  const allAttention = deck?.needs_you_all ?? deck?.needs_you ?? [];
+  const canShowAllAttention = allAttention.length > shownAttention;
+
   return (
     <div className="flex flex-col gap-5">
       {/* 1. Header with live status pill and Start run button */}
@@ -696,6 +708,26 @@ export default function MissionControlPage() {
         description={snapshot.runState === "paused" ? (PAUSE_MESSAGES[snapshot.pauseReason ?? ""] ?? "The run is paused. Check its status before resuming.") : snapshot.headline}
         action={
           <div className="flex flex-wrap items-center gap-3">
+            {attentionCount > 0 && (
+              <button
+                type="button"
+                data-testid="attention-indicator"
+                aria-expanded={attentionOpen}
+                aria-controls="needs-attention-panel"
+                onClick={() => setAttentionOpen((v) => !v)}
+                className="relative flex items-center gap-1.5 rounded-pill border border-status-danger/50 bg-status-danger/10 px-3 py-1 text-xs font-semibold text-status-danger hover:bg-status-danger/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+              >
+                <span className="relative flex h-2 w-2" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-status-danger opacity-60 motion-reduce:animate-none" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-status-danger" />
+                </span>
+                <Icon name="AlertTriangle" size={16} />
+                <span>
+                  {attentionCount} {attentionCount === 1 ? "warning" : "warnings"}
+                </span>
+                <Icon name={attentionOpen ? "ChevronUp" : "ChevronDown"} size={16} />
+              </button>
+            )}
             <StatusPill state={snapshot.runState as StatusPillState} />
             {(snapshot.runState === "running" || snapshot.runState === "paused") && (
               <Button variant="secondary" size="sm" loading={pauseBusy} onClick={() => void handlePauseResume()}>
@@ -823,8 +855,9 @@ export default function MissionControlPage() {
         </GlassCard>
       )}
 
-      {/* 2. Needs Attention Card (max 3 items, BLUEPRINT 5e) */}
-      {deck?.needs_you && deck.needs_you.length > 0 && (
+      {/* 2. Needs Attention Card (max 3 items, BLUEPRINT 5e), opened from the header warning indicator */}
+      {attentionCount > 0 && attentionOpen && (
+        <div id="needs-attention-panel">
         <GlassCard
           title="Needs your attention"
           icon="AlertTriangle"
@@ -832,7 +865,7 @@ export default function MissionControlPage() {
           className="border-status-danger/40"
         >
           <div className="flex flex-col gap-3">
-            {deck.needs_you.slice(0, 3).map((item, idx) => (
+            {(attentionShowAll ? allAttention : (deck?.needs_you ?? []).slice(0, 3)).map((item, idx) => (
               <NeedsAttentionRow
                 key={item.phase_id ?? idx}
                 item={item}
@@ -840,8 +873,33 @@ export default function MissionControlPage() {
                 onDismiss={() => void handleDismissWarning(item)}
               />
             ))}
+            {attentionCount > shownAttention && (
+              <div data-testid="attention-more" className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
+                {attentionShowAll ? (
+                  <span>Showing all {allAttention.length} warnings.</span>
+                ) : (
+                  <span>
+                    {attentionCount - shownAttention} more not shown here.
+                    {canShowAllAttention ? "" : " Clear or dismiss the ones above to see the rest."}
+                  </span>
+                )}
+                {canShowAllAttention && (
+                  <button
+                    type="button"
+                    data-testid="attention-show-all"
+                    aria-expanded={attentionShowAll}
+                    aria-controls="needs-attention-panel"
+                    onClick={() => setAttentionShowAll((v) => !v)}
+                    className="font-medium text-accent-primary underline rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+                  >
+                    {attentionShowAll ? "Show fewer" : `Show all ${allAttention.length}`}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </GlassCard>
+        </div>
       )}
 
       {/* 3. Hero Row: Hero Card (span 8) + Usage Tonight Card (span 4) */}
@@ -1126,12 +1184,33 @@ export default function MissionControlPage() {
           <div className="flex flex-col gap-5">
             {pipelineTasks.map((task) => {
               const current = task.stages.find((stage) => stage.status === "running");
-              return <div key={task.id} className="flex flex-col gap-3">
-                <p className="font-semibold text-text-primary">{task.title}</p>
-                <ProgressBar label={`9-stage pipeline for ${task.id}`} segments={task.stages.map((stage) => ({ id: stage.id, label: `${stage.label} (${stage.executor})`, status: stage.status }))} />
-                <p className="text-sm text-text-secondary">Current stage: {current?.label ?? task.status}{current && elapsed(task.stageStartedAt) ? ` - elapsed ${elapsed(task.stageStartedAt)}` : ""}</p>
-                <p className="text-sm text-text-secondary">Contributing providers: {task.contributingProviders.join(", ") || "None yet"} - Independent reviewer: {task.reviewerProvider ?? "Pending"}</p>
-                <p className="text-sm text-text-secondary">Cost: ~${task.costUsdEstimate.toFixed(2)} (estimate) - Contract ID: {task.contractSha256 || "Not available"}</p>
+              // Only a task with a running stage is open by default; the rest fold to one line.
+              const isOpen = pipelineOpen[task.id] ?? Boolean(current);
+              const done = task.stages.filter((stage) => stage.status === "done").length;
+              return <div key={task.id} data-testid="pipeline-task" className="flex flex-col gap-3">
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => setPipelineOpen((prev) => ({ ...prev, [task.id]: !isOpen }))}
+                  className="flex w-full items-center justify-between gap-3 rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+                >
+                  <span className="min-w-0 truncate font-semibold text-text-primary">{task.title}</span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    {!isOpen && (
+                      <span className="font-mono text-xs text-text-muted ns-tabular">{done}/{task.stages.length}</span>
+                    )}
+                    <Badge tone={current ? "info" : task.status === "parked" ? "danger" : "neutral"}>
+                      {current ? "Running" : task.status}
+                    </Badge>
+                    <Icon name={isOpen ? "ChevronUp" : "ChevronDown"} size={16} className="text-text-muted" />
+                  </span>
+                </button>
+                {isOpen && <>
+                  <ProgressBar label={`9-stage pipeline for ${task.id}`} segments={task.stages.map((stage) => ({ id: stage.id, label: `${stage.label} (${stage.executor})`, status: stage.status }))} />
+                  <p className="text-sm text-text-secondary">Current stage: {current?.label ?? task.status}{current && elapsed(task.stageStartedAt) ? ` - elapsed ${elapsed(task.stageStartedAt)}` : ""}</p>
+                  <p className="text-sm text-text-secondary">Contributing providers: {task.contributingProviders.join(", ") || "None yet"} - Independent reviewer: {task.reviewerProvider ?? "Pending"}</p>
+                  <p className="text-sm text-text-secondary">Cost: ~${task.costUsdEstimate.toFixed(2)} (estimate) - Contract ID: {task.contractSha256 || "Not available"}</p>
+                </>}
               </div>;
             })}
           </div>

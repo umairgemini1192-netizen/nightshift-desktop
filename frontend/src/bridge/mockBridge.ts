@@ -1408,7 +1408,12 @@ export class MockBridge implements Bridge {
       case "window.minimize":
       case "window.toggleMaximize":
       case "window.close":
+      case "window.beginResize":
         return { ok: true } as T;
+
+      case "window.resizeState":
+        // The mock stands in for a normal (not maximized) Windows window.
+        return { enabled: true, reason: "" } as T;
 
       default:
         return { ok: true, method, args: args ?? {} } as T;

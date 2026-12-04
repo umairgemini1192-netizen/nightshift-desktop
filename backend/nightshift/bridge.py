@@ -479,6 +479,18 @@ class BridgeAPI:
                     self._window.maximize()
                     self._maximized = True
             return {"ok": True, "data": {"maximized": self._maximized}}
+        if method == "window.beginResize":
+            from nightshift.window_resize import HIT_TEST_BY_EDGE, begin_native_resize
+
+            edge = str(payload.get("edge", ""))
+            if edge not in HIT_TEST_BY_EDGE:
+                return {"ok": False, "error": f"Unknown window edge: {edge}"}
+            return {"ok": True, "data": {"started": begin_native_resize(self._window, edge, maximized=self._maximized)}}
+        if method == "window.resizeState":
+            from nightshift.window_resize import resize_state
+
+            enabled, reason = resize_state(self._window, maximized=self._maximized)
+            return {"ok": True, "data": {"enabled": enabled, "reason": reason}}
         if method == "window.close":
             if self._window is not None and hasattr(self._window, "destroy"):
                 self._window.destroy()

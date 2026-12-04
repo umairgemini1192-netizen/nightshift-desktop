@@ -17,6 +17,9 @@ from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.store import Store
 from nightshift.ledger import latest_project_summary, time_errors_text
 
+# How many attention items the deck lists (BLUEPRINT 5e); needs_you_total counts all of them.
+NEEDS_YOU_SHOWN = 3
+
 
 def generate_deck_data(
     store: Store,
@@ -38,8 +41,6 @@ def generate_deck_data(
     proj_repo = str(proj.get("repo") or "").strip() if proj else ""
 
     for task in store.list_tasks(status="BLOCKED", project_id=project_id):
-        if len(needs_you) >= 3:
-            break
         block_reason = str(task.get("block_reason") or "")
         phase_id = str(task.get("phase_id") or task.get("id") or "")
         if block_reason == "awaiting_owner_approval":
@@ -136,9 +137,7 @@ def generate_deck_data(
                 seen_ids.add(f"release:{proj_repo}:{tag}")
 
     if proj_repo:
-        for rel in store.list_release_verifications(repo=proj_repo, limit=5):
-            if len(needs_you) >= 3:
-                break
+        for rel in store.list_release_verifications(repo=proj_repo, limit=-1):
             if str(rel.get("smoke_status") or "") == "failed":
                 rel_key = f"release:{rel['repo']}:{rel['tag']}"
                 if rel_key not in seen_ids:
@@ -162,8 +161,6 @@ def generate_deck_data(
                     seen_ids.add(rel_key)
 
     for p in parked:
-        if len(needs_you) >= 3:
-            break
         pid = str(p["phase_id"])
         if pid in seen_ids:
             continue
@@ -268,8 +265,6 @@ def generate_deck_data(
     # 4c. Token optimizer savings tonight (estimate) and warnings (BLUEPRINT 5g)
     token_savings_tonight = ABFramework(store).summarize_tonight()
     for warn in token_savings_tonight.get("warnings", []):
-        if len(needs_you) >= 3:
-            break
         needs_you.append({
             "phase_id": "token_optimizer",
             "headline": "Token optimizer warning",
@@ -299,9 +294,14 @@ def generate_deck_data(
         stage_start = next((tr["created_at"] for tr in reversed(transitions)
                             if tr["to_status"] == active_task["status"]), stage_start)
 
+    # Every attention item is collected so the count is honest; Mission Control lists the first few.
+    needs_you_all = list(needs_you)
+    needs_you_total = len(needs_you_all)
+    needs_you = needs_you_all[:NEEDS_YOU_SHOWN]
+
     # 5. One-line plain English headline
     if needs_you:
-        headline = f"{len(needs_you)} phase(s) need your attention · {len(done_tonight)} completed tonight"
+        headline = f"{needs_you_total} item(s) need your attention · {len(done_tonight)} completed tonight"
         state = "attention"
     elif current_phase_title:
         eta_part = f" · {eta_formatted}" if eta_formatted else ""
@@ -323,6 +323,8 @@ def generate_deck_data(
         "state": state,
         "headline": headline,
         "needs_you": needs_you,
+        "needs_you_total": needs_you_total,
+        "needs_you_all": needs_you_all,
         "done_tonight": done_tonight,
         "skipped": skipped,
         "progress": {"done": len(done_tonight), "total": len(all_phases) - len(skipped)},

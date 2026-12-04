@@ -1299,11 +1299,38 @@ class Store:
             self._conn.execute("UPDATE phases SET retired_at = NULL WHERE id = ?", (phase_id,))
 
     def phase_has_history(self, phase_id: str) -> bool:
-        """True when the phase has pipeline tasks or recorded steps, so it must never be deleted."""
-        for table in ("tasks", "steps"):
-            if self._conn.execute(f"SELECT 1 FROM {table} WHERE phase_id = ? LIMIT 1", (phase_id,)).fetchone():
+        """True when anything was ever recorded for the phase, so Plan Save must retire it, never delete it.
+
+        History is any row in any table that references the phase by phase_id (tasks, steps, parked records,
+        handoffs, guard results, events, recorded engine assignments, and any table added later) or any trace
+        on the phase row itself: a PR number, a start or finish time, an attempt, or a status other than a
+        fresh "pending". When unsure, the phase counts as having history: retiring is always safe, deleting
+        cascades through these records.
+        """
+        tables = [
+            str(r[0])
+            for r in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'phases'"
+            )
+        ]
+        for table in tables:
+            cols = {str(r[1]) for r in self._conn.execute(f'PRAGMA table_info("{table}")')}
+            if "phase_id" not in cols:
+                continue
+            if self._conn.execute(f'SELECT 1 FROM "{table}" WHERE phase_id = ? LIMIT 1', (phase_id,)).fetchone():
                 return True
-        return False
+        row = self._conn.execute(
+            "SELECT status, attempt, pr_number, started_at, finished_at FROM phases WHERE id = ?",
+            (phase_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        status, attempt, pr_number, started_at, finished_at = row[0], row[1], row[2], row[3], row[4]
+        if pr_number is not None or started_at or finished_at:
+            return True
+        if attempt not in (None, 0, "0"):
+            return True
+        return str(status or "pending").strip().lower() != "pending"
 
     def record_login_check(
         self,

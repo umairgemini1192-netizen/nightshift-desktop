@@ -446,6 +446,8 @@ for (const vp of VIEWPORTS) {
         }, vp.fontScalePct);
       }
 
+      // Warnings are folded behind the header indicator; open it first.
+      await page.getByTestId("attention-indicator").click();
       await page.getByRole("button", { name: "Review & Approve" }).click();
       const dialog = page.getByRole("alertdialog");
       await expect(dialog).toBeVisible();
@@ -508,6 +510,8 @@ for (const vp of VIEWPORTS) {
         }, vp.fontScalePct);
       }
 
+      // Warnings are folded behind the header indicator; open it first.
+      await page.getByTestId("attention-indicator").click();
       await page.getByRole("button", { name: "Roll back release" }).click();
       const dialog = page.getByRole("alertdialog");
       await expect(dialog).toBeVisible();
@@ -570,6 +574,8 @@ for (const vp of VIEWPORTS) {
         }, vp.fontScalePct);
       }
 
+      // Warnings are folded behind the header indicator; open it first.
+      await page.getByTestId("attention-indicator").click();
       await page.getByRole("button", { name: "Configure smoke test" }).click();
       await expect(page).toHaveURL(/\/settings/);
       await page.locator("main h1").waitFor({ state: "visible" });
