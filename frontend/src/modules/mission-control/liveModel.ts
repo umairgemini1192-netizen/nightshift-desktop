@@ -148,11 +148,23 @@ export interface CiCheck {
 
 /** CircleCI checks recorded as evidence for the task, newest per job. */
 export function circleChecks(task: PipelineTaskItem): CiCheck[] {
+  const rows = (task.evidence ?? []).filter((item) => item.kind === "ci_check").sort((a, b) => a.id - b.id);
   const byJob = new Map<string, CiCheck>();
-  for (const item of task.evidence ?? []) {
-    if (item.kind !== "ci_check") continue;
+  let summary: { id: number; check: CiCheck } | null = null;
+  let lastJobId = -Infinity;
+  for (const item of rows) {
     const job = item.source.startsWith("circleci:") ? item.source.slice("circleci:".length) : item.source;
-    byJob.set(job, { job, verified: item.verified, reason: item.rejectionReason });
+    const check = { job, verified: item.verified, reason: item.rejectionReason };
+    if (job === "summary") {
+      // A summary row is written at the end of a failed validation attempt (for example a required job
+      // was missing). It describes that attempt, not a job.
+      summary = { id: item.id, check };
+    } else {
+      byJob.set(job, check);
+      lastJobId = Math.max(lastJobId, item.id);
+    }
   }
+  // Job results recorded after the summary come from a newer attempt, so the old summary no longer applies.
+  if (summary && summary.id > lastJobId) byJob.set("summary", summary.check);
   return [...byJob.values()];
 }

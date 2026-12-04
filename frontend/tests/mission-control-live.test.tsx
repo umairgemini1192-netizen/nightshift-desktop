@@ -6,6 +6,7 @@ import { useAppStore } from "../src/app/store";
 import { MockBridge } from "../src/bridge/mockBridge";
 import type { PipelineLedgerOverview, PipelineTaskItem } from "../src/bridge/types";
 import MissionControlPage from "../src/modules/mission-control/Page";
+import { LivePhaseCard } from "../src/modules/mission-control/LivePhaseCard";
 import {
   buildLiveModel,
   circleChecks,
@@ -111,6 +112,45 @@ describe("live model", () => {
     });
     expect(circleChecks(t)).toEqual([{ job: "desktop-frontend", verified: true, reason: "" }]);
   });
+
+  it("keeps a failed summary for its own attempt but drops it after a successful retry", () => {
+    const row = (id: number, source: string, verified: boolean, reason = "") => ({
+      id, kind: "ci_check", source, commitSha: "a", durationSeconds: 1, verified, rejectionReason: reason,
+    });
+    const failed = task("s", ["done", "done", "running", "pending"], [], {
+      evidence: [row(1, "circleci:desktop-backend", true), row(2, "circleci:summary", false, "missing_required_job")],
+    });
+    expect(circleChecks(failed)).toEqual([
+      { job: "desktop-backend", verified: true, reason: "" },
+      { job: "summary", verified: false, reason: "missing_required_job" },
+    ]);
+    const retried = task("s", ["done", "done", "running", "pending"], [], {
+      evidence: [
+        row(1, "circleci:desktop-backend", true),
+        row(2, "circleci:summary", false, "missing_required_job"),
+        row(3, "circleci:desktop-backend", true),
+        row(4, "circleci:desktop-frontend", true),
+      ],
+    });
+    expect(circleChecks(retried).every((c) => c.verified)).toBe(true);
+    expect(circleChecks(retried).map((c) => c.job)).toEqual(["desktop-backend", "desktop-frontend"]);
+  });
+});
+
+describe("Live steps card with partial timing history", () => {
+  it("shows time left as a lower bound and no finish time", () => {
+    const live = task("p9", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: new Date(Date.now() - 10000).toISOString(),
+    });
+    const history = [task("old", ["done", "done", "done", "done"], [["CODE", 600]])];
+    render(<LivePhaseCard task={live} history={history} nowMs={Date.now()} />);
+    const left = screen.getByText("Time left").parentElement!;
+    expect(left).toHaveTextContent(/at least/);
+    expect(left).toHaveTextContent("some steps have no timing yet");
+    const doneBy = screen.getByText("Done by").parentElement!;
+    expect(doneBy).toHaveTextContent("--");
+    expect(doneBy).toHaveTextContent("shown once every step has timing");
+  });
 });
 
 describe("Mission Control live dashboard", () => {
@@ -171,6 +211,10 @@ describe("Mission Control live dashboard", () => {
     expect(steps[2]).toHaveAttribute("aria-current", "step");
     expect(steps[2]).toHaveTextContent(/so far, about .* left/);
     expect(steps[3]).toHaveTextContent("Usually 30s"); // ds-allow-hardcode: duration text, not a motion value
+    // Every unfinished step has history, so a finish time is shown, labelled as an estimate.
+    const doneBy = screen.getByText("Done by").parentElement!;
+    expect(doneBy).toHaveTextContent(/about \d\d:\d\d/);
+    expect(doneBy).toHaveTextContent("estimate, local time");
 
     expect(await screen.findAllByTestId("council-role")).toHaveLength(3);
 

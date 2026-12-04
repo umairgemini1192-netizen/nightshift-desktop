@@ -156,8 +156,8 @@ export function LivePhaseCard({
     ? Math.max(0, Math.floor((nowMs - phaseStartMs) / 1000))
     : model.steps.reduce((sum, s) => sum + (s.spentSeconds ?? 0), 0);
   const left = model.timeLeftSeconds;
-  const leftValue = left === null ? "Learning" : formatDuration(left);
-  const leftHint = left === null ? "No timing history yet" : model.timeLeftComplete ? "from past runs" : "at least; some steps are new";
+  const leftValue = left === null ? "Learning" : `${model.timeLeftComplete ? "" : "at least "}${formatDuration(left)}`;
+  const leftHint = left === null ? "No timing history yet" : model.timeLeftComplete ? "estimate from past runs" : "estimate; some steps have no timing yet";
   const pct = total > 0 ? Math.round((model.doneCount / total) * 100) : 0;
 
   return (
@@ -172,7 +172,11 @@ export function LivePhaseCard({
           <div className="grid w-full grid-cols-2 gap-3">
             <Tile label="Phase time" value={formatDuration(phaseSeconds)} />
             <Tile label="Time left" value={leftValue} hint={leftHint} />
-            <Tile label="Done by" value={left === null ? "--" : formatClock(nowMs + left * 1000)} hint="local time" />
+            <Tile
+              label="Done by"
+              value={left !== null && model.timeLeftComplete ? `about ${formatClock(nowMs + left * 1000)}` : "--"}
+              hint={left !== null && model.timeLeftComplete ? "estimate, local time" : "shown once every step has timing"}
+            />
             <Tile label="Phase progress" value={`${pct}%`} hint={`${model.doneCount} of ${total} steps`} />
           </div>
         </div>
