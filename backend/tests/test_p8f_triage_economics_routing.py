@@ -673,6 +673,56 @@ def test_disabled_model_does_not_block_enabled_sibling_of_same_runner(tmp_path: 
     assert choice.engine != "agy-gemini-4-neon"
 
 
+def test_budget_capped_model_does_not_block_eligible_sibling(tmp_path: Path) -> None:
+    """One Antigravity model is over its budget cap; the sibling within budget must still be routable."""
+    from nightshift.engine.scheduler import Scheduler
+
+    store, _ = _make_store_with_task(tmp_path, task_id="t-sib-3", risk_class="business_logic")
+    for eng in store.list_engines():
+        store.upsert_engine(str(eng["id"]), str(eng["runner"]), str(eng.get("model") or ""), enabled=0)
+    store.upsert_engine("agy-gemini-4-neon", "agy", "gemini-4-neon", enabled=1, budget_json='{"weekly_percent": 0}')
+    store.upsert_engine("agy-gemini-4-hydrogen", "agy", "gemini-4-hydrogen", enabled=1)
+    sched = Scheduler(store, QuotaLedger(store), runners={"agy": FakeRunner.success(name="agy")})
+    assert sched.is_engine_available("agy-gemini-4-neon", "gemini-4-neon") is False
+
+    choice = sched.select_engine(
+        phase_id="p8f",
+        step_kind="implement",
+        task_id="t-sib-3",
+        risk_class="business_logic",
+        role="coder",
+        allowed_engines={"agy"},
+        enforce_pipeline_safeguards=True,
+    )
+    assert choice is not None
+    assert choice.engine in ("agy", "agy-gemini-4-hydrogen")
+    assert choice.engine != "agy-gemini-4-neon"
+
+
+def test_runner_with_every_model_over_budget_stays_blocked(tmp_path: Path) -> None:
+    """Budget caps still bind: when every model of a runner is capped, the runner is never chosen."""
+    from nightshift.engine.scheduler import Scheduler
+
+    store, _ = _make_store_with_task(tmp_path, task_id="t-sib-4", risk_class="business_logic")
+    for eng in store.list_engines():
+        store.upsert_engine(str(eng["id"]), str(eng["runner"]), str(eng.get("model") or ""), enabled=0)
+    capped = '{"weekly_percent": 0}'
+    store.upsert_engine("agy-gemini-4-neon", "agy", "gemini-4-neon", enabled=1, budget_json=capped)
+    store.upsert_engine("agy-gemini-4-hydrogen", "agy", "gemini-4-hydrogen", enabled=1, budget_json=capped)
+    sched = Scheduler(store, QuotaLedger(store), runners={"agy": FakeRunner.success(name="agy")})
+
+    choice = sched.select_engine(
+        phase_id="p8f",
+        step_kind="implement",
+        task_id="t-sib-4",
+        risk_class="business_logic",
+        role="coder",
+        allowed_engines={"agy"},
+        enforce_pipeline_safeguards=True,
+    )
+    assert choice is None
+
+
 def test_runner_with_every_model_disabled_stays_blocked(tmp_path: Path) -> None:
     """The fix must not loosen anything: a runner whose models are all disabled is still never chosen."""
     from nightshift.engine.scheduler import Scheduler

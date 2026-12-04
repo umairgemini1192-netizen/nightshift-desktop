@@ -180,13 +180,24 @@ class Scheduler:
             or (not selected and eng.get("runner") == engine_name and (not model or eng.get("model") == model))
         ]
         if matching_rows:
-            if all(not eng.get("enabled", 1) for eng in matching_rows):
+            enabled_rows = [eng for eng in matching_rows if eng.get("enabled", 1)]
+            if not enabled_rows:
                 return False
-            for eng in matching_rows:
-                if not eng.get("enabled", 1):
-                    continue
-                if not self.quota_ledger.check_budget_cap(runner_name, eng.get("budget_json", "{}")):
+
+            def within_cap(eng: dict[str, Any]) -> bool:
+                return bool(self.quota_ledger.check_budget_cap(runner_name, eng.get("budget_json", "{}")))
+
+            if not selected and not model:
+                # Asked about a runner as a whole. A model-less row caps the whole runner; a model row caps
+                # only its own model, so the runner stays available while one enabled model is within its cap.
+                generic_rows = [eng for eng in enabled_rows if not eng.get("model")]
+                model_rows = [eng for eng in enabled_rows if eng.get("model")]
+                if not all(within_cap(eng) for eng in generic_rows):
                     return False
+                if model_rows and not any(within_cap(eng) for eng in model_rows):
+                    return False
+            elif not all(within_cap(eng) for eng in enabled_rows):
+                return False
 
         if self.login_checker is not None:
             status = self.login_checker.check_tool("claude" if runner_name == "claude-compatible" else runner_name, in_run=True)
@@ -278,20 +289,23 @@ class Scheduler:
                     resolved_risk = str(task_row.get("risk_class") or "business_logic")
             resolved_risk = resolved_risk or "business_logic"
             effective_excluded = set(excluded)
-            # An unavailable catalogue row (disabled, over its cap, cooling down) excludes only that row.
-            # The whole runner is excluded only when the runner itself is unavailable, so one disabled
-            # model never blocks a sibling model of the same runner that the owner left enabled.
-            checked_runners: set[str] = set()
+            # An unavailable catalogue row (disabled, over its budget cap, cooling down) excludes only
+            # that row. The whole runner is excluded only when none of its rows is available or the
+            # runner itself is unavailable (logged out, cooling down, runner-wide cap), so one disabled
+            # or capped model never blocks a sibling model of the same runner that is still eligible.
+            runner_rows_ok: dict[str, list[bool]] = {}
             for eng_row in self.store.list_engines():
                 e_id = str(eng_row.get("id") or "")
                 e_runner = str(eng_row.get("runner") or "")
                 e_model = str(eng_row.get("model") or "")
-                if e_id and not self.is_engine_available(e_id, e_model):
+                row_ok = self.is_engine_available(e_id, e_model) if e_id else False
+                if e_id and not row_ok:
                     effective_excluded.add(e_id)
-                if e_runner and e_runner not in checked_runners:
-                    checked_runners.add(e_runner)
-                    if not self.is_engine_available(e_runner):
-                        effective_excluded.add(e_runner)
+                if e_runner:
+                    runner_rows_ok.setdefault(e_runner, []).append(row_ok)
+            for e_runner, rows_ok in runner_rows_ok.items():
+                if not any(rows_ok) or not self.is_engine_available(e_runner):
+                    effective_excluded.add(e_runner)
             owner_override = (
                 preferred_engine if has_explicit_assignment and preferred_engine not in effective_excluded else None
             )
