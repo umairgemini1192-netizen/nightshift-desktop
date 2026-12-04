@@ -135,6 +135,18 @@ describe("live model", () => {
     expect(circleChecks(retried).every((c) => c.verified)).toBe(true);
     expect(circleChecks(retried).map((c) => c.job)).toEqual(["desktop-backend", "desktop-frontend"]);
   });
+
+  it("only counts CircleCI results for the task's current head", () => {
+    const evidence = [
+      { id: 1, kind: "ci_check", source: "circleci:desktop-frontend", commitSha: "abc1234", durationSeconds: 1, verified: true, rejectionReason: "" },
+    ];
+    // Head moved to a new commit: the old pass must not show as done.
+    const moved = task("h", ["done", "done", "running", "pending"], [], { headSha: "def5678901234567", evidence });
+    expect(circleChecks(moved)).toEqual([]);
+    // Same commit, long id on the task and short id in evidence.
+    const same = task("h", ["done", "done", "running", "pending"], [], { headSha: "abc1234567890abc", evidence });
+    expect(circleChecks(same)).toEqual([{ job: "desktop-frontend", verified: true, reason: "" }]);
+  });
 });
 
 describe("Live steps card with partial timing history", () => {

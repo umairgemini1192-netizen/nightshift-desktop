@@ -700,3 +700,24 @@ def test_lessons_bridge_filters_archive_and_repeat_rate(tmp_path):
         assert [r['id'] for r in bridge.call('lessons.list', {'status': 'archived'})['data']] == ['a']
         assert bridge.call('lessons.repeatRate')['data'] == {'occurrences': 0, 'repeats': 0, 'rate': 0.0}
         assert not bridge.call('lessons.delete', {'lessonId': 'a'})['ok']
+
+
+def test_council_session_shows_only_the_selected_projects_council(tmp_path) -> None:
+    store = Store(tmp_path / "council.db")
+    store.migrate()
+    for project_id in ("alpha", "beta"):
+        store.create_project(project_id, project_id, f"owner/{project_id}", str(tmp_path))
+        store.create_plan(f"{project_id}-plan", project_id, "Plan", goal=f"{project_id} goal")
+    store.record_council_run("alpha-plan", "planner", "claude")
+    store.record_council_run("beta-plan", "planner", "codex")  # most recent overall
+    bridge = BridgeAPI(store, EventBus(), ModuleRegistry())
+
+    alpha = bridge.call("council.session", {"projectId": "alpha"})
+    assert alpha["ok"]
+    assert alpha["data"]["planId"] == "alpha-plan"
+
+    store.create_project("gamma", "gamma", "owner/gamma", str(tmp_path))
+    assert bridge.call("council.session", {"projectId": "gamma"})["data"] is None
+    # Without a project the newest council is still returned, as before.
+    assert bridge.call("council.session", {})["data"]["planId"] == "beta-plan"
+    store.close()

@@ -146,9 +146,22 @@ export interface CiCheck {
   reason: string;
 }
 
-/** CircleCI checks recorded as evidence for the task, newest per job. */
+/** True when two commit ids name the same commit; the backend stores short (7 character) ids in evidence. */
+function sameCommit(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x.startsWith(y) || y.startsWith(x);
+}
+
+/** CircleCI checks recorded as evidence for the task's current head, newest per job. */
 export function circleChecks(task: PipelineTaskItem): CiCheck[] {
-  const rows = (task.evidence ?? []).filter((item) => item.kind === "ci_check").sort((a, b) => a.id - b.id);
+  const head = task.headSha ?? "";
+  const rows = (task.evidence ?? [])
+    .filter((item) => item.kind === "ci_check")
+    // A new head has not been checked yet: older commits' results must not count for it.
+    .filter((item) => !head || sameCommit(item.commitSha ?? "", head))
+    .sort((a, b) => a.id - b.id);
   const byJob = new Map<string, CiCheck>();
   let summary: { id: number; check: CiCheck } | null = null;
   let lastJobId = -Infinity;

@@ -145,7 +145,7 @@ export default function MissionControlPage() {
       void bridge.call<PipelineLedgerOverview>("pipeline_ledger.getOverview", { projectId: snapshot.activeProjectId ?? undefined })
         .then((data) => { if (active) { setPipelineTasks(data.activeTasks ?? []); setLedger(data); } })
         .catch(() => { if (active) { setPipelineTasks([]); setLedger(null); } });
-      void bridge.call<CouncilSessionData | null>("council.session", {})
+      void bridge.call<CouncilSessionData | null>("council.session", { projectId: snapshot.activeProjectId ?? undefined })
         .then((data) => { if (active) setCouncil(data && data.roles ? data : null); })
         .catch(() => { if (active) setCouncil(null); });
     };
