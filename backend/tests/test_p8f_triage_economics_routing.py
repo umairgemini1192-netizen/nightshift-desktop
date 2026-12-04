@@ -700,6 +700,45 @@ def test_budget_capped_model_does_not_block_eligible_sibling(tmp_path: Path) -> 
     assert choice.model != "gemini-4-neon"
 
 
+def test_cooldown_for_a_retired_model_does_not_block_the_runner(tmp_path: Path) -> None:
+    """A cooldown recorded for a model no longer in the catalogue must not exclude the runner's current models."""
+    from datetime import datetime, timedelta, timezone
+
+    from nightshift.engine.scheduler import Scheduler
+
+    store, _ = _make_store_with_task(tmp_path, task_id="t-cool-1", risk_class="business_logic")
+    for eng in store.list_engines():
+        store.upsert_engine(str(eng["id"]), str(eng["runner"]), str(eng.get("model") or ""), enabled=0)
+    store.upsert_engine("agy-gemini-4-hydrogen", "agy", "gemini-4-hydrogen", enabled=1)
+    later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    store.record_ledger_entry("agy", "gemini-3-retired", "quota_error", reset_at=later)
+    sched = Scheduler(store, QuotaLedger(store), runners={"agy": FakeRunner.success(name="agy")})
+
+    choice = sched.select_engine(
+        phase_id="p8f",
+        step_kind="implement",
+        task_id="t-cool-1",
+        risk_class="business_logic",
+        role="coder",
+        allowed_engines={"agy"},
+        enforce_pipeline_safeguards=True,
+    )
+    assert choice is not None
+    assert choice.model != "gemini-3-retired"
+
+    # A runner-wide cooldown (no model) still blocks the whole runner.
+    store.record_ledger_entry("agy", "", "quota_error", reset_at=later)
+    assert sched.select_engine(
+        phase_id="p8f",
+        step_kind="implement",
+        task_id="t-cool-1",
+        risk_class="business_logic",
+        role="coder",
+        allowed_engines={"agy"},
+        enforce_pipeline_safeguards=True,
+    ) is None
+
+
 def test_disabled_model_stays_unavailable_when_runner_catch_all_row_is_enabled(tmp_path: Path) -> None:
     """An enabled runner-wide row must not make a model the owner disabled look available."""
     from nightshift.engine.scheduler import Scheduler

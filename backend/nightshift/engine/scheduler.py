@@ -317,7 +317,10 @@ class Scheduler:
                 if e_runner:
                     runner_rows_ok.setdefault(e_runner, []).append(row_ok)
             for e_runner, rows_ok in runner_rows_ok.items():
-                if not any(rows_ok) or not self.is_engine_available(e_runner):
+                # "default" asks only about runner-wide limits (cooldowns recorded without a model, model-less
+                # rows). A cooldown for one model, even a model no longer in the catalogue, is that model's
+                # own business and is already reflected in rows_ok.
+                if not any(rows_ok) or not self.is_engine_available(e_runner, "default"):
                     effective_excluded.add(e_runner)
             owner_override = (
                 preferred_engine if has_explicit_assignment and preferred_engine not in effective_excluded else None
