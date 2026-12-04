@@ -2,6 +2,7 @@ export type ScenarioName =
   | "idle"
   | "first-run-live"
   | "running"
+  | "running-elsewhere"
   | "failure"
   | "empty"
   | "gemini-logged-out"
@@ -52,6 +53,10 @@ export interface NeedAttentionItem {
   detail: string;
   action: string;
   action_kind?: NeedAttentionActionKind;
+  /** When the phase was parked (ISO time). Shown as "N days ago" so old cards do not look current. */
+  parked_at?: string | null;
+  /** Parked cards can be hidden with Dismiss; the record and history are kept. */
+  dismissable?: boolean;
 }
 
 export interface DoneTonightItem {
@@ -134,6 +139,18 @@ export interface LoginCheckItem {
   backAt?: string | null;
 }
 
+/** What the engine is doing right now, including the project it runs on (which may not be the one selected). */
+export interface RunningNow {
+  projectId: string | null;
+  projectName: string;
+  phaseId?: string | null;
+  phaseTitle?: string | null;
+  step: string;
+  stepStartedAt?: string | null;
+  runStartedAt?: string | null;
+  isViewedProject: boolean;
+}
+
 export interface AppSnapshot {
   scenario: ScenarioName;
   runState: AppRunState;
@@ -146,6 +163,7 @@ export interface AppSnapshot {
   etaEstimate: string | null;
   moduleBadges: Record<string, ModuleBadgeState>;
   deck?: DeckPayload;
+  runningNow?: RunningNow | null;
   stopArmed?: boolean;
   logins?: Record<string, LoginCheckItem>;
 }
@@ -164,6 +182,8 @@ export interface PlanPhase {
   release_after_merge: boolean;
   require_codex_review?: boolean;
   force_rerun?: boolean;
+  /** Set when the phase was retired: hidden from the list and skipped at Start run, history kept. */
+  retired_at?: string | null;
   position?: number;
   implementer?: string;
   overrideImplementer?: string;

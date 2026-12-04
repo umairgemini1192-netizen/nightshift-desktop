@@ -1,6 +1,7 @@
-import { NavLink, useLocation } from "react-router-dom";
+import { useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { motion, useReducedMotion } from "framer-motion";
-import { Badge, Icon } from "../design";
+import { Badge, ConfirmDialog, Icon } from "../design";
 import type { ModuleSection, RoutedModuleManifest } from "./moduleTypes";
 import { getModulesBySection, MODULES } from "./registry";
 import { useAppStore } from "./store";
@@ -16,6 +17,10 @@ export function Sidebar() {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const snapshot = useAppStore((s) => s.snapshot);
   const location = useLocation();
+  const navigate = useNavigate();
+  const unsavedPlanChanges = useAppStore((s) => s.unsavedPlanChanges);
+  const setUnsavedPlanChanges = useAppStore((s) => s.setUnsavedPlanChanges);
+  const [leaveTo, setLeaveTo] = useState<string | null>(null);
   const prefersReduced = useReducedMotion();
 
   const settingsModules = getModulesBySection(MODULES, "settings");
@@ -32,6 +37,13 @@ export function Sidebar() {
         key={mod.id}
         to={to}
         end={mod.route === "/"}
+        onClick={(event) => {
+          // Plan Builder edits live on screen until Save: ask before walking away from them.
+          if (unsavedPlanChanges && location.pathname !== mod.route) {
+            event.preventDefault();
+            setLeaveTo(to);
+          }
+        }}
         title={collapsed ? mod.title : undefined}
         className={({ isActive }) =>
           `group relative flex items-center gap-3 rounded-pill px-3 py-2 text-sm font-medium transition-colors duration-fast ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring ${
@@ -67,6 +79,7 @@ export function Sidebar() {
   };
 
   return (
+    <>
     <motion.aside
       layout={!prefersReduced}
       transition={layoutTransition}
@@ -109,5 +122,21 @@ export function Sidebar() {
         </button>
       </div>
     </motion.aside>
+    <ConfirmDialog
+        open={leaveTo !== null}
+        title="Leave without saving?"
+        description="Plan Builder has changes that are not saved yet."
+        consequence="If you leave now, those changes are lost. Nothing was changed in the plan itself."
+        confirmLabel="Leave without saving"
+        cancelLabel="Stay and keep editing"
+        onCancel={() => setLeaveTo(null)}
+        onConfirm={() => {
+          const target = leaveTo;
+          setLeaveTo(null);
+          setUnsavedPlanChanges(false);
+          if (target) navigate(target);
+        }}
+      />
+    </>
   );
 }

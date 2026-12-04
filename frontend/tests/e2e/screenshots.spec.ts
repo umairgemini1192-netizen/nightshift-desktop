@@ -31,6 +31,7 @@ const PLAN_STUDIO_SCENARIOS = [
 const MISSION_CONTROL_SCENARIOS = [
   "idle",
   "running",
+  "running-elsewhere",
   "first-run-live",
   "failure",
   "empty",
@@ -68,6 +69,10 @@ for (const scenario of MISSION_CONTROL_SCENARIOS) {
         if (scenario === "running") {
           await expect(page.getByText(/Already merged before this run: Previously merged phase/)).toBeVisible();
           await expect(page.getByRole("progressbar", { name: "Overall progress" })).toHaveAttribute("aria-valuenow", "40");
+        }
+
+        if (scenario === "running-elsewhere") {
+          await expect(page.getByTestId("now-running")).toContainText("not the project selected at the top");
         }
 
         if (scenario === "first-run-live") {

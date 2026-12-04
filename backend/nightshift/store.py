@@ -715,6 +715,13 @@ def _migration_012_lesson_archive_insert_guard(conn: sqlite3.Connection) -> None
 def _migration_013_archive_request_reason(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE archive_requests ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
 
+def _migration_014_retire_and_dismiss(conn: sqlite3.Connection) -> None:
+    """Retire phases and dismiss parked cards without deleting anything (history stays intact)."""
+    for table, column in (("phases", "retired_at"), ("parked", "dismissed_at")):
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        if exists and column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+
 
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
@@ -730,6 +737,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (11, "011_lessons", _migration_011_lessons),
     (12, "012_lesson_archive_insert_guard", _migration_012_lesson_archive_insert_guard),
     (13, "013_archive_request_reason", _migration_013_archive_request_reason),
+    (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
 ]
 
 
@@ -1227,7 +1235,8 @@ class Store:
                     reason = excluded.reason,
                     next_step = excluded.next_step,
                     stacked_children_json = excluded.stacked_children_json,
-                    parked_at = excluded.parked_at
+                    parked_at = excluded.parked_at,
+                    dismissed_at = NULL
                 """,
                 (phase_id, reason, next_step, stacked_json, now),
             )
@@ -1241,21 +1250,60 @@ class Store:
         row = self._conn.execute("SELECT * FROM parked WHERE phase_id = ?", (phase_id,)).fetchone()
         return dict(row) if row is not None else None
 
-    def list_parked(self, *, project_id: str | None = None) -> list[dict[str, Any]]:
+    def list_parked(
+        self, *, project_id: str | None = None, visible_only: bool = False
+    ) -> list[dict[str, Any]]:
+        """List parked phases. ``visible_only`` hides cards the owner dismissed and retired phases."""
+        hide = " AND pk.dismissed_at IS NULL AND ph.retired_at IS NULL" if visible_only else ""
         if project_id is not None:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT pk.* FROM parked pk
                 INNER JOIN phases ph ON pk.phase_id = ph.id
                 INNER JOIN plans pl ON ph.plan_id = pl.id
-                WHERE pl.project_id = ?
+                WHERE pl.project_id = ?{hide}
                 ORDER BY pk.parked_at ASC
                 """,
                 (project_id,),
             ).fetchall()
         else:
-            rows = self._conn.execute("SELECT * FROM parked ORDER BY parked_at ASC").fetchall()
+            rows = self._conn.execute(
+                f"""
+                SELECT pk.* FROM parked pk
+                INNER JOIN phases ph ON pk.phase_id = ph.id
+                WHERE 1 = 1{hide}
+                ORDER BY pk.parked_at ASC
+                """
+            ).fetchall()
         return [dict(r) for r in rows]
+
+    def dismiss_parked(self, phase_id: str) -> bool:
+        """Hide a parked warning card. The parked record, the phase and all history are kept."""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE parked SET dismissed_at = ? WHERE phase_id = ? AND dismissed_at IS NULL",
+                (_utc_now(), phase_id),
+            )
+        return cur.rowcount > 0
+
+    def retire_phase(self, phase_id: str) -> None:
+        """Mark a phase retired: hidden from the plan list and skipped at Start run. Nothing is deleted."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE phases SET retired_at = COALESCE(retired_at, ?) WHERE id = ?", (_utc_now(), phase_id)
+            )
+            self._conn.execute("UPDATE parked SET dismissed_at = COALESCE(dismissed_at, ?) WHERE phase_id = ?", (_utc_now(), phase_id))
+
+    def unretire_phase(self, phase_id: str) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE phases SET retired_at = NULL WHERE id = ?", (phase_id,))
+
+    def phase_has_history(self, phase_id: str) -> bool:
+        """True when the phase has pipeline tasks or recorded steps, so it must never be deleted."""
+        for table in ("tasks", "steps"):
+            if self._conn.execute(f"SELECT 1 FROM {table} WHERE phase_id = ? LIMIT 1", (phase_id,)).fetchone():
+                return True
+        return False
 
     def record_login_check(
         self,
