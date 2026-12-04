@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Badge,
   Button,
@@ -15,6 +16,7 @@ import {
 } from "../../design";
 import type { PlanPhase } from "../../bridge/types";
 import { useAppStore } from "../../app/store";
+import { AUTO_FIELDS, type AutoField, guessFromPrompt } from "./planAutofill";
 
 const LADDER_OPTIONS = [
   { value: "backend", label: "Backend (Antigravity -> Gemini -> Codex -> Claude)" },
@@ -48,6 +50,18 @@ export default function PlanBuilderPage() {
   const activeProjectId = useAppStore((s) => s.snapshot.activeProjectId);
   const pushToast = useAppStore((s) => s.pushToast);
   const refreshSnapshot = useAppStore((s) => s.refreshSnapshot);
+  const runState = useAppStore((s) => s.snapshot.runState);
+  const runningNow = useAppStore((s) => s.snapshot.runningNow);
+  const activePhaseTitle = useAppStore((s) => s.snapshot.activePhaseTitle);
+  const navigate = useNavigate();
+  const [starting, setStarting] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const runActive = runState === "running" || runState === "waiting" || runState === "cooling";
+  const runPaused = runState === "paused";
+
+  // Fields of each phase that still follow its prompt. New phases start with all of them; a field the owner
+  // types into stops following. Phases loaded from the saved plan keep their saved values.
+  const [autoFields, setAutoFields] = useState<Record<string, AutoField[]>>({});
 
   const [plan, setPlan] = useState<{ id: string; title: string; project_id?: string; goal?: string } | null>(null);
   const [phases, setPhases] = useState<PlanPhase[]>([]);
@@ -146,6 +160,37 @@ export default function PlanBuilderPage() {
     );
   };
 
+  /** The owner typed into a detail field: it keeps their value and stops following the prompt. */
+  const editDetail = (field: AutoField, updates: Partial<PlanPhase>) => {
+    if (!activePhase) return;
+    const id = activePhase.id;
+    setAutoFields((prev) => (prev[id] ? { ...prev, [id]: prev[id].filter((f) => f !== field) } : prev));
+    updateActivePhase(updates);
+  };
+
+  const applyGuess = (phase: PlanPhase, prompt: string, fields: AutoField[]) => {
+    const ordered = phases.map((p) => (p.id === phase.id ? { ...p, prompt } : p));
+    const guess = guessFromPrompt(prompt, { ...phase, prompt }, ordered);
+    const updates: Partial<PlanPhase> = { prompt };
+    for (const field of fields) {
+      (updates as Record<string, unknown>)[field] = guess[field];
+    }
+    setPhases((prev) => prev.map((p) => (p.id === phase.id ? { ...p, ...updates } : p)));
+  };
+
+  /** Writing the prompt fills title, branch, ladder, time limit and dependencies that still follow it. */
+  const handlePromptChange = (prompt: string) => {
+    if (!activePhase) return;
+    applyGuess(activePhase, prompt, autoFields[activePhase.id] ?? []);
+  };
+
+  /** Refill every detail from the prompt and let them follow it again. */
+  const fillFromPrompt = () => {
+    if (!activePhase) return;
+    setAutoFields((prev) => ({ ...prev, [activePhase.id]: [...AUTO_FIELDS] }));
+    applyGuess(activePhase, activePhase.prompt ?? "", AUTO_FIELDS);
+  };
+
   const movePhase = (fromIndex: number, toIndex: number) => {
     if (toIndex < 0 || toIndex >= visiblePhases.length) return;
     const fromId = visiblePhases[fromIndex]?.id;
@@ -188,7 +233,28 @@ export default function PlanBuilderPage() {
     }
   };
 
+  const handlePauseResume = async () => {
+    setPauseBusy(true);
+    try {
+      await bridge.call(runPaused ? "engine.resume" : "engine.pause", { projectId: plan?.project_id ?? activeProjectId });
+      await refreshSnapshot();
+    } catch (err) {
+      pushToast({ title: runPaused ? "Could not resume" : "Could not pause", description: String(err), tone: "danger" });
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
   const handleStartRun = async () => {
+    setStarting(true);
+    try {
+      await startRun();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const startRun = async () => {
     try {
       const valRes = await bridge.call<{ valid: boolean; problems: string[] }>("plan.validate", {
         phases,
@@ -221,9 +287,10 @@ export default function PlanBuilderPage() {
         projectId: resolvedPlan.project_id,
         phases,
       });
+      await refreshSnapshot();
       pushToast({
         title: "Overnight run started",
-        description: "Continuous failover orchestrator is active.",
+        description: "Follow it live in Mission Control.",
         tone: "success",
       });
     } catch (err) {
@@ -359,7 +426,7 @@ export default function PlanBuilderPage() {
       id: newId,
       title: `Phase ${nextIdx}: New Feature`,
       branch: `feat/${newId}`,
-      prompt: "Describe implementation requirements...",
+      prompt: "",
       depends_on: phases.length > 0 ? [phases[phases.length - 1].id] : [],
       ladder: "backend",
       timeout_minutes: 90,
@@ -369,6 +436,7 @@ export default function PlanBuilderPage() {
       implementer: "Antigravity",
     };
     setPhases((prev) => [...prev, newPhase]);
+    setAutoFields((prev) => ({ ...prev, [newId]: [...AUTO_FIELDS] }));
     setSelectedId(newId);
     selectTitleNext.current = true;
   };
@@ -533,13 +601,38 @@ export default function PlanBuilderPage() {
             >
               Save
             </Button>
-            <Button
-              variant="primary"
-              icon="Play"
-              onClick={() => setConfirmTarget("start")}
-            >
-              Start run
-            </Button>
+            {runActive || runPaused ? (
+              <div className="flex flex-wrap items-center gap-2" role="status" data-testid="run-in-progress">
+                <Badge tone={runPaused ? "warning" : "info"}>
+                  <Icon name={runPaused ? "PauseCircle" : "Activity"} size={16} />
+                  <span>
+                    {runPaused ? "Run paused" : "Run in progress"}
+                    {(runningNow?.phaseTitle ?? activePhaseTitle) ? `: ${runningNow?.phaseTitle ?? activePhaseTitle}` : ""}
+                  </span>
+                </Badge>
+                <Button
+                  variant="secondary"
+                  icon={runPaused ? "Play" : "PauseCircle"}
+                  loading={pauseBusy}
+                  onClick={() => void handlePauseResume()}
+                >
+                  {runPaused ? "Resume" : "Pause"}
+                </Button>
+                <Button variant="primary" icon="Activity" onClick={() => navigate("/")}>
+                  Open Mission Control
+                </Button>
+              </div>
+            ) : (
+              <Button
+                variant="primary"
+                icon="Play"
+                loading={starting}
+                disabled={starting}
+                onClick={() => setConfirmTarget("start")}
+              >
+                {starting ? "Starting run" : "Start run"}
+              </Button>
+            )}
           </div>
         }
       />
@@ -830,28 +923,69 @@ export default function PlanBuilderPage() {
                 }
               >
                 <div className="flex flex-col gap-4">
+                  <CodeEditor
+                    id="phase-prompt"
+                    label="What should this phase do?"
+                    value={activePhase.prompt ?? ""}
+                    onChange={handlePromptChange}
+                    language="prompt"
+                    rows={8}
+                    placeholder="Describe the change in plain words. The title, branch, AI ladder, time limit and dependencies fill in from this."
+                    helperText="Sent to the AI as .nightshift_prompt.md."
+                  />
+
+                  <TextField
+                    id="phase-title"
+                    label="Title"
+                    value={activePhase.title}
+                    onChange={(e) => editDetail("title", { title: e.target.value })}
+                  />
+
+                  <div
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-raised p-3 text-xs text-text-secondary"
+                    data-testid="autofill-summary"
+                  >
+                    <Icon name="Sparkles" size={16} className="text-accent-primary" />
+                    <span className="font-medium text-text-primary">
+                      {(autoFields[activePhase.id]?.length ?? 0) > 0 ? "Filled from the prompt:" : "Details:"}
+                    </span>
+                    <Badge tone="neutral">{activePhase.branch}</Badge>
+                    <Badge tone="info">ladder: {activePhase.ladder}</Badge>
+                    <Badge tone="neutral">{activePhase.timeout_minutes} min limit</Badge>
+                    <Badge tone="neutral">
+                      {activePhase.depends_on.length > 0 ? `after ${activePhase.depends_on.join(", ")}` : "no dependencies"}
+                    </Badge>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="RefreshCw"
+                      className="ml-auto"
+                      disabled={!(activePhase.prompt ?? "").trim()}
+                      onClick={fillFromPrompt}
+                    >
+                      Fill from prompt
+                    </Button>
+                  </div>
+
+                  <details className="group rounded-lg border border-border-subtle p-3" data-testid="phase-details">
+                    <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-text-secondary rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring">
+                      <Icon name="ChevronDown" size={16} className="transition-transform group-open:rotate-180" />
+                      <span>Change the details yourself</span>
+                    </summary>
+                  <div className="mt-3 flex flex-col gap-4">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <TextField
-                      id="phase-title"
-                      label="Title"
-                      value={activePhase.title}
-                      onChange={(e) => updateActivePhase({ title: e.target.value })}
-                    />
                     <TextField
                       id="phase-branch"
                       label="Git branch"
                       value={activePhase.branch}
-                      onChange={(e) => updateActivePhase({ branch: e.target.value })}
+                      onChange={(e) => editDetail("branch", { branch: e.target.value })}
                       helperText="Branch will be created under isolated worktree."
                     />
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <Select
                       id="phase-ladder"
                       label="Failover ladder"
                       value={activePhase.ladder}
-                      onChange={(val) => updateActivePhase({ ladder: val })}
+                      onChange={(val) => editDetail("ladder", { ladder: val })}
                       options={(() => {
                         const known = new Set(LADDER_OPTIONS.map((o) => o.value));
                         const extras = [...customLadderNames, activePhase.ladder]
@@ -861,27 +995,27 @@ export default function PlanBuilderPage() {
                         return [...LADDER_OPTIONS, ...extras];
                       })()}
                     />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <TextField
                       id="phase-timeout"
                       label="Timeout (minutes)"
                       type="number"
                       value={String(activePhase.timeout_minutes)}
                       onChange={(e) =>
-                        updateActivePhase({
+                        editDetail("timeout_minutes", {
                           timeout_minutes: Number.parseInt(e.target.value, 10) || 60,
                         })
                       }
                       helperText="Process tree is cleanly killed on timeout."
                     />
-                  </div>
-
-                  <div className="flex flex-col gap-2">
                     <TextField
                       id="phase-deps"
                       label="Dependencies (comma-separated phase IDs)"
                       value={activePhase.depends_on.join(", ")}
                       onChange={(e) =>
-                        updateActivePhase({
+                        editDetail("depends_on", {
                           depends_on: e.target.value
                             .split(",")
                             .map((s) => s.trim())
@@ -891,16 +1025,8 @@ export default function PlanBuilderPage() {
                       helperText="Phase will only run when all parent phases are merged."
                     />
                   </div>
-
-                  <CodeEditor
-                    id="phase-prompt"
-                    label="Implementation prompt (.nightshift_prompt.md)"
-                    value={activePhase.prompt ?? ""}
-                    onChange={(val) => updateActivePhase({ prompt: val })}
-                    language="prompt"
-                    rows={8}
-                    helperText="Instructions provided directly to the AI runner."
-                  />
+                  </div>
+                  </details>
 
                   <div className="flex flex-col gap-3 rounded-lg bg-surface-elevated/40 p-4">
                     <Toggle
