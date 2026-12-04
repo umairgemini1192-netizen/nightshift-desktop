@@ -65,7 +65,7 @@ function NeedsAttentionRow({
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
   const long = detail.length > DETAIL_PREVIEW_CHARS;
-  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}…` : detail;
+  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}â€¦` : detail;
   return (
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3">
       <div className="min-w-0">
@@ -125,6 +125,8 @@ export default function MissionControlPage() {
   const [pendingRollback, setPendingRollback] = useState<NeedAttentionItem | null>(null);
   const [governanceBusy, setGovernanceBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  // Warnings stay folded behind a header indicator so the orchestrator stays the main view.
+  const [attentionOpen, setAttentionOpen] = useState(false);
   const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
@@ -688,6 +690,8 @@ export default function MissionControlPage() {
     );
   }
 
+  const attentionCount = Math.min(deck?.needs_you?.length ?? 0, 3);
+
   return (
     <div className="flex flex-col gap-5">
       {/* 1. Header with live status pill and Start run button */}
@@ -696,6 +700,26 @@ export default function MissionControlPage() {
         description={snapshot.runState === "paused" ? (PAUSE_MESSAGES[snapshot.pauseReason ?? ""] ?? "The run is paused. Check its status before resuming.") : snapshot.headline}
         action={
           <div className="flex flex-wrap items-center gap-3">
+            {attentionCount > 0 && (
+              <button
+                type="button"
+                data-testid="attention-indicator"
+                aria-expanded={attentionOpen}
+                aria-controls="needs-attention-panel"
+                onClick={() => setAttentionOpen((v) => !v)}
+                className="relative flex items-center gap-1.5 rounded-pill border border-status-danger/50 bg-status-danger/10 px-3 py-1 text-xs font-semibold text-status-danger hover:bg-status-danger/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+              >
+                <span className="relative flex h-2 w-2" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-status-danger opacity-60 motion-reduce:animate-none" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-status-danger" />
+                </span>
+                <Icon name="AlertTriangle" size={16} />
+                <span>
+                  {attentionCount} {attentionCount === 1 ? "warning" : "warnings"}
+                </span>
+                <Icon name={attentionOpen ? "ChevronUp" : "ChevronDown"} size={16} />
+              </button>
+            )}
             <StatusPill state={snapshot.runState as StatusPillState} />
             {(snapshot.runState === "running" || snapshot.runState === "paused") && (
               <Button variant="secondary" size="sm" loading={pauseBusy} onClick={() => void handlePauseResume()}>
@@ -823,8 +847,9 @@ export default function MissionControlPage() {
         </GlassCard>
       )}
 
-      {/* 2. Needs Attention Card (max 3 items, BLUEPRINT 5e) */}
-      {deck?.needs_you && deck.needs_you.length > 0 && (
+      {/* 2. Needs Attention Card (max 3 items, BLUEPRINT 5e), opened from the header warning indicator */}
+      {attentionCount > 0 && attentionOpen && (
+        <div id="needs-attention-panel">
         <GlassCard
           title="Needs your attention"
           icon="AlertTriangle"
@@ -832,7 +857,7 @@ export default function MissionControlPage() {
           className="border-status-danger/40"
         >
           <div className="flex flex-col gap-3">
-            {deck.needs_you.slice(0, 3).map((item, idx) => (
+            {(deck?.needs_you ?? []).slice(0, 3).map((item, idx) => (
               <NeedsAttentionRow
                 key={item.phase_id ?? idx}
                 item={item}
@@ -842,6 +867,7 @@ export default function MissionControlPage() {
             ))}
           </div>
         </GlassCard>
+        </div>
       )}
 
       {/* 3. Hero Row: Hero Card (span 8) + Usage Tonight Card (span 4) */}

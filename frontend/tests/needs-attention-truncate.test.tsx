@@ -54,11 +54,29 @@ function renderPage() {
   );
 }
 
+describe("Needs your attention folded behind the header indicator", () => {
+  it("starts folded, shows a count, and opens and closes on tap", async () => {
+    const user = userEvent.setup();
+    seed("Short and sweet.");
+    renderPage();
+    const indicator = screen.getByTestId("attention-indicator");
+    expect(indicator).toHaveTextContent("1 warning");
+    expect(indicator).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("needs-attention-detail")).toBeNull();
+    await user.click(indicator);
+    expect(indicator).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("needs-attention-detail")).toBeInTheDocument();
+    await user.click(indicator);
+    expect(screen.queryByTestId("needs-attention-detail")).toBeNull();
+  });
+});
+
 describe("Needs your attention long detail", () => {
   it("shows a short preview and expands on request", async () => {
     const user = userEvent.setup();
     seed(LONG);
     renderPage();
+    await user.click(screen.getByTestId("attention-indicator"));
     const detail = screen.getByTestId("needs-attention-detail");
     expect(detail.textContent!.length).toBeLessThan(400);
     expect(detail.textContent).not.toContain("END");
@@ -68,9 +86,11 @@ describe("Needs your attention long detail", () => {
     expect(screen.getByTestId("needs-attention-detail").textContent).not.toContain("END");
   });
 
-  it("short detail has no expand control", () => {
+  it("short detail has no expand control", async () => {
+    const user = userEvent.setup();
     seed("Short and sweet.");
     renderPage();
+    await user.click(screen.getByTestId("attention-indicator"));
     expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
     expect(screen.getByTestId("needs-attention-detail").textContent).toBe("Short and sweet.");
   });

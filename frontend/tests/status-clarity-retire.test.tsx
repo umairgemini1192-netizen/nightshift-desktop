@@ -63,6 +63,8 @@ describe("Dismiss stale warnings", () => {
     const bridge = seed("failure");
     const call = vi.spyOn(bridge, "call");
     render(<MemoryRouter><MissionControlPage /></MemoryRouter>);
+    expect(screen.queryByTestId("needs-attention-age")).toBeNull();
+    await user.click(screen.getByTestId("attention-indicator"));
     expect(screen.getByTestId("needs-attention-age")).toHaveTextContent("Parked 2 days ago");
     await user.click(screen.getByRole("button", { name: "Dismiss" }));
     await waitFor(() => expect(call).toHaveBeenCalledWith("mission.dismissParked", { phaseId: "p2" }));
