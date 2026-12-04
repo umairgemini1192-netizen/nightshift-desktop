@@ -28,14 +28,46 @@ HIT_TEST_BY_EDGE: dict[str, int] = {
 }
 
 
-def begin_native_resize(window: Any, edge: str) -> bool:
-    """Start the native resize loop from ``edge``. Returns False when it cannot start (no-op)."""
-    hit_test = HIT_TEST_BY_EDGE.get(edge)
-    if hit_test is None or window is None or sys.platform != "win32":
-        return False
+FORM_WINDOW_STATE_NORMAL = 0  # System.Windows.Forms.FormWindowState.Normal (Minimized = 1, Maximized = 2)
+
+
+def _native_form(window: Any) -> Any | None:
+    if window is None or sys.platform != "win32":
+        return None
     form = getattr(window, "native", None)
     if form is None or not hasattr(form, "BeginInvoke"):
+        return None
+    return form
+
+
+def resize_state(window: Any, *, maximized: bool = False) -> tuple[bool, str]:
+    """Whether edge resizing makes sense right now, and why not when it does not.
+
+    Off when there is no native Windows window (tests, other platforms), and while the window is
+    maximized, minimized or fullscreen: Windows would not resize it, so the strips must not catch clicks.
+    """
+    form = _native_form(window)
+    if form is None:
+        return False, "Resizing from the edges is only available in the Windows app."
+    if maximized or bool(getattr(window, "fullscreen", False)):
+        return False, "The window is maximized or fullscreen."
+    try:
+        state = int(form.WindowState)
+    except Exception:
+        state = FORM_WINDOW_STATE_NORMAL
+    if state != FORM_WINDOW_STATE_NORMAL:
+        return False, "The window is maximized or minimized."
+    return True, ""
+
+
+def begin_native_resize(window: Any, edge: str, *, maximized: bool = False) -> bool:
+    """Start the native resize loop from ``edge``. Returns False when it cannot start (no-op)."""
+    hit_test = HIT_TEST_BY_EDGE.get(edge)
+    if hit_test is None:
         return False
+    if not resize_state(window, maximized=maximized)[0]:
+        return False
+    form = _native_form(window)
     try:
         import ctypes
 

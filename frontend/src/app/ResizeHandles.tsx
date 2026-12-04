@@ -1,4 +1,4 @@
-import type { MouseEvent } from "react";
+import { type MouseEvent, useEffect, useState } from "react";
 import { useAppStore } from "./store";
 
 /** Window edges the native frameless window can be resized from. */
@@ -13,8 +13,11 @@ export type ResizeEdge =
   | "bottom-right";
 
 // The window is frameless, so Windows draws no resize border. These thin invisible strips sit on the
-// window edges and hand a left-button press to the native resize loop. Keyboard resizing stays with
-// the operating system (Win+arrow keys), so the strips are hidden from assistive technology.
+// window edges and hand a left-button press to the native resize loop. They exist only while resizing
+// can work: in the Windows app, with the window neither maximized, minimized nor fullscreen. Otherwise
+// nothing is drawn, so edge clicks and scrollbars at the screen edge are never intercepted.
+// Keyboard users can maximize, restore and snap the window with Win+arrow keys; resizing to an
+// arbitrary size is mouse-only, so the strips are hidden from assistive technology.
 const HANDLES: { edge: ResizeEdge; className: string }[] = [
   { edge: "top", className: "left-3 right-3 top-0 h-1.5 cursor-ns-resize" },
   { edge: "bottom", className: "bottom-0 left-3 right-3 h-1.5 cursor-ns-resize" },
@@ -28,6 +31,30 @@ const HANDLES: { edge: ResizeEdge; className: string }[] = [
 
 export function ResizeHandles() {
   const bridge = useAppStore((s) => s.bridge);
+  const [enabled, setEnabled] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const check = () => {
+      void bridge
+        .call<{ enabled?: boolean }>("window.resizeState")
+        .then((res) => {
+          if (active) setEnabled(Boolean(res?.enabled));
+        })
+        .catch(() => {
+          if (active) setEnabled(false);
+        });
+    };
+    check();
+    // Maximize, restore and fullscreen all change the web view's size, so re-check then.
+    window.addEventListener("resize", check);
+    return () => {
+      active = false;
+      window.removeEventListener("resize", check);
+    };
+  }, [bridge]);
+
+  if (!enabled) return null;
 
   const begin = (edge: ResizeEdge) => (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
