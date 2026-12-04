@@ -1,0 +1,254 @@
+// ds-allow-hardcode: test fixtures (fake commit SHAs and durations), not styling.
+import { render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { describe, expect, it, vi } from "vitest";
+import { useAppStore } from "../src/app/store";
+import { MockBridge } from "../src/bridge/mockBridge";
+import type { PipelineLedgerOverview, PipelineTaskItem } from "../src/bridge/types";
+import MissionControlPage from "../src/modules/mission-control/Page";
+import { LivePhaseCard } from "../src/modules/mission-control/LivePhaseCard";
+import {
+  buildLiveModel,
+  circleChecks,
+  formatDuration,
+  pickLiveTask,
+  typicalStageSeconds,
+} from "../src/modules/mission-control/liveModel";
+
+const STAGES = ["PLAN", "CODE", "REVIEW", "MERGE"] as const;
+
+function task(
+  id: string,
+  statuses: Array<"done" | "running" | "pending" | "failed" | "blocked">,
+  attempts: Array<[string, number]> = [],
+  extra: Partial<PipelineTaskItem> = {},
+): PipelineTaskItem {
+  return {
+    id,
+    phaseId: id,
+    title: `Task ${id}`,
+    branch: `feat/${id}`,
+    status: "running",
+    riskClass: "ui_cosmetic",
+    prNumber: null,
+    headSha: "",
+    contractSha256: "",
+    contributingProviders: [],
+    reviewerProvider: null,
+    maturity: "Implemented",
+    stages: STAGES.map((s, i) => ({ id: s, label: s.toLowerCase(), role: "r", executor: "AI", status: statuses[i] })),
+    evidence: [],
+    tokensEstimate: 0,
+    ciMinutesEstimate: 0,
+    costUsdEstimate: 0,
+    wallSeconds: 0,
+    attempts: attempts.map(([stage, wallSeconds], i) => ({
+      id: i,
+      stage,
+      role: "r",
+      engineId: `eng-${stage.toLowerCase()}`,
+      provider: "p",
+      outcome: "ok",
+      wallSeconds,
+      decisionReason: "",
+      outputRef: "",
+    })),
+    ...extra,
+  };
+}
+
+describe("live model", () => {
+  it("uses the median of past tasks per stage and skips the live task itself", () => {
+    const history = [
+      task("a", ["done", "done", "done", "done"], [["CODE", 100], ["CODE", 20], ["REVIEW", 60]]),
+      task("b", ["done", "done", "done", "done"], [["CODE", 300], ["REVIEW", 30]]),
+      task("c", ["done", "done", "done", "done"], [["CODE", 60]]),
+      task("live", ["done", "running", "pending", "pending"], [["CODE", 9999]]),
+    ];
+    expect(typicalStageSeconds(history, "live")).toEqual({ CODE: 120, REVIEW: 45 });
+  });
+
+  it("works out elapsed, time left and the current step for the running stage", () => {
+    const now = Date.parse("2026-12-05T03:00:00Z");
+    const live = task("live", ["done", "running", "pending", "pending"], [["PLAN", 40]], {
+      stageStartedAt: "2026-12-05T02:59:00Z",
+    });
+    const history = [task("old", ["done", "done", "done", "done"], [["CODE", 300], ["REVIEW", 120]])];
+    const model = buildLiveModel(live, history, now);
+    expect(model.currentIndex).toBe(2);
+    expect(model.doneCount).toBe(1);
+    expect(model.runningSeconds).toBe(60);
+    expect(model.steps[0].spentSeconds).toBe(40);
+    expect(model.steps[1]).toMatchObject({ spentSeconds: 60, remainingSeconds: 240, engine: "AI" });
+    // 240 left on CODE + 120 typical REVIEW; MERGE has no history so the total is a lower bound.
+    expect(model.timeLeftSeconds).toBe(360);
+    expect(model.timeLeftComplete).toBe(false);
+  });
+
+  it("reports no time left estimate until there is any history", () => {
+    const model = buildLiveModel(task("x", ["running", "pending", "pending", "pending"]), [], Date.now());
+    expect(model.timeLeftSeconds).toBeNull();
+    expect(model.currentIndex).toBe(1);
+  });
+
+  it("formats durations and picks the running task first", () => {
+    expect(formatDuration(45)).toBe("45s"); // ds-allow-hardcode: duration text, not a motion value
+    expect(formatDuration(245)).toBe("4m 05s"); // ds-allow-hardcode: duration text, not a motion value
+    expect(formatDuration(4320)).toBe("1h 12m");
+    expect(formatDuration(null)).toBe("--");
+    const parked = task("p", ["done", "failed", "pending", "pending"]);
+    const running = task("r", ["done", "running", "pending", "pending"]);
+    expect(pickLiveTask([parked, running])?.id).toBe("r");
+    expect(pickLiveTask([])).toBeNull();
+  });
+
+  it("keeps the newest CircleCI result per job", () => {
+    const t = task("c", ["done", "done", "running", "pending"], [], {
+      evidence: [
+        { id: 1, kind: "ci_check", source: "circleci:desktop-frontend", commitSha: "a", durationSeconds: 1, verified: false, rejectionReason: "red" },
+        { id: 2, kind: "screenshot", source: "playwright", commitSha: "a", durationSeconds: 1, verified: true, rejectionReason: "" },
+        { id: 3, kind: "ci_check", source: "circleci:desktop-frontend", commitSha: "b", durationSeconds: 1, verified: true, rejectionReason: "" },
+      ],
+    });
+    expect(circleChecks(t)).toEqual([{ job: "desktop-frontend", verified: true, reason: "" }]);
+  });
+
+  it("keeps a failed summary for its own attempt but drops it after a successful retry", () => {
+    const row = (id: number, source: string, verified: boolean, reason = "") => ({
+      id, kind: "ci_check", source, commitSha: "a", durationSeconds: 1, verified, rejectionReason: reason,
+    });
+    const failed = task("s", ["done", "done", "running", "pending"], [], {
+      evidence: [row(1, "circleci:desktop-backend", true), row(2, "circleci:summary", false, "missing_required_job")],
+    });
+    expect(circleChecks(failed)).toEqual([
+      { job: "desktop-backend", verified: true, reason: "" },
+      { job: "summary", verified: false, reason: "missing_required_job" },
+    ]);
+    const retried = task("s", ["done", "done", "running", "pending"], [], {
+      evidence: [
+        row(1, "circleci:desktop-backend", true),
+        row(2, "circleci:summary", false, "missing_required_job"),
+        row(3, "circleci:desktop-backend", true),
+        row(4, "circleci:desktop-frontend", true),
+      ],
+    });
+    expect(circleChecks(retried).every((c) => c.verified)).toBe(true);
+    expect(circleChecks(retried).map((c) => c.job)).toEqual(["desktop-backend", "desktop-frontend"]);
+  });
+
+  it("only counts CircleCI results for the task's current head", () => {
+    const evidence = [
+      { id: 1, kind: "ci_check", source: "circleci:desktop-frontend", commitSha: "abc1234", durationSeconds: 1, verified: true, rejectionReason: "" },
+    ];
+    // Head moved to a new commit: the old pass must not show as done.
+    const moved = task("h", ["done", "done", "running", "pending"], [], { headSha: "def5678901234567", evidence });
+    expect(circleChecks(moved)).toEqual([]);
+    // Same commit, long id on the task and short id in evidence.
+    const same = task("h", ["done", "done", "running", "pending"], [], { headSha: "abc1234567890abc", evidence });
+    expect(circleChecks(same)).toEqual([{ job: "desktop-frontend", verified: true, reason: "" }]);
+  });
+});
+
+describe("Live steps card with partial timing history", () => {
+  it("shows time left as a lower bound and no finish time", () => {
+    const live = task("p9", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: new Date(Date.now() - 10000).toISOString(),
+    });
+    const history = [task("old", ["done", "done", "done", "done"], [["CODE", 600]])];
+    render(<LivePhaseCard task={live} history={history} nowMs={Date.now()} />);
+    const left = screen.getByText("Time left").parentElement!;
+    expect(left).toHaveTextContent(/at least/);
+    expect(left).toHaveTextContent("some steps have no timing yet");
+    const doneBy = screen.getByText("Done by").parentElement!;
+    expect(doneBy).toHaveTextContent("--");
+    expect(doneBy).toHaveTextContent("shown once every step has timing");
+  });
+});
+
+describe("Mission Control live dashboard", () => {
+  it("shows live steps, the step ring, the council, delivery links, downloads and scores", async () => {
+    const bridge = new MockBridge("idle");
+    const original = bridge.call.bind(bridge);
+    const live = task("p18", ["done", "done", "running", "pending"], [["CODE", 290]], {
+      title: "Widget: live battery and KPIs",
+      prNumber: 41,
+      reviewerProvider: "openai",
+      stageStartedAt: new Date(Date.now() - 30000).toISOString(),
+      evidence: [
+        { id: 1, kind: "ci_check", source: "circleci:desktop-backend", commitSha: "a", durationSeconds: 1, verified: true, rejectionReason: "" },
+      ],
+    });
+    const overview: Partial<PipelineLedgerOverview> = {
+      summary: {
+        acceptedChanges30d: 14,
+        costPerAcceptedUsdEst: 0.14,
+        regressionRatePct: 3.2,
+        goldSavedTasks: 9,
+        freeOnlyMode: true,
+        monthlyBudget: { spentUsdEst: 0, capUsdEst: 0, monthLabel: "", isEstimate: true },
+        tonightBudget: {
+          freeOnlyMode: true, spentUsdEst: 0, capUsdEst: 0, invocations: 0, maxInvocations: 0,
+          wallHours: 0, maxHours: 0, displayLine: "", isEstimate: true,
+        },
+        isEstimate: true,
+      },
+      activeTasks: [live],
+      taskLedger: [task("old", ["done", "done", "done", "done"], [["REVIEW", 120], ["MERGE", 30]])],
+      releaseVerifications: [
+        { tag: "v1.2.0", repo: "owner/app", mergeSha: "abc", smokeStatus: "passed", smokeDetail: "" },
+      ],
+    };
+    vi.spyOn(bridge, "call").mockImplementation(((method: string, params?: unknown) => {
+      if (method === "pipeline_ledger.getOverview") return Promise.resolve(overview);
+      return original(method as never, params as never);
+    }) as typeof bridge.call);
+    useAppStore.setState({
+      bridge,
+      toasts: [],
+      snapshot: {
+        ...useAppStore.getState().snapshot,
+        activeProjectId: "proj",
+        projects: [{ id: "proj", name: "Proj", repo: "owner/app" }],
+      },
+    });
+    render(<MemoryRouter><MissionControlPage /></MemoryRouter>);
+
+    const ring = await screen.findByRole("progressbar", { name: "Phase steps" });
+    expect(ring).toHaveAttribute("aria-valuenow", "2");
+    expect(ring).toHaveAttribute("aria-valuetext", "Step 3 of 4: review");
+
+    const steps = screen.getAllByTestId("live-step");
+    expect(steps).toHaveLength(4);
+    expect(steps[1]).toHaveTextContent("Took 4m 50s"); // ds-allow-hardcode: duration text, not a motion value
+    expect(steps[2]).toHaveAttribute("aria-current", "step");
+    expect(steps[2]).toHaveTextContent(/so far, about .* left/);
+    expect(steps[3]).toHaveTextContent("Usually 30s"); // ds-allow-hardcode: duration text, not a motion value
+    // Every unfinished step has history, so a finish time is shown, labelled as an estimate.
+    const doneBy = screen.getByText("Done by").parentElement!;
+    expect(doneBy).toHaveTextContent(/about \d\d:\d\d/);
+    expect(doneBy).toHaveTextContent("estimate, local time");
+
+    expect(await screen.findAllByTestId("council-role")).toHaveLength(3);
+
+    const pr = screen.getByRole("link", { name: /Pull request: #41/ });
+    expect(pr).toHaveAttribute("href", "https://github.com/owner/app/pull/41");
+    expect(pr).toHaveAttribute("target", "_blank");
+    expect(screen.getByRole("link", { name: /CircleCI: 1 check passed/ })).toHaveAttribute(
+      "href",
+      "https://github.com/owner/app/pull/41/checks",
+    );
+    expect(screen.getAllByTestId("ci-check-chip")[0]).toHaveTextContent("desktop-backend");
+
+    const release = screen.getByTestId("latest-release");
+    expect(within(release).getByText("v1.2.0")).toBeInTheDocument();
+    expect(within(release).getByRole("link", { name: /Get the APK/ })).toHaveAttribute(
+      "href",
+      "https://github.com/owner/app/releases/tag/v1.2.0",
+    );
+    expect(screen.getByRole("link", { name: /Open the checks and artifacts/ })).toBeInTheDocument();
+
+    const scores = screen.getByTestId("scores-row");
+    expect(within(scores).getByText("14")).toBeInTheDocument();
+    expect(within(scores).getByText("3.2%")).toBeInTheDocument();
+  });
+});

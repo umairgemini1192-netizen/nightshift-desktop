@@ -980,7 +980,16 @@ class BridgeAPI:
 
         if method == "council.session":
             plan_id = str(payload.get("planId") or "")
+            project_id = str(payload.get("projectId") or "")
             runs = self._store.list_council_runs(plan_id=plan_id or None)
+            if project_id and not plan_id:
+                # Only councils for this project's plans; never show another project's goal and results.
+                plan_project: dict[str, str] = {}
+                for run in runs:
+                    pid = str(run["plan_id"])
+                    if pid not in plan_project:
+                        plan_project[pid] = str((self._store.get_plan(pid) or {}).get("project_id") or "")
+                runs = [r for r in runs if plan_project[str(r["plan_id"])] == project_id]
             if not runs:
                 return {"ok": True, "data": None}
             target_plan_id = plan_id or str(runs[-1]["plan_id"])
