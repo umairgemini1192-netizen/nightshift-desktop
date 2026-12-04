@@ -82,6 +82,7 @@ describe("Phase 8e governance UI handlers", () => {
       </MemoryRouter>,
     );
 
+    await user.click(screen.getByTestId("attention-indicator"));
     await user.click(screen.getByRole("button", { name: "Review & Approve" }));
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     expect(screen.getByText(/abc1234/i)).toBeInTheDocument();
@@ -115,6 +116,7 @@ describe("Phase 8e governance UI handlers", () => {
       </MemoryRouter>,
     );
 
+    await user.click(screen.getByTestId("attention-indicator"));
     await user.click(screen.getByRole("button", { name: "Roll back release" }));
     const dialog = screen.getByRole("alertdialog");
     expect(dialog).toBeInTheDocument();
@@ -146,6 +148,7 @@ describe("Phase 8e governance UI handlers", () => {
       </MemoryRouter>,
     );
 
+    await user.click(screen.getByTestId("attention-indicator"));
     await user.click(screen.getByRole("button", { name: "Configure smoke test" }));
     expect(await screen.findByText("Settings Route")).toBeInTheDocument();
   });
