@@ -93,6 +93,8 @@ export interface DeckPayload {
   needs_you: NeedAttentionItem[];
   /** Every attention item, including ones beyond the few listed in needs_you. */
   needs_you_total?: number;
+  /** The full list behind needs_you_total, so hidden warnings can still be opened. */
+  needs_you_all?: NeedAttentionItem[];
   done_tonight: DoneTonightItem[];
   skipped?: UpcomingPhaseItem[];
   progress?: { done: number; total: number };

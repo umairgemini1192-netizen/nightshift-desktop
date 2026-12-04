@@ -127,6 +127,7 @@ export default function MissionControlPage() {
   const [pauseBusy, setPauseBusy] = useState(false);
   // Warnings stay folded behind a header indicator so the orchestrator stays the main view.
   const [attentionOpen, setAttentionOpen] = useState(false);
+  const [attentionShowAll, setAttentionShowAll] = useState(false);
   // Owner overrides for which Active Pipeline rows are open (default: only running ones).
   const [pipelineOpen, setPipelineOpen] = useState<Record<string, boolean>>({});
   const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
@@ -695,6 +696,9 @@ export default function MissionControlPage() {
   // The pill shows the true total; the panel lists the first three (BLUEPRINT 5e) and says how many more exist.
   const shownAttention = Math.min(deck?.needs_you?.length ?? 0, 3);
   const attentionCount = Math.max(deck?.needs_you_total ?? 0, shownAttention);
+  // Every warning, so the hidden ones can be opened from the panel (older backends only send the first three).
+  const allAttention = deck?.needs_you_all ?? deck?.needs_you ?? [];
+  const canShowAllAttention = allAttention.length > shownAttention;
 
   return (
     <div className="flex flex-col gap-5">
@@ -861,7 +865,7 @@ export default function MissionControlPage() {
           className="border-status-danger/40"
         >
           <div className="flex flex-col gap-3">
-            {(deck?.needs_you ?? []).slice(0, 3).map((item, idx) => (
+            {(attentionShowAll ? allAttention : (deck?.needs_you ?? []).slice(0, 3)).map((item, idx) => (
               <NeedsAttentionRow
                 key={item.phase_id ?? idx}
                 item={item}
@@ -870,9 +874,28 @@ export default function MissionControlPage() {
               />
             ))}
             {attentionCount > shownAttention && (
-              <p data-testid="attention-more" className="text-xs text-text-secondary">
-                {attentionCount - shownAttention} more not shown here. Clear or dismiss the ones above to see the rest.
-              </p>
+              <div data-testid="attention-more" className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
+                {attentionShowAll ? (
+                  <span>Showing all {allAttention.length} warnings.</span>
+                ) : (
+                  <span>
+                    {attentionCount - shownAttention} more not shown here.
+                    {canShowAllAttention ? "" : " Clear or dismiss the ones above to see the rest."}
+                  </span>
+                )}
+                {canShowAllAttention && (
+                  <button
+                    type="button"
+                    data-testid="attention-show-all"
+                    aria-expanded={attentionShowAll}
+                    aria-controls="needs-attention-panel"
+                    onClick={() => setAttentionShowAll((v) => !v)}
+                    className="font-medium text-accent-primary underline rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+                  >
+                    {attentionShowAll ? "Show fewer" : `Show all ${allAttention.length}`}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </GlassCard>

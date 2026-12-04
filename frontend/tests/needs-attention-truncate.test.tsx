@@ -81,6 +81,40 @@ describe("Needs your attention folded behind the header indicator", () => {
     await user.click(indicator);
     expect(screen.getByTestId("attention-more")).toHaveTextContent("6 more not shown here");
   });
+
+  it("opens every hidden warning, including ones that cannot be dismissed", async () => {
+    const user = userEvent.setup();
+    seed("Short and sweet.");
+    const snap = useAppStore.getState().snapshot;
+    const all = Array.from({ length: 5 }, (_, i) => ({
+      phase_id: `w${i + 1}`,
+      project_id: "proj-x",
+      headline: `Warning number ${i + 1}`,
+      detail: "Needs a decision.",
+      action: "Open runs",
+      action_kind: "open_runs" as const,
+    }));
+    useAppStore.setState({
+      snapshot: { ...snap, deck: { ...snap.deck!, needs_you: all.slice(0, 3), needs_you_total: 5, needs_you_all: all } },
+    });
+    renderPage();
+    await user.click(screen.getByTestId("attention-indicator"));
+    expect(screen.getAllByTestId("needs-attention-detail")).toHaveLength(3);
+    expect(screen.queryByText("Warning number 5")).toBeNull();
+    expect(screen.getByTestId("attention-more")).toHaveTextContent("2 more not shown here");
+
+    const showAll = screen.getByTestId("attention-show-all");
+    expect(showAll).toHaveTextContent("Show all 5");
+    expect(showAll).toHaveAttribute("aria-expanded", "false");
+    await user.click(showAll);
+    expect(screen.getAllByTestId("needs-attention-detail")).toHaveLength(5);
+    expect(screen.getByText("Warning number 4")).toBeInTheDocument();
+    expect(screen.getByText("Warning number 5")).toBeInTheDocument();
+    expect(screen.getByTestId("attention-show-all")).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(screen.getByRole("button", { name: "Show fewer" }));
+    expect(screen.getAllByTestId("needs-attention-detail")).toHaveLength(3);
+  });
 });
 
 describe("Needs your attention long detail", () => {
