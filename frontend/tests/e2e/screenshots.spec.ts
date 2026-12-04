@@ -699,3 +699,18 @@ test("mission control pause and resume screenshots", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Pause now" })).toBeVisible();
   await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "mission-control-resumed.png"), fullPage: true });
 });
+
+test("plan builder run status and details screenshots", async ({ page }) => {
+  await page.goto("/plan-builder?scenario=running", { waitUntil: "networkidle" });
+  const status = page.getByTestId("run-in-progress");
+  await expect(status).toContainText("Run in progress");
+  await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "plan-builder-run-in-progress.png"), fullPage: true });
+  await status.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(status).toContainText("Run paused");
+  await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "plan-builder-run-paused.png"), fullPage: true });
+  await page.getByTestId("phase-details").locator("summary").click();
+  await expect(page.getByLabel("Git branch")).toBeVisible();
+  await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "plan-builder-details-open.png"), fullPage: true });
+  const violations = (await new AxeBuilder({ page }).analyze()).violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+  expect(violations).toEqual([]);
+});
