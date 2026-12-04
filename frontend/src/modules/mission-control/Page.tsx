@@ -65,7 +65,7 @@ function NeedsAttentionRow({
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
   const long = detail.length > DETAIL_PREVIEW_CHARS;
-  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}â€¦` : detail;
+  const shown = long && !open ? `${detail.slice(0, DETAIL_PREVIEW_CHARS).trimEnd()}Ã¢â‚¬Â¦` : detail;
   return (
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3">
       <div className="min-w-0">
@@ -127,6 +127,8 @@ export default function MissionControlPage() {
   const [pauseBusy, setPauseBusy] = useState(false);
   // Warnings stay folded behind a header indicator so the orchestrator stays the main view.
   const [attentionOpen, setAttentionOpen] = useState(false);
+  // Owner overrides for which Active Pipeline rows are open (default: only running ones).
+  const [pipelineOpen, setPipelineOpen] = useState<Record<string, boolean>>({});
   const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
@@ -1152,12 +1154,33 @@ export default function MissionControlPage() {
           <div className="flex flex-col gap-5">
             {pipelineTasks.map((task) => {
               const current = task.stages.find((stage) => stage.status === "running");
-              return <div key={task.id} className="flex flex-col gap-3">
-                <p className="font-semibold text-text-primary">{task.title}</p>
-                <ProgressBar label={`9-stage pipeline for ${task.id}`} segments={task.stages.map((stage) => ({ id: stage.id, label: `${stage.label} (${stage.executor})`, status: stage.status }))} />
-                <p className="text-sm text-text-secondary">Current stage: {current?.label ?? task.status}{current && elapsed(task.stageStartedAt) ? ` - elapsed ${elapsed(task.stageStartedAt)}` : ""}</p>
-                <p className="text-sm text-text-secondary">Contributing providers: {task.contributingProviders.join(", ") || "None yet"} - Independent reviewer: {task.reviewerProvider ?? "Pending"}</p>
-                <p className="text-sm text-text-secondary">Cost: ~${task.costUsdEstimate.toFixed(2)} (estimate) - Contract ID: {task.contractSha256 || "Not available"}</p>
+              // Only a task with a running stage is open by default; the rest fold to one line.
+              const isOpen = pipelineOpen[task.id] ?? Boolean(current);
+              const done = task.stages.filter((stage) => stage.status === "done").length;
+              return <div key={task.id} data-testid="pipeline-task" className="flex flex-col gap-3">
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => setPipelineOpen((prev) => ({ ...prev, [task.id]: !isOpen }))}
+                  className="flex w-full items-center justify-between gap-3 rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+                >
+                  <span className="min-w-0 truncate font-semibold text-text-primary">{task.title}</span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    {!isOpen && (
+                      <span className="font-mono text-xs text-text-muted ns-tabular">{done}/{task.stages.length}</span>
+                    )}
+                    <Badge tone={current ? "info" : task.status === "parked" ? "danger" : "neutral"}>
+                      {current ? "Running" : task.status}
+                    </Badge>
+                    <Icon name={isOpen ? "ChevronUp" : "ChevronDown"} size={16} className="text-text-muted" />
+                  </span>
+                </button>
+                {isOpen && <>
+                  <ProgressBar label={`9-stage pipeline for ${task.id}`} segments={task.stages.map((stage) => ({ id: stage.id, label: `${stage.label} (${stage.executor})`, status: stage.status }))} />
+                  <p className="text-sm text-text-secondary">Current stage: {current?.label ?? task.status}{current && elapsed(task.stageStartedAt) ? ` - elapsed ${elapsed(task.stageStartedAt)}` : ""}</p>
+                  <p className="text-sm text-text-secondary">Contributing providers: {task.contributingProviders.join(", ") || "None yet"} - Independent reviewer: {task.reviewerProvider ?? "Pending"}</p>
+                  <p className="text-sm text-text-secondary">Cost: ~${task.costUsdEstimate.toFixed(2)} (estimate) - Contract ID: {task.contractSha256 || "Not available"}</p>
+                </>}
               </div>;
             })}
           </div>
