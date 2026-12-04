@@ -83,13 +83,47 @@ def test_resize_state_follows_platform_and_window_state(monkeypatch) -> None:
     assert wr.resize_state(_FakeWindow(state=2))[0] is False  # maximized
     assert wr.resize_state(_FakeWindow(state=1))[0] is False  # minimized
     assert wr.resize_state(_FakeWindow(fullscreen=True))[0] is False
-    assert wr.resize_state(_FakeWindow(), maximized=True)[0] is False  # maximized from the title bar
+    # Native state is the authority: maximized from the title bar, then restored by Windows (Win+Down or the
+    # tray's Open) leaves the app's cached flag stale, but the window is Normal, so resizing is back on.
+    assert wr.resize_state(_FakeWindow(state=0), maximized=True) == (True, "")
+    assert wr.resize_state(_FakeWindow(state=2), maximized=False)[0] is False
+
+
+def test_resize_state_falls_back_to_the_cached_flag_when_native_state_is_unreadable(monkeypatch) -> None:
+    import nightshift.window_resize as wr
+
+    monkeypatch.setattr(wr.sys, "platform", "win32")
+    window = _FakeWindow()
+    del window.native.WindowState
+    assert wr.resize_state(window, maximized=True)[0] is False
+    assert wr.resize_state(window, maximized=False) == (True, "")
+
+
+def test_resize_state_reads_enum_names(monkeypatch) -> None:
+    import nightshift.window_resize as wr
+
+    class Enumish:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def __int__(self) -> int:
+            raise TypeError("not an int")
+
+        def __str__(self) -> str:
+            return f"System.Windows.Forms.FormWindowState.{self.name}"
+
+    monkeypatch.setattr(wr.sys, "platform", "win32")
+    window = _FakeWindow()
+    window.native.WindowState = Enumish("Maximized")
+    assert wr.resize_state(window)[0] is False
+    window.native.WindowState = Enumish("Normal")
+    assert wr.resize_state(window)[0] is True
 
 
 def test_begin_resize_does_nothing_while_maximized_or_fullscreen(monkeypatch) -> None:
     import nightshift.window_resize as wr
 
     monkeypatch.setattr(wr.sys, "platform", "win32")
-    for window, maximized in ((_FakeWindow(state=2), False), (_FakeWindow(fullscreen=True), False), (_FakeWindow(), True)):
-        assert wr.begin_native_resize(window, "bottom-right", maximized=maximized) is False
+    for window in (_FakeWindow(state=2), _FakeWindow(state=1), _FakeWindow(fullscreen=True)):
+        assert wr.begin_native_resize(window, "bottom-right") is False
         assert window.native.invoked == []

@@ -35,6 +35,21 @@ describe("Frameless window resize handles", () => {
     expect(call).not.toHaveBeenCalledWith("window.beginResize", expect.anything());
   });
 
+  it("sizes every handle with spacing tokens the theme defines, so no strip has a zero hit area", async () => {
+    bridgeWithState(() => ({ enabled: true }));
+    render(<ResizeHandles />);
+    const strips = await screen.findByTestId("resize-handles");
+    const theme = await import("../src/design/tailwind.theme.json");
+    const spacing = new Set(Object.keys(theme.spacing));
+    for (const handle of Array.from(strips.querySelectorAll("[data-edge]"))) {
+      const sizes = handle.className.split(/\s+/).filter((c) => /^(h|w|top|bottom|left|right)-/.test(c));
+      expect(sizes.length).toBeGreaterThan(0);
+      for (const cls of sizes) {
+        expect(spacing.has(cls.slice(cls.indexOf("-") + 1))).toBe(true);
+      }
+    }
+  });
+
   it("draws no strips when resizing cannot work (maximized, fullscreen or not the Windows app)", async () => {
     const call = bridgeWithState(() => ({ enabled: false, reason: "The window is maximized or fullscreen." }));
     render(<ResizeHandles />);

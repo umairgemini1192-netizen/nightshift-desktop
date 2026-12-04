@@ -19,10 +19,10 @@ export type ResizeEdge =
 // Keyboard users can maximize, restore and snap the window with Win+arrow keys; resizing to an
 // arbitrary size is mouse-only, so the strips are hidden from assistive technology.
 const HANDLES: { edge: ResizeEdge; className: string }[] = [
-  { edge: "top", className: "left-3 right-3 top-0 h-1.5 cursor-ns-resize" },
-  { edge: "bottom", className: "bottom-0 left-3 right-3 h-1.5 cursor-ns-resize" },
-  { edge: "left", className: "bottom-3 left-0 top-3 w-1.5 cursor-ew-resize" },
-  { edge: "right", className: "bottom-3 right-0 top-3 w-1.5 cursor-ew-resize" },
+  { edge: "top", className: "left-3 right-3 top-0 h-2 cursor-ns-resize" },
+  { edge: "bottom", className: "bottom-0 left-3 right-3 h-2 cursor-ns-resize" },
+  { edge: "left", className: "bottom-3 left-0 top-3 w-2 cursor-ew-resize" },
+  { edge: "right", className: "bottom-3 right-0 top-3 w-2 cursor-ew-resize" },
   { edge: "top-left", className: "left-0 top-0 h-3 w-3 cursor-nwse-resize" },
   { edge: "top-right", className: "right-0 top-0 h-3 w-3 cursor-nesw-resize" },
   { edge: "bottom-left", className: "bottom-0 left-0 h-3 w-3 cursor-nesw-resize" },

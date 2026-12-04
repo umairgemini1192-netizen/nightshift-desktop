@@ -49,15 +49,29 @@ def resize_state(window: Any, *, maximized: bool = False) -> tuple[bool, str]:
     form = _native_form(window)
     if form is None:
         return False, "Resizing from the edges is only available in the Windows app."
-    if maximized or bool(getattr(window, "fullscreen", False)):
-        return False, "The window is maximized or fullscreen."
-    try:
-        state = int(form.WindowState)
-    except Exception:
-        state = FORM_WINDOW_STATE_NORMAL
+    if bool(getattr(window, "fullscreen", False)):
+        return False, "The window is fullscreen."
+    state = _window_state(form)
+    if state is None:
+        # The native state cannot be read: fall back to what the app last did with the window.
+        return (False, "The window is maximized.") if maximized else (True, "")
+    # The native state is the authority. A cached "maximized" flag can be stale after Windows restores the
+    # window itself (Win+Down, the tray's Open action), so it is not consulted here.
     if state != FORM_WINDOW_STATE_NORMAL:
         return False, "The window is maximized or minimized."
     return True, ""
+
+
+def _window_state(form: Any) -> int | None:
+    raw = getattr(form, "WindowState", None)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except Exception:
+        pass
+    names = {"Normal": 0, "Minimized": 1, "Maximized": 2}
+    return names.get(str(raw).rsplit(".", 1)[-1])
 
 
 def begin_native_resize(window: Any, edge: str, *, maximized: bool = False) -> bool:
