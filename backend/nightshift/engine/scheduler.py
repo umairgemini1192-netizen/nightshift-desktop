@@ -278,16 +278,19 @@ class Scheduler:
                     resolved_risk = str(task_row.get("risk_class") or "business_logic")
             resolved_risk = resolved_risk or "business_logic"
             effective_excluded = set(excluded)
+            # An unavailable catalogue row (disabled, over its cap, cooling down) excludes only that row.
+            # The whole runner is excluded only when the runner itself is unavailable, so one disabled
+            # model never blocks a sibling model of the same runner that the owner left enabled.
+            checked_runners: set[str] = set()
             for eng_row in self.store.list_engines():
                 e_id = str(eng_row.get("id") or "")
                 e_runner = str(eng_row.get("runner") or "")
                 e_model = str(eng_row.get("model") or "")
-                if (e_id and not self.is_engine_available(e_id, e_model)) or (
-                    e_runner and not self.is_engine_available(e_runner, e_model)
-                ):
-                    if e_id:
-                        effective_excluded.add(e_id)
-                    if e_runner:
+                if e_id and not self.is_engine_available(e_id, e_model):
+                    effective_excluded.add(e_id)
+                if e_runner and e_runner not in checked_runners:
+                    checked_runners.add(e_runner)
+                    if not self.is_engine_available(e_runner):
                         effective_excluded.add(e_runner)
             owner_override = (
                 preferred_engine if has_explicit_assignment and preferred_engine not in effective_excluded else None
