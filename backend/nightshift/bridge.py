@@ -29,6 +29,7 @@ from nightshift.engine.planner import (
     export_queue_json,
     import_queue_json,
     validate_plan,
+    drop_retired,
     validate_plan_dag,
 )
 from nightshift.engine.router import Router, test_engine_cli_version
@@ -287,6 +288,31 @@ class BridgeAPI:
             effort=assignment.get("effort") or "medium",
         )
 
+    def _running_now(self, viewed_project_id: str | None, deck: dict[str, Any]) -> dict[str, Any] | None:
+        """Describe the live run (project, phase, step, start time) even when another project is selected."""
+        activity = getattr(self._engine, "current_activity", None) if self._engine else None
+        if not activity:
+            return None
+        run_project_id = str(activity.get("project_id") or "")
+        project = self._store.get_project(run_project_id) if run_project_id else None
+        project_name = str((project or {}).get("name") or run_project_id or "Unknown project")
+        info = {
+            "projectId": run_project_id or None,
+            "projectName": project_name,
+            "phaseId": activity.get("phase_id"),
+            "phaseTitle": activity.get("phase_title"),
+            "step": activity.get("label"),
+            "stepStartedAt": activity.get("since"),
+            "runStartedAt": activity.get("run_started_at"),
+            "isViewedProject": (not viewed_project_id) or run_project_id == viewed_project_id,
+        }
+        if info["isViewedProject"]:
+            now = deck.setdefault("now", {})
+            if info["phaseTitle"]:
+                now["phase"] = info["phaseTitle"]
+            now["step"] = f"{info['phaseTitle']}: {info['step']}" if info["phaseTitle"] else info["step"]
+        return info
+
     def _get_router(self) -> Router:
         if self._router is None:
             self._router = Router(
@@ -524,6 +550,7 @@ class BridgeAPI:
                 project_id = projects[0]["id"] if projects else "nightshift-desktop"
             deck = generate_deck_data(self._store, project_id=project_id)
             is_running = bool(self._engine and getattr(self._engine, "is_running", False))
+            running_now = self._running_now(project_id, deck)
             stop_armed = bool(getattr(self._engine, "stop_requested", self._stop_armed))
             pause_reason = getattr(self._engine, "pause_reason", None)
             if not is_running and not pause_reason:
@@ -543,6 +570,7 @@ class BridgeAPI:
                     "pauseReason": pause_reason,
                     "stopArmed": stop_armed,
                     "deck": deck,
+                    "runningNow": running_now,
                 },
             }
 
@@ -564,6 +592,10 @@ class BridgeAPI:
                     phases = [PhaseDefinition.from_dict(p) for p in payload.get("phases", self._store.list_phases(plan["id"]))]
                     if not phases:
                         return {"ok": False, "error": "Add a phase to the plan before starting."}
+                    retired_ids = {str(p["id"]) for p in self._store.list_phases(plan["id"]) if p.get("retired_at")}
+                    phases = drop_retired(phases, retired_ids)
+                    if not phases:
+                        return {"ok": False, "error": "Every phase in this plan is retired. Restore a phase or add a new one before starting."}
                     validate_plan_dag(phases)
                     config = ProjectConfig.from_dict(project)
                 except (ValueError, TypeError, KeyError) as exc:
@@ -673,9 +705,17 @@ class BridgeAPI:
                 self._store.create_project(project_id, project_id, "owner/repo", ".", artifact_glob="*.apk")
             self._store.create_plan(plan_id, project_id, title, goal)
             incoming_ids = {str(p["id"]) for p in phases_data}
+            retired_instead: list[str] = []
             for old_ph in self._store.list_phases(plan_id):
-                if str(old_ph["id"]) not in incoming_ids:
-                    self._store.delete_phase(str(old_ph["id"]))
+                old_id = str(old_ph["id"])
+                if old_id in incoming_ids or old_ph.get("retired_at"):
+                    continue
+                if self._store.phase_has_history(old_id):
+                    # Recorded work is append-only: hide the phase instead of deleting its history.
+                    self._store.retire_phase(old_id)
+                    retired_instead.append(old_id)
+                else:
+                    self._store.delete_phase(old_id)
             for idx, p in enumerate(phases_data):
                 raw_deps = p.get("depends_on") or []
                 deps_json = json.dumps(raw_deps) if isinstance(raw_deps, list) else str(raw_deps)
@@ -699,7 +739,30 @@ class BridgeAPI:
                     require_codex_review=bool(p.get("require_codex_review", True)),
                 )
                 self._upsert_planned_engine(str(p["id"]), p.get("implementer"))
-            return {"ok": True, "data": {"saved": True, "planId": plan_id, "projectId": project_id}}
+            return {"ok": True, "data": {"saved": True, "planId": plan_id, "projectId": project_id,
+                                         "retiredInstead": retired_instead}}
+
+        if method in ("plan.retirePhase", "plan.restorePhase"):
+            phase_id = str(payload.get("phaseId") or "")
+            phase = self._store.get_phase(phase_id) if phase_id else None
+            if not phase:
+                return {"ok": False, "error": "That phase was not found."}
+            if method == "plan.restorePhase":
+                self._store.unretire_phase(phase_id)
+                return {"ok": True, "data": {"phaseId": phase_id, "retired": False}}
+            from nightshift.engine.phone_deck import ACTIVE_STATUSES
+            if phase.get("status") in ACTIVE_STATUSES:
+                return {"ok": False, "error": "This phase is running right now. Stop the run before retiring it."}
+            self._store.retire_phase(phase_id)
+            self._events.emit(Event(kind="phase.retired", plain_text=f"Retired phase {phase.get('title') or phase_id}. History is kept and Start run will skip it.", phase_id=phase_id, level="info"))
+            return {"ok": True, "data": {"phaseId": phase_id, "retired": True}}
+
+        if method == "mission.dismissParked":
+            phase_id = str(payload.get("phaseId") or "")
+            if not phase_id or not self._store.get_parked(phase_id):
+                return {"ok": False, "error": "That warning is no longer there."}
+            self._store.dismiss_parked(phase_id)
+            return {"ok": True, "data": {"phaseId": phase_id, "dismissed": True}}
 
         if method == "plan.validate":
             raw_phases = payload.get("phases")
@@ -1651,8 +1714,9 @@ class BridgeAPI:
 
             deck = generate_deck_data(self._store, project_id=active_project_id or "nightshift-desktop")
             is_running = bool(self._engine and getattr(self._engine, "is_running", False))
+            running_now = self._running_now(active_project_id, deck)
             stop_armed = bool(getattr(self._engine, "stop_requested", self._stop_armed))
-            parked = self._store.list_parked(project_id=active_project_id) if active_project_id else []
+            parked = self._store.list_parked(project_id=active_project_id, visible_only=True) if active_project_id else []
 
             pause_reason = getattr(self._engine, "pause_reason", None)
             if not is_running and not pause_reason and active_project_id:
@@ -1698,6 +1762,7 @@ class BridgeAPI:
                     "etaEstimate": deck.get("now", {}).get("eta"),
                     "moduleBadges": badges,
                     "deck": deck,
+                    "runningNow": running_now,
                     "stopArmed": stop_armed,
                     "logins": {name: asdict(result) for name, result in checks.items()},
                 },

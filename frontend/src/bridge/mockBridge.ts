@@ -598,7 +598,22 @@ export class MockBridge implements Bridge {
 
       case "plan.save":
       case "plan.setImplementer":
-        return { ok: true, saved: true } as T;
+        return { ok: true, saved: true, retiredInstead: [] } as T;
+
+      case "plan.retirePhase":
+        return { phaseId: String(args?.phaseId ?? ""), retired: true } as T;
+
+      case "plan.restorePhase":
+        return { phaseId: String(args?.phaseId ?? ""), retired: false } as T;
+
+      case "mission.dismissParked": {
+        const phaseId = String(args?.phaseId ?? "");
+        const deck = this.snapshot.deck;
+        if (deck) {
+          deck.needs_you = deck.needs_you.filter((item) => item.phase_id !== phaseId);
+        }
+        return { phaseId, dismissed: true } as T;
+      }
 
       case "plan.importQueue": {
         const importedProject = {

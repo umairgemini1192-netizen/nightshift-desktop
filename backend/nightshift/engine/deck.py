@@ -32,7 +32,7 @@ def generate_deck_data(
     proj_name = proj.get("name", project_id) if proj else project_id
 
     # 1. Inspect parked phases, blocked pipeline tasks, and failed release smoke tests for 'needs_you'
-    parked = store.list_parked(project_id=project_id)
+    parked = store.list_parked(project_id=project_id, visible_only=True)
     needs_you: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     proj_repo = str(proj.get("repo") or "").strip() if proj else ""
@@ -171,6 +171,8 @@ def generate_deck_data(
             "phase_id": pid,
             "headline": f"Phase {p['phase_id']} is parked",
             "detail": str(p.get("reason", "Needs attention")),
+            "parked_at": p.get("parked_at"),
+            "dismissable": True,
             "action": str(p.get("next_step", "Inspect logs and resume")),
             "action_kind": "open_runs",
         })

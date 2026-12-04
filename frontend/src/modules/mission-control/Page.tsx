@@ -44,7 +44,24 @@ const DETAIL_PREVIEW_CHARS = 280;
 
 /** One "Needs your attention" row. Long detail text (for example a whole diff-guard report) is cut to a
  * short preview with a Show more / Show less control, so it cannot push the rest of the page away. */
-function NeedsAttentionRow({ item, onAction }: { item: NeedAttentionItem; onAction: () => void }) {
+function ageLabel(iso?: string | null): string | null {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return null;
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000));
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.floor(hours / 24)} days ago`;
+}
+
+function NeedsAttentionRow({
+  item,
+  onAction,
+  onDismiss,
+}: {
+  item: NeedAttentionItem;
+  onAction: () => void;
+  onDismiss?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
   const long = detail.length > DETAIL_PREVIEW_CHARS;
@@ -53,6 +70,11 @@ function NeedsAttentionRow({ item, onAction }: { item: NeedAttentionItem; onActi
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-raised p-3">
       <div className="min-w-0">
         <p className="text-sm font-semibold text-status-danger">{item.headline}</p>
+        {ageLabel(item.parked_at) && (
+          <p className="mt-0.5 text-xs text-text-muted" data-testid="needs-attention-age">
+            Parked {ageLabel(item.parked_at)}
+          </p>
+        )}
         <p
           className={`mt-0.5 text-xs text-text-secondary whitespace-pre-wrap break-words ${open ? "max-h-72 overflow-y-auto" : ""}`}
           data-testid="needs-attention-detail"
@@ -70,9 +92,16 @@ function NeedsAttentionRow({ item, onAction }: { item: NeedAttentionItem; onActi
           </button>
         )}
       </div>
-      <Button size="sm" variant="secondary" onClick={onAction}>
-        {item.action}
-      </Button>
+      <div className="flex shrink-0 items-center gap-2">
+        {item.dismissable && onDismiss && (
+          <Button size="sm" variant="ghost" icon="X" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        )}
+        <Button size="sm" variant="secondary" onClick={onAction}>
+          {item.action}
+        </Button>
+      </div>
     </div>
   );
 }
@@ -313,6 +342,21 @@ export default function MissionControlPage() {
   };
 
   // Handle Needs Attention governance & navigation actions (Phase 8e)
+  const handleDismissWarning = async (item: NeedAttentionItem) => {
+    if (!item.phase_id) return;
+    try {
+      await bridge.call("mission.dismissParked", { phaseId: item.phase_id });
+      await refreshSnapshot();
+      pushToast({
+        title: "Warning dismissed",
+        description: "Hidden from this list. The phase and its history are kept, and it comes back if the phase parks again.",
+        tone: "info",
+      });
+    } catch (err) {
+      pushToast({ title: "Could not dismiss the warning", description: String(err), tone: "danger" });
+    }
+  };
+
   const handleNeedsAttentionAction = (item: NeedAttentionItem) => {
     const kind = item.action_kind;
     const actionLower = item.action.toLowerCase();
@@ -724,6 +768,61 @@ export default function MissionControlPage() {
         </div>
       </section>
 
+      {/* 1b. Now running: which project, phase and step the engine is really on */}
+      {snapshot.runningNow && (
+        <GlassCard
+          title="Now running"
+          icon="Activity"
+          variant="raised"
+          live
+          className={snapshot.runningNow.isViewedProject ? "" : "border-status-warning/50"}
+        >
+          <div data-testid="now-running" className="flex flex-col gap-3">
+            <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-text-muted">Project</dt>
+                <dd className="mt-1 text-sm font-semibold text-text-primary">{snapshot.runningNow.projectName}</dd>
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-text-muted">Phase</dt>
+                <dd className="mt-1 text-sm font-semibold text-text-primary">
+                  {snapshot.runningNow.phaseTitle ?? "Choosing the next phase"}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-text-muted">Doing now</dt>
+                <dd className="mt-1 text-sm text-text-primary">{snapshot.runningNow.step}</dd>
+                {elapsed(snapshot.runningNow.stepStartedAt) && (
+                  <dd className="text-xs text-text-secondary">For {elapsed(snapshot.runningNow.stepStartedAt)}</dd>
+                )}
+              </div>
+              <div>
+                <dt className="text-xs uppercase tracking-wider text-text-muted">Run time</dt>
+                <dd className="mt-1 font-mono text-sm text-text-primary ns-tabular">
+                  {elapsed(snapshot.runningNow.runStartedAt) ?? "Just started"}
+                </dd>
+              </div>
+            </dl>
+            {!snapshot.runningNow.isViewedProject && (
+              <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-warning/40 bg-status-warning/10 p-3">
+                <p className="text-xs text-text-primary">
+                  This run is on <strong>{snapshot.runningNow.projectName}</strong>, which is not the project selected at the top. Everything below shows the selected project.
+                </p>
+                {snapshot.runningNow.projectId && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void useAppStore.getState().selectProject(snapshot.runningNow!.projectId!)}
+                  >
+                    Switch to {snapshot.runningNow.projectName}
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        </GlassCard>
+      )}
+
       {/* 2. Needs Attention Card (max 3 items, BLUEPRINT 5e) */}
       {deck?.needs_you && deck.needs_you.length > 0 && (
         <GlassCard
@@ -734,7 +833,12 @@ export default function MissionControlPage() {
         >
           <div className="flex flex-col gap-3">
             {deck.needs_you.slice(0, 3).map((item, idx) => (
-              <NeedsAttentionRow key={idx} item={item} onAction={() => handleNeedsAttentionAction(item)} />
+              <NeedsAttentionRow
+                key={item.phase_id ?? idx}
+                item={item}
+                onAction={() => handleNeedsAttentionAction(item)}
+                onDismiss={() => void handleDismissWarning(item)}
+              />
             ))}
           </div>
         </GlassCard>
@@ -797,7 +901,7 @@ export default function MissionControlPage() {
                 <p className="text-xs uppercase tracking-wider text-text-muted">Now doing</p>
                 <div className="mt-1 flex flex-wrap items-center gap-2">
                   <p className="text-sm font-semibold text-text-primary">
-                    {deck?.now?.step ?? "Waiting for next phase trigger"}
+                    {deck?.now?.step ?? (snapshot.runState === "running" ? "Working, see Now running above" : "Nothing is running right now")}
                   </p>
                   {deck?.now?.risk_class && (
                     <Badge
@@ -826,7 +930,7 @@ export default function MissionControlPage() {
               <div>
                 <p className="text-xs uppercase tracking-wider text-text-muted">Working AI</p>
                 <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {deck?.now?.engine ?? snapshot.activeEngineLabel ?? "Router assigning"}
+                  {deck?.now?.engine ?? snapshot.activeEngineLabel ?? (snapshot.runState === "running" ? "No AI engine at this step" : "None active")}
                 </p>
                 {deck?.now?.why && (
                   <p className="mt-0.5 text-xs text-text-muted leading-tight">

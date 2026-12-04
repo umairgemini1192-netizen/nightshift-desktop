@@ -130,6 +130,16 @@ export const SCENARIO_FIXTURES = {
       "plan-builder": { label: "2 / 5", tone: "info" },
       "engines-quota": { label: "4 ready", tone: "success" },
     },
+    runningNow: {
+      projectId: "nightshift-desktop",
+      projectName: "Night-Shift Desktop",
+      phaseId: "p3",
+      phaseTitle: "Phase 3: Core shell and design tokens",
+      step: "Waiting for CI checks to finish",
+      stepStartedAt: new Date(Date.now() - 125000).toISOString(),
+      runStartedAt: new Date(Date.now() - 1800000).toISOString(),
+      isViewedProject: true,
+    },
     stopArmed: false,
     logins: structuredClone(DEFAULT_READY_LOGINS),
     deck: {
@@ -239,6 +249,8 @@ export const SCENARIO_FIXTURES = {
           headline: "Phase 2 is parked",
           detail: "Login change failed review twice on P1 security gate.",
           action: "Inspect logs and resume",
+          parked_at: new Date(Date.now() - 2 * 86400000).toISOString(),
+          dismissable: true,
         },
       ],
       done_tonight: [
@@ -805,6 +817,15 @@ const firstRunDeck = SCENARIO_FIXTURES["first-run-live"].deck!;
 firstRunDeck.now.learning_eta = true;
 firstRunDeck.now.eta = null;
 firstRunDeck.token_savings_tonight = { totalTokensSaved: 0, estimateLabel: "0 tokens saved (estimate)", perTool: [], warnings: [], isEstimate: true };
+
+// The run is on one project while another is selected in the top bar.
+SCENARIO_FIXTURES["running-elsewhere"] = structuredClone(SCENARIO_FIXTURES.running);
+SCENARIO_FIXTURES["running-elsewhere"].scenario = "running-elsewhere";
+SCENARIO_FIXTURES["running-elsewhere"].activeProjectId = "drivelift-android";
+SCENARIO_FIXTURES["running-elsewhere"].runningNow = {
+  ...SCENARIO_FIXTURES.running.runningNow!,
+  isViewedProject: false,
+};
 
 export function parseScenarioParam(search: string): ScenarioName {
   const params = new URLSearchParams(search);

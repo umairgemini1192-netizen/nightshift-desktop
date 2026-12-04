@@ -47,6 +47,9 @@ interface AppState {
   sidebarManualOverride: boolean;
   commandPaletteOpen: boolean;
   toasts: ToastItem[];
+  /** True while Plan Builder holds edits that are not saved yet. */
+  unsavedPlanChanges: boolean;
+  setUnsavedPlanChanges: (value: boolean) => void;
   setThemeMode: (mode: ThemeMode) => void;
   syncSystemTheme: () => void;
   toggleSidebar: () => void;
@@ -68,6 +71,8 @@ applyThemeToDocument(initialResolved);
 export const useAppStore = create<AppState>((set, get) => ({
   bridge: createBridge(typeof window !== "undefined" ? window.location.search : ""),
   snapshot: SCENARIO_FIXTURES.idle,
+  unsavedPlanChanges: false,
+  setUnsavedPlanChanges: (value) => set((state) => (state.unsavedPlanChanges === value ? state : { unsavedPlanChanges: value })),
   themeMode: initialThemeMode,
   resolvedTheme: initialResolved,
   sidebarCollapsed: typeof window !== "undefined" ? window.innerWidth < 1100 : false,

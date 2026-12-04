@@ -162,6 +162,22 @@ def validate_plan(
     return problems
 
 
+def drop_retired(phases: list[PhaseDefinition], retired_ids: set[str]) -> list[PhaseDefinition]:
+    """Remove retired phases from a plan and treat them as already satisfied by their dependents.
+
+    Retiring never deletes anything: this only shapes the list handed to the engine for one run.
+    """
+    if not retired_ids:
+        return list(phases)
+    from dataclasses import replace
+
+    return [
+        replace(p, depends_on=[d for d in p.depends_on if d not in retired_ids])
+        for p in phases
+        if p.id not in retired_ids
+    ]
+
+
 def validate_plan_dag(phases: list[PhaseDefinition], known_ladders: set[str] | None = None) -> list[PhaseDefinition]:
     """Validate that phases form an acyclic directed graph and return topological order."""
     problems = validate_plan(phases, known_ladders=known_ladders)

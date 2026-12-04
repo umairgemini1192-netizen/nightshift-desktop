@@ -51,6 +51,12 @@ export default function PlanBuilderPage() {
 
   const [plan, setPlan] = useState<{ id: string; title: string; project_id?: string; goal?: string } | null>(null);
   const [phases, setPhases] = useState<PlanPhase[]>([]);
+  // What the screen looked like when it was last loaded or saved. Any difference means unsaved changes.
+  const [baseline, setBaseline] = useState<string>("[]");
+  const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
+  const [showRetired, setShowRetired] = useState(false);
+  const [retireTarget, setRetireTarget] = useState<PlanPhase | null>(null);
+  const setUnsavedPlanChanges = useAppStore((s) => s.setUnsavedPlanChanges);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedPhases, setSelectedPhases] = useState<Set<string>>(new Set());
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
@@ -96,6 +102,8 @@ export default function PlanBuilderPage() {
         force_rerun: Boolean(phase.force_rerun),
       }));
       setPhases(loaded);
+      setBaseline(JSON.stringify(loaded));
+      setSavedIds(new Set(loaded.map((p) => p.id)));
       setSelectedId((current) => current ?? loaded[0]?.id ?? null);
     } catch (err) {
       pushToast({
@@ -112,7 +120,24 @@ export default function PlanBuilderPage() {
     void loadPlan();
   }, [loadPlan]);
 
-  const activePhase = phases.find((p) => p.id === selectedId) ?? phases[0] ?? null;
+  const visiblePhases = showRetired ? phases : phases.filter((p) => !p.retired_at);
+  const retiredCount = phases.filter((p) => p.retired_at).length;
+  const activePhase = visiblePhases.find((p) => p.id === selectedId) ?? visiblePhases[0] ?? null;
+
+  const dirty = JSON.stringify(phases) !== baseline;
+  useEffect(() => {
+    setUnsavedPlanChanges(dirty);
+  }, [dirty, setUnsavedPlanChanges]);
+  useEffect(() => () => setUnsavedPlanChanges(false), [setUnsavedPlanChanges]);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
   const updateActivePhase = (updates: Partial<PlanPhase>) => {
     if (!activePhase) return;
@@ -122,11 +147,14 @@ export default function PlanBuilderPage() {
   };
 
   const movePhase = (fromIndex: number, toIndex: number) => {
-    if (toIndex < 0 || toIndex >= phases.length) return;
+    if (toIndex < 0 || toIndex >= visiblePhases.length) return;
+    const fromId = visiblePhases[fromIndex]?.id;
+    const toId = visiblePhases[toIndex]?.id;
+    if (!fromId || !toId) return;
     setPhases((prev) => {
       const next = [...prev];
-      const [item] = next.splice(fromIndex, 1);
-      next.splice(toIndex, 0, item);
+      const [item] = next.splice(next.findIndex((p) => p.id === fromId), 1);
+      next.splice(next.findIndex((p) => p.id === toId) + (toIndex > fromIndex ? 1 : 0), 0, item);
       return next.map((p, idx) => ({ ...p, position: idx }));
     });
   };
@@ -186,6 +214,8 @@ export default function PlanBuilderPage() {
         project_id: saved?.projectId ?? targetPlan.project_id,
       };
       setPlan(resolvedPlan);
+      setBaseline(JSON.stringify(phases));
+      setSavedIds(new Set(phases.map((p) => p.id)));
       await bridge.call("engine.start", {
         planId: resolvedPlan.id,
         projectId: resolvedPlan.project_id,
@@ -208,7 +238,7 @@ export default function PlanBuilderPage() {
   const handleSavePlan = async () => {
     try {
       const targetPlan = plan ?? { id: "active_plan", title: "Continuous Delivery Plan" };
-      const saved = await bridge.call<{ planId?: string; projectId?: string }>("plan.save", {
+      const saved = await bridge.call<{ planId?: string; projectId?: string; retiredInstead?: string[] }>("plan.save", {
         plan: targetPlan,
         phases,
       });
@@ -220,9 +250,20 @@ export default function PlanBuilderPage() {
           project_id: saved?.projectId ?? base.project_id,
         };
       });
+      const retiredInstead = saved?.retiredInstead ?? [];
+      if (retiredInstead.length > 0) {
+        // Phases that already ran keep their history, so they were retired instead of deleted.
+        await loadPlan();
+      } else {
+        setBaseline(JSON.stringify(phases));
+        setSavedIds(new Set(phases.map((p) => p.id)));
+      }
       pushToast({
         title: "Plan saved",
-        description: "All phases and dependency configurations persisted.",
+        description:
+          retiredInstead.length > 0
+            ? `${retiredInstead.join(", ")} already ran, so ${retiredInstead.length === 1 ? "it was" : "they were"} retired instead of deleted. History is kept; show retired phases to restore.`
+            : "All phases and dependency configurations persisted.",
         tone: "success",
       });
     } catch (err) {
@@ -255,6 +296,18 @@ export default function PlanBuilderPage() {
         );
         setSelectedPhases(new Set());
         setSelectedId(res.phases[0]?.id ?? null);
+        // The import is already saved by the app, so the screen matches the plan again.
+        const imported = res.phases.map((phase) => ({
+          ...phase,
+          prompt: phase.prompt ?? "",
+          depends_on: phase.depends_on ?? [],
+          timeout_minutes: phase.timeout_minutes ?? 90,
+          auto_merge: Boolean(phase.auto_merge),
+          release_after_merge: Boolean(phase.release_after_merge),
+          force_rerun: Boolean(phase.force_rerun),
+        }));
+        setBaseline(JSON.stringify(imported));
+        setSavedIds(new Set(imported.map((p) => p.id)));
         await refreshSnapshot();
         setShowImportModal(false);
         setImportJson("");
@@ -332,6 +385,49 @@ export default function PlanBuilderPage() {
     }
   });
 
+  const handleRetirePhase = async (phase: PlanPhase) => {
+    try {
+      await bridge.call("plan.retirePhase", { phaseId: phase.id });
+      const retiredAt = new Date().toISOString();
+      setPhases((prev) => prev.map((p) => (p.id === phase.id ? { ...p, retired_at: retiredAt } : p)));
+      // Retiring is saved on the spot, so it is not an unsaved change.
+      setBaseline((prev) => {
+        try {
+          const list = JSON.parse(prev) as PlanPhase[];
+          return JSON.stringify(list.map((p) => (p.id === phase.id ? { ...p, retired_at: retiredAt } : p)));
+        } catch {
+          return prev;
+        }
+      });
+      setSelectedId((current) => (current === phase.id ? null : current));
+      pushToast({
+        title: `Retired ${phase.id}`,
+        description: "Hidden from the list and skipped at Start run. Its history is kept. Use Show retired to restore it.",
+        tone: "success",
+      });
+    } catch (err) {
+      pushToast({ title: "Could not retire the phase", description: String(err), tone: "danger" });
+    }
+  };
+
+  const handleRestorePhase = async (phase: PlanPhase) => {
+    try {
+      await bridge.call("plan.restorePhase", { phaseId: phase.id });
+      const restore = (p: PlanPhase) => (p.id === phase.id ? { ...p, retired_at: null } : p);
+      setPhases((prev) => prev.map(restore));
+      setBaseline((prev) => {
+        try {
+          return JSON.stringify((JSON.parse(prev) as PlanPhase[]).map(restore));
+        } catch {
+          return prev;
+        }
+      });
+      pushToast({ title: `Restored ${phase.id}`, description: "It will be checked again at the next Start run.", tone: "success" });
+    } catch (err) {
+      pushToast({ title: "Could not restore the phase", description: String(err), tone: "danger" });
+    }
+  };
+
   const handleDeletePhase = (id: string) => {
     setPhases((prev) => prev.filter((p) => p.id !== id));
     setSelectedPhases((prev) => {
@@ -341,16 +437,21 @@ export default function PlanBuilderPage() {
       return next;
     });
     if (selectedId === id) {
-      const remaining = phases.filter((p) => p.id !== id);
+      const remaining = visiblePhases.filter((p) => p.id !== id);
       setSelectedId(remaining[0]?.id ?? null);
     }
+    pushToast({
+      title: `Removed ${id} from the screen`,
+      description: "The plan is not changed until you press Save. To hide a finished phase for good and keep its history, use Retire.",
+      tone: "warning",
+    });
   };
 
   const toggleSelectAll = () => {
-    if (selectedPhases.size === phases.length) {
+    if (selectedPhases.size === visiblePhases.length) {
       setSelectedPhases(new Set());
     } else {
-      setSelectedPhases(new Set(phases.map((p) => p.id)));
+      setSelectedPhases(new Set(visiblePhases.map((p) => p.id)));
     }
   };
 
@@ -443,6 +544,22 @@ export default function PlanBuilderPage() {
         }
       />
 
+      {dirty && (
+        <div
+          role="status"
+          data-testid="unsaved-changes"
+          className="ns-glass flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-warning/50 bg-status-warning/10 p-3"
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold text-text-primary">
+            <Icon name="AlertTriangle" size={16} />
+            <span>You have unsaved changes. Edits and deletions here only change this screen until you press Save.</span>
+          </div>
+          <Button size="sm" variant="primary" icon="Save" onClick={() => void handleSavePlan()}>
+            Save now
+          </Button>
+        </div>
+      )}
+
       {/* Validation results banner */}
       {isValidated && validationProblems && validationProblems.length > 0 && (
         <div
@@ -489,21 +606,33 @@ export default function PlanBuilderPage() {
               <div className="flex items-center gap-2">
                 <Checkbox
                   id="select-all-phases"
-                  label={`All (${phases.length})`}
+                  label={`All (${visiblePhases.length})`}
                   checked={
-                    selectedPhases.size === phases.length && phases.length > 0
+                    selectedPhases.size === visiblePhases.length && visiblePhases.length > 0
                   }
                   onChange={toggleSelectAll}
                 />
               </div>
-              <Button
-                size="sm"
-                variant="ghost"
-                icon="Plus"
-                onClick={() => setConfirmTarget("add")}
-              >
-                Add phase
-              </Button>
+              <div className="flex items-center gap-1">
+                {retiredCount > 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={showRetired ? "EyeOff" : "Eye"}
+                    onClick={() => setShowRetired((v) => !v)}
+                  >
+                    {showRetired ? "Hide retired" : `Show retired (${retiredCount})`}
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon="Plus"
+                  onClick={() => setConfirmTarget("add")}
+                >
+                  Add phase
+                </Button>
+              </div>
             </div>
 
             {/* Bulk action bar */}
@@ -551,7 +680,7 @@ export default function PlanBuilderPage() {
 
             {/* Draggable & keyboard-accessible phase list */}
             <div className="flex flex-col gap-2">
-              {phases.map((phase, idx) => {
+              {visiblePhases.map((phase, idx) => {
                 const isSelected = selectedId === phase.id;
                 const isChecked = selectedPhases.has(phase.id);
                 return (
@@ -569,6 +698,8 @@ export default function PlanBuilderPage() {
                       }
                     }}
                     className={`ns-glass flex flex-col gap-2 rounded-lg p-3 transition ${
+                      phase.retired_at ? "opacity-60" : ""
+                    } ${
                       isSelected
                         ? "border-accent-primary/60 bg-surface-panel/90"
                         : "hover:bg-surface-elevated/60"
@@ -589,6 +720,7 @@ export default function PlanBuilderPage() {
                           className="flex items-center gap-2 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring rounded"
                         >
                           <Badge tone="neutral">{phase.id}</Badge>
+                          {phase.retired_at && <Badge tone="warning">Retired</Badge>}
                           <span className="text-xs font-semibold text-text-primary line-clamp-1 hover:text-accent-primary">
                             {phase.title}
                           </span>
@@ -608,7 +740,7 @@ export default function PlanBuilderPage() {
                         </button>
                         <button
                           type="button"
-                          disabled={idx === phases.length - 1}
+                          disabled={idx === visiblePhases.length - 1}
                           onClick={() => movePhase(idx, idx + 1)}
                           aria-label={`Move phase ${phase.id} down`}
                           className="rounded p-1 text-text-muted hover:text-text-primary disabled:opacity-30"
@@ -669,14 +801,32 @@ export default function PlanBuilderPage() {
                 title={`Edit Phase: ${activePhase.id}`}
                 icon="FileCode"
                 action={
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon="Trash2"
-                    onClick={() => handleDeletePhase(activePhase.id)}
-                  >
-                    Delete
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    {activePhase.retired_at ? (
+                      <Button size="sm" variant="secondary" icon="RotateCcw" onClick={() => void handleRestorePhase(activePhase)}>
+                        Restore
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon="Archive"
+                        disabled={!savedIds.has(activePhase.id)}
+                        title={savedIds.has(activePhase.id) ? undefined : "Save the plan first, then this phase can be retired"}
+                        onClick={() => setRetireTarget(activePhase)}
+                      >
+                        Retire
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="Trash2"
+                      onClick={() => handleDeletePhase(activePhase.id)}
+                    >
+                      Delete
+                    </Button>
+                  </div>
                 }
               >
                 <div className="flex flex-col gap-4">
@@ -884,6 +1034,21 @@ export default function PlanBuilderPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={retireTarget !== null}
+        title={`Retire ${retireTarget?.id ?? "this phase"}?`}
+        description={retireTarget ? `${retireTarget.title}` : ""}
+        consequence="It is hidden from the list and skipped when you press Start run, so it is no longer re-checked. Its history stays on record, and you can restore it with Show retired."
+        confirmLabel="Retire phase"
+        confirmVariant="primary"
+        cancelLabel="Keep it"
+        onCancel={() => setRetireTarget(null)}
+        onConfirm={() => {
+          const target = retireTarget;
+          setRetireTarget(null);
+          if (target) void handleRetirePhase(target);
+        }}
+      />
       <ConfirmDialog
         open={confirmTarget !== null}
         title={confirmTarget === "start" ? "Start run on this project?" : "Add phase to this project?"}

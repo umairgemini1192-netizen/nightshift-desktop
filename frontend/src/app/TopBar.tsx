@@ -62,6 +62,17 @@ export function TopBar() {
               className="pointer-events-none absolute right-2 text-text-muted"
             />
           </div>
+          {snapshot.runningNow && (
+            <span
+              data-testid="topbar-running"
+              className={`hidden truncate text-xs md:inline ${
+                snapshot.runningNow.isViewedProject ? "text-text-secondary" : "font-semibold text-status-warning"
+              }`}
+            >
+              Running: {snapshot.runningNow.projectName}
+              {snapshot.runningNow.phaseTitle ? ` / ${snapshot.runningNow.phaseTitle}` : ""}
+            </span>
+          )}
         </div>
       </div>
 

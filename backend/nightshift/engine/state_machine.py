@@ -46,7 +46,7 @@ from nightshift.engine.pipeline_orchestrator import (
     is_process_alive,
 )
 from nightshift.engine.router import effective_model
-from nightshift.engine.planner import PhaseDefinition, get_runnable_phases, resolve_base_branch, validate_plan_dag
+from nightshift.engine.planner import PhaseDefinition, drop_retired, get_runnable_phases, resolve_base_branch, validate_plan_dag
 from nightshift.engine.release import ReleaseManager, SmokeRunnerFn
 from nightshift.engine.scheduler import Scheduler
 from nightshift.engine.vcs import GitGhClient, SubprocessGitGh
@@ -291,6 +291,59 @@ class EngineStateMachine:
         self._phase_task = None
         self._loop = None
         self._engine_thread_id = None
+        self._activity: dict[str, Any] | None = None
+        self._run_started_at: str | None = None
+        event_bus.subscribe("*", self._track_activity)
+
+    # Plain-English labels for what the engine is doing, shown in Mission Control "Now running".
+    _ACTIVITY_LABELS = {
+        "ci_wait": "Waiting for CI checks to finish",
+        "ci_rerun": "Re-running CI checks",
+        "merge": "Merging the pull request",
+        "release": "Publishing the release",
+        "internet_down": "Waiting for the internet to come back",
+    }
+
+    def _set_activity(self, label: str, *, project_id: str | None = None, phase_id: str | None = None,
+                      phase_title: str | None = None) -> None:
+        prev = self._activity or {}
+        self._activity = {
+            "project_id": project_id or prev.get("project_id"),
+            "phase_id": phase_id if phase_id is not None else prev.get("phase_id"),
+            "phase_title": phase_title if phase_title is not None else prev.get("phase_title"),
+            "label": label,
+            "since": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def _track_activity(self, event: Event) -> None:
+        """Keep a live 'what is running now' record from the events the engine already emits."""
+        try:
+            if not self._is_running:
+                return
+            kind = event.kind
+            payload = event.payload or {}
+            title = (self.store.get_phase(event.phase_id) or {}).get("title") if event.phase_id else None
+            if kind.startswith("timing.") and kind.endswith(".start"):
+                label = self._ACTIVITY_LABELS.get(str(payload.get("activity") or ""))
+                if label:
+                    self._set_activity(label, phase_id=event.phase_id, phase_title=title)
+            elif kind == "phase.started":
+                self._set_activity("Preparing the workspace", phase_id=event.phase_id, phase_title=title)
+            elif kind in ("phase.implementing", "runner.invoked"):
+                self._set_activity("The AI engine is writing code", phase_id=event.phase_id, phase_title=title)
+            elif kind == "phase.resumed":
+                self._set_activity("Resuming and checking the pull request", phase_id=event.phase_id, phase_title=title)
+            elif kind == "phase.merging":
+                self._set_activity("Merging the pull request", phase_id=event.phase_id, phase_title=title)
+        except Exception:  # tracking must never disturb a run
+            logger.debug("Activity tracking failed", exc_info=True)
+
+    @property
+    def current_activity(self) -> dict[str, Any] | None:
+        """What the running engine is doing now, or None when idle."""
+        if not self._is_running or not self._activity:
+            return None
+        return {**self._activity, "run_started_at": self._run_started_at}
 
     def request_pause(self) -> None:
         """Interrupt the active phase and checkpoint it before stopping."""
@@ -378,6 +431,9 @@ class EngineStateMachine:
         self._engine_thread_id = threading.get_ident()
         reset_runner_stop(self._engine_thread_id)
         self._is_running = True
+        self._run_started_at = datetime.now(timezone.utc).isoformat()
+        self._activity = None
+        self._set_activity("Starting the run", project_id=project.id)
         set_keep_awake(True)
 
         lock = SingleInstanceLock(project.id)
@@ -391,6 +447,9 @@ class EngineStateMachine:
         run_start_id = None
 
         try:
+            # Retired phases stay in the plan and history but are never started or re-checked.
+            retired_ids = {str(p["id"]) for p in self.store.list_phases(plan_id) if p.get("retired_at")}
+            phases = drop_retired(phases, retired_ids)
             # Validate plan DAG
             ordered_phases = validate_plan_dag(phases)
             phases_by_id = {p.id: p for p in ordered_phases}
@@ -508,6 +567,7 @@ class EngineStateMachine:
                     break
 
                 # 3. Skip already merged phases unless force_rerun
+                self._set_activity(f"Checking whether {phase.title} is already merged", phase_id=phase.id, phase_title=phase.title)
                 if not phase.force_rerun:
                     merged_pr = self.vcs.find_merged_pr(project.repo, phase.branch)
                     if not merged_pr:
@@ -550,6 +610,7 @@ class EngineStateMachine:
                         continue
 
                 # 4. Pre-flight check before phase
+                self._set_activity(f"Getting ready to start {phase.title}", phase_id=phase.id, phase_title=phase.title)
                 pf_ok, pf_msg = self.pre_flight_checks(project)
                 if not pf_ok:
                     # Network or git/gh auth loss backoff: pause without burning attempts (BLUEPRINT 5d, 5f)
@@ -626,6 +687,7 @@ class EngineStateMachine:
             set_keep_awake(False)
             lock.release()
             self._is_running = False
+            self._activity = None
             self._loop = None
             reset_runner_stop(self._engine_thread_id)
             self._engine_thread_id = None
