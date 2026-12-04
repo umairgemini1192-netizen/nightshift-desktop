@@ -7,6 +7,7 @@ import { AuroraCanvas } from "./AuroraCanvas";
 import { CommandPalette } from "./CommandPalette";
 import { MODULES } from "./registry";
 import { Sidebar } from "./Sidebar";
+import { ResizeHandles } from "./ResizeHandles";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { useAppStore } from "./store";
 import { ToastHost } from "./ToastHost";
@@ -127,6 +128,7 @@ export function Shell() {
 
         <CommandPalette />
         <ToastHost />
+        <ResizeHandles />
       </div>
     </MotionConfig>
   );
