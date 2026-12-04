@@ -182,4 +182,36 @@ describe("Plan Builder shows that a run is going", () => {
     await user.click(within(dialog).getByRole("button", { name: "Stay and keep editing" }));
     expect(screen.getByTestId("run-in-progress")).toBeInTheDocument();
   });
+
+  it("saves unsaved edits before resuming, so the run uses what the owner sees", async () => {
+    const user = userEvent.setup();
+    const bridge = new MockBridge("idle");
+    const calls: string[] = [];
+    const original = bridge.call.bind(bridge);
+    bridge.call = (async (method: string, payload?: unknown) => {
+      calls.push(method);
+      return original(method as never, payload as never);
+    }) as typeof bridge.call;
+    useAppStore.setState({ bridge, snapshot: { ...useAppStore.getState().snapshot, runState: "idle" } });
+    render(<MemoryRouter><PlanBuilderPage /></MemoryRouter>);
+    await screen.findByText(/Foundation & Schema Migrations/i);
+
+    await user.click(screen.getByRole("button", { name: /Start run/i }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Start run" }));
+    await user.click(within(await screen.findByTestId("run-in-progress")).getByRole("button", { name: "Pause" }));
+    const resumeButton = await within(screen.getByTestId("run-in-progress")).findByRole("button", { name: "Resume" });
+
+    await user.click(screen.getByLabelText("What should this phase do?"));
+    await user.paste(" Also add an index.");
+    calls.length = 0;
+    await user.click(resumeButton);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("Save your edits and resume?");
+    expect(calls).not.toContain("engine.resume");
+
+    await user.click(within(dialog).getByRole("button", { name: "Save and resume" }));
+    await waitFor(() => expect(calls).toContain("engine.resume"));
+    expect(calls.indexOf("plan.save")).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf("plan.save")).toBeLessThan(calls.indexOf("engine.resume"));
+  });
 });

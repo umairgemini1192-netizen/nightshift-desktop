@@ -57,6 +57,7 @@ export default function PlanBuilderPage() {
   const [starting, setStarting] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [leaveConfirm, setLeaveConfirm] = useState(false);
+  const [resumeConfirm, setResumeConfirm] = useState(false);
   const runActive = runState === "running" || runState === "waiting" || runState === "cooling";
   const runPaused = runState === "paused";
 
@@ -235,6 +236,52 @@ export default function PlanBuilderPage() {
   };
 
   const handlePauseResume = async () => {
+    // Resuming runs the saved phases, so unsaved edits must be saved (or kept back) first.
+    if (runPaused && dirty) {
+      setResumeConfirm(true);
+      return;
+    }
+    await pauseOrResume();
+  };
+
+  const saveThenResume = async () => {
+    setResumeConfirm(false);
+    setPauseBusy(true);
+    try {
+      const valRes = await bridge.call<{ valid: boolean; problems: string[] }>("plan.validate", { phases });
+      if (!valRes?.valid) {
+        setIsValidated(true);
+        setValidationProblems(valRes?.problems ?? []);
+        pushToast({
+          title: "Cannot resume yet",
+          description: "Fix validation problems, then resume.",
+          tone: "danger",
+        });
+        return;
+      }
+      const targetPlan = plan ?? { id: "active_plan", title: "Continuous Delivery Plan" };
+      const saved = await bridge.call<{ planId?: string; projectId?: string }>("plan.save", {
+        plan: targetPlan,
+        phases,
+      });
+      const resolvedPlan = {
+        ...targetPlan,
+        id: saved?.planId ?? targetPlan.id,
+        project_id: saved?.projectId ?? targetPlan.project_id,
+      };
+      setPlan(resolvedPlan);
+      setBaseline(JSON.stringify(phases));
+      setSavedIds(new Set(phases.map((p) => p.id)));
+      await bridge.call("engine.resume", { projectId: resolvedPlan.project_id ?? activeProjectId, planId: resolvedPlan.id });
+      await refreshSnapshot();
+    } catch (err) {
+      pushToast({ title: "Could not resume", description: String(err), tone: "danger" });
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
+  const pauseOrResume = async () => {
     setPauseBusy(true);
     try {
       await bridge.call(runPaused ? "engine.resume" : "engine.pause", {
@@ -1165,6 +1212,16 @@ export default function PlanBuilderPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={resumeConfirm}
+        title="Save your edits and resume?"
+        description="The run continues with the saved plan, and you have unsaved changes."
+        consequence="Saving first makes the run use what you see here. Cancel keeps the run paused so you can review."
+        confirmLabel="Save and resume"
+        cancelLabel="Keep paused"
+        onCancel={() => setResumeConfirm(false)}
+        onConfirm={() => void saveThenResume()}
+      />
       <ConfirmDialog
         open={leaveConfirm}
         title="Leave without saving?"
