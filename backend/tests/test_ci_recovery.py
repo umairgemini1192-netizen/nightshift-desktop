@@ -357,10 +357,38 @@ def test_publish_puts_screenshots_on_the_evidence_branch_only(tmp_path: Path) ->
     ops = EvidenceOps()
     ok, msg = ops.publish(repo, head, {"screen-standard.png": PNG})
     assert ok, msg
-    assert git("show", f"evidence:{head}/screen-standard.png", cwd=remote) != ""
+    shown = subprocess.run(["git", "show", f"evidence:{head}/screen-standard.png"], cwd=remote, check=True, capture_output=True)
+    assert shown.stdout == PNG
     assert git("ls-tree", "--name-only", "evidence", cwd=remote) == head  # orphan: no code files
     main_before = git("rev-parse", "main", cwd=remote)
     ok, msg = ops.publish(repo, head, {"screen-standard.png": PNG})
     assert ok and "already" in msg
     assert git("rev-parse", "main", cwd=remote) == main_before
     assert git("worktree", "list", cwd=repo).count("\n") == 0  # temporary worktree removed
+
+
+@pytest.mark.asyncio
+async def test_evidence_reruns_go_through_the_durable_guard(tmp_path: Path) -> None:
+    from nightshift.engine.ui_evidence import LookVerdict, recover_ui_evidence
+
+    with Store(tmp_path / "db.sqlite") as store:
+        store.migrate()
+        store.set_setting(SCREEN_APPROVAL_SETTING, "auto")
+        ops = FakeEvidenceOps([[row("android-ui-contract", "pending", "new")]])
+        seen: list[Path] = []
+
+        async def reviewer(folder: Path, screen: str) -> LookVerdict:
+            seen.append(folder)
+            return parse_look_verdict(APPROVE, "codex")
+
+        kwargs = dict(ops=ops, store=store, repo="o/r", local_repo=tmp_path, pr_number=130, phase_id="p18",
+                      phase_title="Widget", head="d" * 40, task_id=None,
+                      changed_files=["app/src/main/java/a/ui/CockpitMasterWidget.kt"],
+                      producer_artifacts=shots("cockpit-master-widget"), evidence_links=[UI_LINK],
+                      look_reviewer=reviewer, wait_seconds=0)
+        first = await recover_ui_evidence(**kwargs)
+        assert first.kind == "retry"
+        assert (seen[0] / ".git").exists()  # reviewer CLIs that need a git repository can run there
+        second = await recover_ui_evidence(**kwargs)
+        assert second.kind == "park" and second.block_reason == "evidence_rerun_limit"
+        assert ops.reruns == [[UI_LINK]]  # the same evidence is never re-submitted

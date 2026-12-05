@@ -20,6 +20,7 @@ that, so fix rounds used to burn out on it. This step does it instead:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import shutil
@@ -38,6 +39,7 @@ SCREEN_APPROVAL_ASK = "ask"
 SCREEN_APPROVAL_AUTO = "auto"
 EVIDENCE_BRANCH = "evidence"
 PR_BODY_FILE = Path(".nightshift") / "pr_body.md"
+RERUN_DAILY_LIMIT = 10
 
 _BLOCK = re.compile(r"^```ui-review\s*\n.*?^```\s*$\n?", re.M | re.S)
 _SHOT = re.compile(r"(?:^|/)screenshots/(?P<screen>[A-Za-z0-9_.-]+?)-(?P<scenario>standard|large_font|compact)\.png$")
@@ -246,6 +248,12 @@ def _run(args: list[str], cwd: Path | None = None, timeout: int = 120, stdin: st
     return out.returncode, out.stdout.decode("utf-8", "replace"), out.stderr.decode("utf-8", "replace")
 
 
+def ensure_git_dir(folder: Path) -> None:
+    """Make ``folder`` a throwaway git repository, so reviewer CLIs that need one can run there."""
+    if not (folder / ".git").exists():
+        _run(["git", "init", "-q"], cwd=folder)
+
+
 class EvidenceOps:
     """The side effects of the evidence step. Every method is safe to retry."""
 
@@ -444,6 +452,7 @@ async def recover_ui_evidence(
         if look_reviewer is None:
             return EvidenceOutcome("park", "No independent AI reviewer is available to look at the screenshots.",
                                    block_reason="no_look_reviewer", next_step="Enable a second engine, then resume")
+        ensure_git_dir(folder)  # some reviewer CLIs (Codex) refuse to run outside a git repository
         verdict = await look_reviewer(folder, screen)
         verdict_file.write_text(verdict.to_json(), encoding="utf-8")
     if not verdict.approved:
@@ -498,6 +507,16 @@ async def recover_ui_evidence(
     if not ok:
         return EvidenceOutcome("park", f"Could not update the PR description: {msg}",
                                block_reason="evidence_body_failed", next_step="Check GitHub access, then resume")
+    # Same durable guard as every other UI contract rerun: one rerun per head and evidence, and a global
+    # daily limit, so resuming a phase whose contract stays red cannot resubmit the job forever.
+    from nightshift.engine.ci_rerun import GuardRefused, RerunGuard
+
+    digest = hashlib.sha256(block.encode("utf-8")).hexdigest()
+    try:
+        RerunGuard(store, daily_limit=RERUN_DAILY_LIMIT).reserve(repo, head, digest)
+    except GuardRefused as exc:
+        return EvidenceOutcome("park", f"Evidence is in place but the UI contract job was not re-run: {exc}.",
+                               block_reason="evidence_rerun_limit", next_step="Re-run the UI contract job, then resume")
     ok, msg = ops.rerun_jobs(evidence_links)
     if not ok:
         return EvidenceOutcome("park", f"Evidence is in place but the UI contract job was not re-run: {msg}",
