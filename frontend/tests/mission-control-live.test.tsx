@@ -13,6 +13,7 @@ import {
   formatDuration,
   pickLiveTask,
   typicalStageSeconds,
+  worktreeActivity,
 } from "../src/modules/mission-control/liveModel";
 
 const STAGES = ["PLAN", "CODE", "REVIEW", "MERGE"] as const;
@@ -245,6 +246,44 @@ describe("Live steps card with partial timing history", () => {
     const { container } = render(<LivePhaseCard task={live} history={[]} nowMs={Date.now()} />);
     expect(screen.getByText(`Live steps · ${live.title}`)).toBeInTheDocument();
     expect(container.textContent).not.toMatch(/Â|Ã|â€/);
+  });
+});
+
+describe("Files changed so far on the running step", () => {
+  const now = Date.parse("2026-12-05T13:00:00Z");
+  const running = (extra: Partial<PipelineTaskItem>) =>
+    task("live", ["done", "running", "pending", "pending"], [], { status: "RUNNING", idleLimitSeconds: 1200, ...extra });
+
+  it("shows the file count and when the last change happened", () => {
+    const live = running({ worktreeFilesChanged: 6, worktreeLastChangeAt: "2026-12-05T12:55:00Z" });
+    expect(worktreeActivity(live, now)).toEqual({
+      text: expect.stringMatching(/^6 files changed · last change \d\d:\d\d, 5m 00s ago$/),
+      stale: false,
+    });
+    render(<LivePhaseCard task={live} history={[]} nowMs={now} />);
+    const line = screen.getByTestId("worktree-activity");
+    expect(line).toHaveAttribute("data-stale", "false");
+    const step = line.closest("li");
+    expect(step).toHaveAttribute("data-status", "running");
+  });
+
+  it("warns when nothing changed for the watchdog's idle limit, whatever the CPU does", () => {
+    const live = running({ worktreeFilesChanged: 7, worktreeLastChangeAt: "2026-12-05T12:11:00Z" });
+    expect(worktreeActivity(live, now)).toEqual({ text: "7 files changed · no changes for 49m 00s", stale: true });
+    render(<LivePhaseCard task={live} history={[]} nowMs={now} />);
+    expect(screen.getByTestId("worktree-activity")).toHaveAttribute("data-stale", "true");
+  });
+
+  it("says no files changed yet, and shows nothing when the folder can't be read or the task isn't coding", () => {
+    expect(worktreeActivity(running({ worktreeFilesChanged: 0, worktreeLastChangeAt: null }), now)).toEqual({
+      text: "No files changed yet",
+      stale: false,
+    });
+    expect(worktreeActivity(running({ worktreeFilesChanged: 1, worktreeLastChangeAt: null }), now)?.text).toBe("1 file changed");
+    expect(worktreeActivity(running({ worktreeFilesChanged: null }), now)).toBeNull();
+    expect(worktreeActivity(running({ status: "REVIEWING", worktreeFilesChanged: 3 }), now)).toBeNull();
+    render(<LivePhaseCard task={running({ worktreeFilesChanged: null })} history={[]} nowMs={now} />);
+    expect(screen.queryByTestId("worktree-activity")).toBeNull();
   });
 });
 

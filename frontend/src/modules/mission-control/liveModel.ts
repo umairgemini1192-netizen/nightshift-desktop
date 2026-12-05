@@ -212,3 +212,32 @@ export function circleChecks(task: PipelineTaskItem): CiCheck[] {
   if (summary && summary.id > lastJobId) byJob.set("summary", summary.check);
   return [...byJob.values()];
 }
+
+/** The running step's "files changed so far" line, from the agent's worktree. */
+export interface WorktreeActivity {
+  text: string;
+  /** True when nothing changed for at least the watchdog's idle limit: the step may be stuck. */
+  stale: boolean;
+}
+
+/**
+ * Files changed so far and the time of the last change, so a stalled step shows even while its process
+ * keeps using a little CPU. Null when the task is not running or its worktree could not be read.
+ */
+export function worktreeActivity(task: PipelineTaskItem, nowMs: number): WorktreeActivity | null {
+  const files = task.worktreeFilesChanged;
+  if (task.status !== "RUNNING" || files === null || files === undefined) return null;
+  const lastMs = task.worktreeLastChangeAt ? Date.parse(task.worktreeLastChangeAt) : Number.NaN;
+  if (files === 0 || !Number.isFinite(lastMs)) {
+    return { text: files === 0 ? "No files changed yet" : `${files} ${files === 1 ? "file" : "files"} changed`, stale: false };
+  }
+  const agoSeconds = Math.max(0, Math.floor((nowMs - lastMs) / 1000));
+  const limit = task.idleLimitSeconds ?? null;
+  const stale = limit !== null && limit > 0 && agoSeconds >= limit;
+  const fileWord = files === 1 ? "file" : "files";
+  const when = `last change ${formatClock(lastMs)}, ${formatDuration(agoSeconds)} ago`;
+  return {
+    text: stale ? `${files} ${fileWord} changed · no changes for ${formatDuration(agoSeconds)}` : `${files} ${fileWord} changed · ${when}`,
+    stale,
+  };
+}

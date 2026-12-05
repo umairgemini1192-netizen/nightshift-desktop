@@ -4,6 +4,7 @@ import type {
   Bridge,
   BridgeEventCallback,
   LoginCheckItem,
+  PipelineLedgerOverview,
   ScenarioName,
   TokenOptimizerState,
 } from "./types";
@@ -1160,7 +1161,7 @@ export class MockBridge implements Bridge {
         if (this.scenario === "failure") {
           throw new Error("Could not load pipeline ledger from local SQLite store. Retry to reconnect.");
         }
-        return {
+        const overview = {
           summary: {
             acceptedChanges30d: 14,
             costPerAcceptedUsdEst: 0.14,
@@ -1399,7 +1400,24 @@ export class MockBridge implements Bridge {
               rolledBackAt: null,
             },
           ],
-        } as T;
+        } as PipelineLedgerOverview;
+        if (this.scenario === "coding" || this.scenario === "coding-stalled") {
+          // The coder is working: Mission Control shows files changed so far under the running step.
+          const stalled = this.scenario === "coding-stalled";
+          const live = overview.activeTasks[0];
+          let seen = false;
+          live.status = "RUNNING";
+          live.stageStartedAt = new Date(Date.now() - (stalled ? 3_000_000 : 1_500_000)).toISOString();
+          live.stages = live.stages.map((stage) => {
+            const status = stage.id === "CODE" ? "running" : seen ? "pending" : "done";
+            if (stage.id === "CODE") seen = true;
+            return { ...stage, status };
+          });
+          live.worktreeFilesChanged = stalled ? 7 : 6;
+          live.worktreeLastChangeAt = new Date(Date.now() - (stalled ? 2_940_000 : 300_000)).toISOString();
+          live.idleLimitSeconds = 1200;
+        }
+        return overview as T;
       }
 
       case "pipeline_ledger.setFreeOnlyMode":
