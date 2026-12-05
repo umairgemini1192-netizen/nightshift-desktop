@@ -97,6 +97,8 @@ _STATUS_TIMES_STAGE: dict[str, str] = {
 # Ledger roles whose recorded wall time belongs to a step that runs inside the VERIFYING span.
 _LEDGER_ROLE_STAGE: dict[str, str] = {"reviewer": "REVIEW", "fixer": "FIX", "review_fixer": "FIX"}
 _STAGE_ORDER = [st["id"] for st in PIPELINE_STAGES]
+# Steps that only run when needed, so passing them without any time means they took 0 seconds on that task.
+_SKIPPABLE_STAGES = frozenset({"TRIAGE", "FIX", "REVIEW"})
 
 
 def _inside_verifying_operations(
@@ -191,13 +193,16 @@ def _stage_seconds(
     out.update(own)
     result = {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
 
-    # Stages before the one the task is in now are finished; any without time took none on this task.
+    # Stages before the one the task is in now are finished. Only a step that can really be skipped (no triage,
+    # fix or review was needed) took 0 seconds when it has no time; a missing time for any other step means it
+    # was not measured (for example a task that resumed past it), which must not teach estimates "0 seconds".
     current = points[-1][0] if points else ""
     reached = len(_STAGE_ORDER) if current == "RELEASED" else (
         _STAGE_ORDER.index(_STATUS_TIMES_STAGE[current]) if current in _STATUS_TIMES_STAGE else 0
     )
     for stage in _STAGE_ORDER[:reached]:
-        result.setdefault(stage, 0.0)
+        if stage in _SKIPPABLE_STAGES:
+            result.setdefault(stage, 0.0)
     return result
 
 _HALTED_PHASE_STATES = {"parked": "PARKED", "stopped": "STOPPED"}
