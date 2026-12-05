@@ -14,6 +14,7 @@ from nightshift.engine.pipeline_economics import (
     compute_entry_total_cost_usd_est,
     min_threshold_for_risk,
 )
+from nightshift.engine.deck import later_ts
 from nightshift.engine.pipeline_review import tier_for_engine
 from nightshift.events import Event, EventBus
 from nightshift.modules.base import ModuleBase
@@ -77,6 +78,7 @@ def _parse_ts(value: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
 
 
 # Which stage the time spent in each task status measures. VERIFYING covers watching CI and everything the
@@ -320,6 +322,9 @@ class PipelineLedgerService:
             transitions = self._store.list_task_transitions(tid)
             stage_start = next((tr["created_at"] for tr in reversed(transitions)
                                 if tr["to_status"] == t["status"]), None)
+            # A parked phase started again keeps its task status, so the status clock would count from the
+            # first start; the current stage cannot have begun before the phase's latest start.
+            stage_start = later_ts(stage_start, self._store.latest_event_ts("phase.started", str(t.get("phase_id") or "")))
 
             task_payload = {
                 "id": tid,

@@ -1672,6 +1672,13 @@ class Store:
         rows = self._conn.execute("SELECT * FROM events ORDER BY id ASC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
+    def latest_event_ts(self, kind: str, phase_id: str) -> str | None:
+        """When the newest event of this kind was recorded for the phase, or None."""
+        row = self._conn.execute(
+            "SELECT ts FROM events WHERE kind = ? AND phase_id = ? ORDER BY id DESC LIMIT 1", (kind, phase_id)
+        ).fetchone()
+        return str(row["ts"]) if row else None
+
     def verify_event_chain(self) -> bool:
         """Verify that every event hash matches the previous event in sequence."""
         rows = self._conn.execute("SELECT * FROM events ORDER BY id ASC").fetchall()

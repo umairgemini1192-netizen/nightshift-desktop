@@ -17,6 +17,24 @@ from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.store import Store
 from nightshift.ledger import latest_project_summary, time_errors_text
 
+
+def _parse_iso(value: Any) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def later_ts(a: Any, b: Any) -> Any:
+    """The later of two recorded times; an unreadable or missing one loses."""
+    pa, pb = (_parse_iso(a) if a else None), (_parse_iso(b) if b else None)
+    if pa is None:
+        return b if pb is not None else a
+    if pb is None:
+        return a
+    return b if pb > pa else a
+
 # How many attention items the deck lists (BLUEPRINT 5e); needs_you_total counts all of them.
 NEEDS_YOU_SHOWN = 3
 
@@ -294,6 +312,8 @@ def generate_deck_data(
         transitions = store.list_task_transitions(str(active_task["id"]))
         stage_start = next((tr["created_at"] for tr in reversed(transitions)
                             if tr["to_status"] == active_task["status"]), stage_start)
+        # A restarted phase keeps its task status; the stage cannot have begun before this start.
+        stage_start = later_ts(stage_start, phase_start)
 
     # Every attention item is collected so the count is honest; Mission Control lists the first few.
     needs_you_all = list(needs_you)
