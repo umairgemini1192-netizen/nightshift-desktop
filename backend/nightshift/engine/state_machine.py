@@ -1130,7 +1130,7 @@ class EngineStateMachine:
 
                 instruction = (
                     "Read and execute every instruction in .nightshift_prompt.md in the current directory. "
-                    "Push the branch and open the PR targeting main when done."
+                    "When done, commit your work and push the branch. If GitHub is unreachable, commit locally: Night-Shift pushes the branch and opens the PR."
                 )
                 if implement_attempts > 1 and (wt_dir / ".nightshift" / "handoff.md").exists():
                     instruction += (
@@ -1230,6 +1230,19 @@ class EngineStateMachine:
                 raw_log_path = logs_dir / f"{phase.id}_attempt_{implement_attempts}_{active_runner_name}.log"
                 raw_log_content = redact_secrets(f"RC={res.rc}\n--- STDOUT ---\n{res.stdout}\n--- STDERR ---\n{res.stderr}\n")
                 raw_log_path.write_text(raw_log_content, encoding="utf-8")
+
+                # The agent may have committed without pushing (no GitHub from its sandbox):
+                # push its commits and open the PR so its work is not mistaken for a NO-OP.
+                if res.rc == 0:
+                    delivered_locally, delivery_note = self.vcs.deliver_local_work(
+                        project.repo,
+                        wt_dir,
+                        phase.branch,
+                        title=phase.title,
+                        body=f"Opened by Night-Shift for phase {phase.id}: {phase.title}.",
+                    )
+                    if delivered_locally:
+                        self.events.emit(Event(kind="runner.delivered", plain_text=delivery_note, phase_id=phase.id))
 
                 # Verify deliverable (open PR or new commit pushed) & NO-OP check
                 ok_deliv, deliv_reason = verify_deliverable(
