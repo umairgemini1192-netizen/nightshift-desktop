@@ -99,3 +99,17 @@ def test_operations_before_a_restart_stay_off_the_restarted_clock() -> None:
     assert _open_verifying_operation_seconds(
         transitions, [], ledger_rows=ledger, clock_start="2026-12-05T02:00:00Z"
     ) == 0.0
+
+
+def test_a_core_step_with_no_measured_time_is_left_out_not_counted_as_zero() -> None:
+    # Resumed straight into verification: coding was never measured on this task, so it must not teach
+    # estimates that Code takes 0 seconds. Skippable steps passed without time still count as 0.
+    transitions = [
+        _tr("QUEUED", "VERIFYING", "2026-12-05T01:00:05Z"),
+        _tr("VERIFYING", "REVIEWING", "2026-12-05T01:05:05Z"),
+    ]
+    seconds = _stage_seconds(transitions, [], created_at="2026-12-05T01:00:00Z")
+    assert seconds["PLAN"] == 5.0
+    assert "CODE" not in seconds
+    assert seconds["MECHANICAL"] == 300.0
+    assert seconds["TRIAGE"] == 0.0 and seconds["FIX"] == 0.0 and seconds["REVIEW"] == 0.0
