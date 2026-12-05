@@ -87,3 +87,15 @@ def test_each_verification_only_loses_the_operations_that_ran_inside_it() -> Non
     ) == 45.0
     # Not verifying now: nothing to take off.
     assert _open_verifying_operation_seconds(transitions[:3], attempts, ledger_rows=ledger) == 0.0
+
+def test_operations_before_a_restart_stay_off_the_restarted_clock() -> None:
+    transitions = [
+        _tr("QUEUED", "RUNNING", "2026-12-05T01:00:00Z"),
+        _tr("RUNNING", "VERIFYING", "2026-12-05T01:10:00Z"),
+    ]
+    # A 10 minute fix ran, then the phase was parked and started again at 02:00 still VERIFYING.
+    ledger = [{"role": "fixer", "wall_seconds": 600.0, "created_at": "2026-12-05T01:25:00Z"}]
+    assert _open_verifying_operation_seconds(transitions, [], ledger_rows=ledger) == 600.0
+    assert _open_verifying_operation_seconds(
+        transitions, [], ledger_rows=ledger, clock_start="2026-12-05T02:00:00Z"
+    ) == 0.0

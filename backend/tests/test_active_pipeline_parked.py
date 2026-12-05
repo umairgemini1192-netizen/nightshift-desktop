@@ -52,3 +52,24 @@ def test_stopped_phase_shows_stopped(tmp_path: Path) -> None:
         store.connection.execute("UPDATE phases SET status='stopped' WHERE id='phase'")
         store.connection.commit()
         assert _task(store)["status"] == "STOPPED"
+
+
+def test_restarted_phase_clock_starts_at_the_latest_start_not_the_first(tmp_path: Path) -> None:
+    """A parked phase started again keeps its task status; the stage clock must not count from days ago."""
+    from nightshift.engine.deck import later_ts
+    from nightshift.events import Event, EventBus
+
+    with _store(tmp_path) as store:
+        store.connection.execute(
+            "INSERT INTO task_transitions (task_id, from_status, to_status, reason, actor, idempotency_key, created_at)"
+            " VALUES ('task', 'RUNNING', 'REVIEWING', 'r', 'engine', 'k1', '2026-12-02T16:37:51+00:00')"
+        )
+        store.connection.commit()
+        assert _task(store)["stageStartedAt"] == "2026-12-02T16:37:51+00:00"
+        EventBus(store).emit(Event(kind="phase.started", phase_id="phase", plain_text="Started again"))
+        restarted = store.latest_event_ts("phase.started", "phase")
+        assert restarted and _task(store)["stageStartedAt"] == restarted
+
+    assert later_ts("2026-12-02T16:37:51+00:00", None) == "2026-12-02T16:37:51+00:00"
+    assert later_ts(None, "2026-12-05T08:51:27Z") == "2026-12-05T08:51:27Z"
+    assert later_ts("2026-12-05T09:00:00Z", "2026-12-05T08:51:27Z") == "2026-12-05T09:00:00Z"

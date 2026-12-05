@@ -14,6 +14,7 @@ from nightshift.engine.pipeline_economics import (
     compute_entry_total_cost_usd_est,
     min_threshold_for_risk,
 )
+from nightshift.engine.deck import later_ts
 from nightshift.engine.pipeline_review import tier_for_engine
 from nightshift.events import Event, EventBus
 from nightshift.modules.base import ModuleBase
@@ -79,6 +80,7 @@ def _parse_ts(value: Any) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
+
 # Which stage the time spent in each task status measures. VERIFYING covers watching CI and everything the
 # engine does while it waits (triage, self-healing fixes, the independent review), so its span is MECHANICAL
 # only after those operations' own recorded time is taken out. REVIEWING is the merge-gate check (GATES);
@@ -132,8 +134,12 @@ def _open_verifying_operation_seconds(
     *,
     created_at: Any = None,
     ledger_rows: list[dict[str, Any]] | None = None,
+    clock_start: Any = None,
 ) -> float:
     """Seconds of triage, fix and review that ran inside the VERIFYING span still open now (0 otherwise).
+
+    ``clock_start`` is where the live clock starts (a restarted phase starts it later than the status change);
+    operations from before it are not on that clock, so they are not taken off it.
 
     The live card takes these out of the running status clock, so it shows checks time only, the same split
     _stage_seconds() uses for finished spans. Operations from earlier verifications are not counted again.
@@ -141,7 +147,7 @@ def _open_verifying_operation_seconds(
     points = _status_points(transitions, created_at)
     if not points or points[-1][0] != "VERIFYING":
         return 0.0
-    start = _parse_ts(points[-1][1])
+    start = _parse_ts(later_ts(points[-1][1], clock_start))
     if start is None:
         return 0.0
     ops = _inside_verifying_operations(attempts, ledger_rows)
@@ -320,6 +326,9 @@ class PipelineLedgerService:
             transitions = self._store.list_task_transitions(tid)
             stage_start = next((tr["created_at"] for tr in reversed(transitions)
                                 if tr["to_status"] == t["status"]), None)
+            # A parked phase started again keeps its task status, so the status clock would count from the
+            # first start; the current stage cannot have begun before the phase's latest start.
+            stage_start = later_ts(stage_start, self._store.latest_event_ts("phase.started", str(t.get("phase_id") or "")))
 
             task_payload = {
                 "id": tid,
@@ -340,7 +349,8 @@ class PipelineLedgerService:
                     transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
                 ),
                 "openStageOperationSeconds": _open_verifying_operation_seconds(
-                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
+                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows,
+                    clock_start=stage_start,
                 ),
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
