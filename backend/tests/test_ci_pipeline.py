@@ -464,6 +464,8 @@ async def test_ci_fixer_loaded_on_demand_when_resuming_at_ci_watch(tmp_path: Pat
         vcs.add_pr("feat/p1", number=130)
         vcs.ci_results[130] = [False, False, True]
         sched = Scheduler(store, QuotaLedger(store))
+        # Only agy is usable, as on the owner's laptop; CI machines have no engines installed.
+        sched.is_engine_available = lambda engine, model="": engine.startswith("agy")
         agy = FakeRunner.success("agy")
         asked: list[str] = []
 
