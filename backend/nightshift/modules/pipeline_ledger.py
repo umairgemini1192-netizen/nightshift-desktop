@@ -134,8 +134,12 @@ def _open_verifying_operation_seconds(
     *,
     created_at: Any = None,
     ledger_rows: list[dict[str, Any]] | None = None,
+    clock_start: Any = None,
 ) -> float:
     """Seconds of triage, fix and review that ran inside the VERIFYING span still open now (0 otherwise).
+
+    ``clock_start`` is where the live clock starts (a restarted phase starts it later than the status change);
+    operations from before it are not on that clock, so they are not taken off it.
 
     The live card takes these out of the running status clock, so it shows checks time only, the same split
     _stage_seconds() uses for finished spans. Operations from earlier verifications are not counted again.
@@ -143,7 +147,7 @@ def _open_verifying_operation_seconds(
     points = _status_points(transitions, created_at)
     if not points or points[-1][0] != "VERIFYING":
         return 0.0
-    start = _parse_ts(points[-1][1])
+    start = _parse_ts(later_ts(points[-1][1], clock_start))
     if start is None:
         return 0.0
     ops = _inside_verifying_operations(attempts, ledger_rows)
@@ -345,7 +349,8 @@ class PipelineLedgerService:
                     transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
                 ),
                 "openStageOperationSeconds": _open_verifying_operation_seconds(
-                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
+                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows,
+                    clock_start=stage_start,
                 ),
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
