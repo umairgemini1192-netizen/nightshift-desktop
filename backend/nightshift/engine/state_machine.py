@@ -25,6 +25,7 @@ from nightshift.engine.ci import CiPipelineManager, CiWatchResult
 from nightshift.engine.deck import generate_deck_data, write_morning_digest
 from nightshift.ledger import record_run_lesson_occurrences
 from nightshift.engine.lesson_prompts import append_lessons
+from nightshift.standards import startup_standards
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_contracts import MergeGate, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
@@ -475,6 +476,10 @@ class EngineStateMachine:
                     min_build_duration_seconds=project.min_build_duration_seconds,
                     screenshot_manifest_path=project.screenshot_manifest_path,
                 )
+
+            # Resolve repository and project first, then load shared + project lessons (start and resume).
+            startup_standards(self.store, self.events, project_id=project.id, repo=project.repo,
+                              moment="start" if reset_breaker else "resume")
 
             self.scheduler.max_implement_attempts = int(self.store.get_setting("guard.maxAttempts", str(self.scheduler.max_implement_attempts)))
             self.scheduler.max_ci_fix_rounds = int(self.store.get_setting("guard.maxCiRetries", str(self.scheduler.max_ci_fix_rounds)))

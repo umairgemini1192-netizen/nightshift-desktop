@@ -14,7 +14,8 @@ ERROR_TAXONOMY = ('ci_test_failure', 'build_failure', 'review_p1', 'review_p2',
                   'timeout', 'quota', 'login', 'internet', 'merge_conflict',
                   'flaky', 'gate_blocked', 'owner_rejected', 'unclassified')
 
-DIMENSIONS = frozenset({'project', 'language', 'file_area', 'stage', 'error_type'})
+DIMENSIONS = frozenset({'project', 'language', 'file_area', 'stage', 'error_type',
+                        'role', 'platform', 'task', 'severity', 'standard'})
 
 
 def _now() -> str:
@@ -47,6 +48,29 @@ class LessonsLibrary:
             self.store.connection.execute(
                 'INSERT INTO lessons (id, kind, text, tags_json, replay_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
                 (id, kind, text, json.dumps(_tags(tags), sort_keys=True), json.dumps(replay, sort_keys=True), created_at))
+
+    def upsert(self, *, id: str, kind: str, text: str, tags: dict[str, list[str]], replay: dict[str, Any]) -> str:
+        """Insert or update one lesson by stable id. Keeps created_at and archived_at; never deletes.
+
+        Returns 'added', 'updated' or 'unchanged'.
+        """
+        if not isinstance(id, str) or not id.strip() or not isinstance(text, str) or not text.strip() or kind not in ('check', 'lesson') or not isinstance(replay, dict) or not replay:
+            raise ValueError('lesson requires an id, kind, text, tags and replay')
+        id, text = id.strip(), text.strip()
+        tags_json = json.dumps(_tags(tags), sort_keys=True)
+        replay_json = json.dumps(replay, sort_keys=True)
+        with self.store.connection:
+            row = self.store.connection.execute('SELECT kind, text, tags_json, replay_json FROM lessons WHERE id = ?', (id,)).fetchone()
+            if row is None:
+                self.store.connection.execute(
+                    'INSERT INTO lessons (id, kind, text, tags_json, replay_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+                    (id, kind, text, tags_json, replay_json, _now()))
+                return 'added'
+            if (row['kind'], row['text'], row['tags_json'], row['replay_json']) == (kind, text, tags_json, replay_json):
+                return 'unchanged'
+            self.store.connection.execute('UPDATE lessons SET kind = ?, text = ?, tags_json = ?, replay_json = ? WHERE id = ?',
+                                          (kind, text, tags_json, replay_json, id))
+            return 'updated'
 
     def list_lessons(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         query = 'SELECT * FROM lessons' + ('' if include_archived else ' WHERE archived_at IS NULL') + ' ORDER BY id'
