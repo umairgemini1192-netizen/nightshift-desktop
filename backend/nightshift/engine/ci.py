@@ -183,6 +183,12 @@ class CiPipelineManager:
         changed = self.vcs.list_changed_files(worktree_dir)
 
         async def look_reviewer(folder: Path, screen: str) -> LookVerdict:
+            if not self.scheduler.has_run_budget_remaining():
+                return LookVerdict(
+                    approved=False,
+                    error="Runaway protection: the run reached its maximum AI calls before the look review "
+                    "(raise Max AI calls per run in Settings, or resume in a new run).",
+                )
             engine, runner = self.select_reviewer(
                 active_engine, contributing_providers=contributing_providers, risk_class=risk_class, task_id=task_id
             )

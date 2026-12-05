@@ -425,3 +425,22 @@ def test_every_circleci_link_form_resolves_for_logs_and_reruns(monkeypatch: pyte
     ok, msg = ops.rerun_jobs(links[1:])
     assert ok, msg
     assert posted == [(f"https://circleci.com/api/v2/workflow/{WF}/rerun", {"jobs": [BUILD_JOB]})] * 2
+
+
+@pytest.mark.asyncio
+async def test_look_review_respects_the_run_call_budget(tmp_path: Path) -> None:
+    with Store(tmp_path / "db.sqlite") as store:
+        store.migrate()
+        store.set_setting(SCREEN_APPROVAL_SETTING, "auto")
+        ops = FakeEvidenceOps([[row("android-build", "pass"), row("android-ui-contract", "fail", UI_LINK)]])
+        reviewer = FakeRunner("codex", [RunnerResult(rc=0, stdout=APPROVE, stderr="")])
+        vcs, mgr, wt = setup(tmp_path, store, ops, {"agy": FakeRunner.success("agy"), "codex": reviewer})
+        mgr.scheduler.max_run_invocations = 5
+        mgr.scheduler.total_invocations_count = 5
+        vcs.ci_results[130] = [False, False]
+        res = await heal(mgr, tmp_path, wt)
+        assert res.passed is False
+        assert res.block_reason == "look_review_failed"
+        assert "maximum AI calls" in res.detail
+        assert reviewer.calls == []
+        assert mgr.scheduler.total_invocations_count == 5
