@@ -153,7 +153,8 @@ export default function MissionControlPage() {
     const poll = window.setInterval(load, 5000);
     return () => { active = false; window.clearInterval(poll); };
   }, [bridge, snapshot.activeProjectId]);
-  const liveTask = useMemo(() => pickLiveTask(pipelineTasks), [pipelineTasks]);
+  const currentPhaseId = snapshot.deck?.now?.phase_id ?? null;
+  const liveTask = useMemo(() => pickLiveTask(pipelineTasks, currentPhaseId), [pipelineTasks, currentPhaseId]);
   const activeRepo = snapshot.projects?.find((p) => p.id === snapshot.activeProjectId)?.repo || null;
   useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 1000);

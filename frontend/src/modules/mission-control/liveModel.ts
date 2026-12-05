@@ -139,8 +139,14 @@ export function formatClock(ms: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/** Pick the task the dashboard should follow: a running one first, then any blocked or failed one, then the first. */
-export function pickLiveTask(tasks: PipelineTaskItem[]): PipelineTaskItem | null {
+/**
+ * Pick the task the dashboard should follow. The phase the engine reports as current (the hero card) wins,
+ * so both panels always describe the same phase; otherwise a running task, then a blocked or failed one,
+ * then the first.
+ */
+export function pickLiveTask(tasks: PipelineTaskItem[], currentPhaseId?: string | null): PipelineTaskItem | null {
+  const current = currentPhaseId ? tasks.find((t) => t.phaseId === currentPhaseId) : undefined;
+  if (current) return current;
   return (
     tasks.find((t) => t.stages.some((s) => s.status === "running")) ??
     tasks.find((t) => t.stages.some((s) => s.status === "failed" || s.status === "blocked")) ??

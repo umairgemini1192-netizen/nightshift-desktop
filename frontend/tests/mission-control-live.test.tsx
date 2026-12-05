@@ -102,6 +102,15 @@ describe("live model", () => {
     expect(pickLiveTask([])).toBeNull();
   });
 
+  it("follows the phase the hero card shows, so both panels describe the same phase", () => {
+    const other = task("other", ["done", "running", "pending", "pending"]);
+    const current = task("current", ["done", "done", "pending", "pending"], [], { phaseId: "p-current" });
+    expect(pickLiveTask([other, current], "p-current")?.id).toBe("current");
+    // No current phase, or no task for it: fall back to the running task.
+    expect(pickLiveTask([other, current], null)?.id).toBe("other");
+    expect(pickLiveTask([other, current], "p-missing")?.id).toBe("other");
+  });
+
   it("keeps the newest CircleCI result per job", () => {
     const t = task("c", ["done", "done", "running", "pending"], [], {
       evidence: [

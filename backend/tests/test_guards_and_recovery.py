@@ -675,3 +675,36 @@ async def test_ci_fix_diff_guard_runs_before_independent_review(tmp_path: Path) 
         assert rows[0]["status"] == "PARKED"
         assert "Diff guard failed" in rows[0]["detail"]
         assert not vcs.merged_prs
+
+
+def test_retired_phases_never_show_as_running_or_next(tmp_path: Path) -> None:
+    """A retired phase left mid-run (verifying_build) is not 'now', not 'next', and not live work."""
+    from nightshift.modules.pipeline_ledger import PipelineLedgerService
+
+    with Store(tmp_path / "deck_retired.db") as store:
+        store.migrate()
+        store.create_project("proj_x", "NightShift", "o/x", str(tmp_path))
+        store.create_plan("plan_x", "proj_x", "Plan")
+        store.upsert_phase("old", "plan_x", "Old phase", "feat/old", status="verifying_build")
+        store.upsert_phase("old_next", "plan_x", "Old next", "feat/old-next", status="pending")
+        store.upsert_phase("live", "plan_x", "Live phase", "feat/live", status="pending")
+        for pid in ("old", "live"):
+            store.create_task_with_contract(
+                task_id=f"task-{pid}", phase_id=pid, plan_id="plan_x", title=pid, branch=f"feat/{pid}",
+                risk_class="business_logic", owner_approval_required=False,
+            )
+        store.retire_phase("old")
+        store.retire_phase("old_next")
+
+        deck = generate_deck_data(store, "proj_x")
+        assert deck["now"]["phase"] is None
+        assert deck["now"]["phase_id"] is None
+        assert [n["phase_id"] for n in deck["next"]] == ["live"]
+
+        store.upsert_phase("live", "plan_x", "Live phase", "feat/live", status="running")
+        deck = generate_deck_data(store, "proj_x")
+        assert deck["now"]["phase_id"] == "live"
+
+        overview = PipelineLedgerService(store).get_overview(project_id="proj_x")
+        assert [t["phaseId"] for t in overview["activeTasks"]] == ["live"]
+        assert {t["phaseId"] for t in overview["taskLedger"]} == {"old", "live"}

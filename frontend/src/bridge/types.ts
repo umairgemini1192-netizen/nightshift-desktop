@@ -105,6 +105,8 @@ export interface DeckPayload {
     why?: string | null;
     eta?: string | null;
     risk_class?: string | null;
+    /** Id of the phase the hero card shows; Live steps follows the same phase. */
+    phase_id?: string | null;
     pipeline_stage?: string | null;
     phase_started_at?: string | null;
     stage_started_at?: string | null;

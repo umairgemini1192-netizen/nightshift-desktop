@@ -261,7 +261,9 @@ class PipelineLedgerService:
             }
             _apply_phase_halt(self._store, t, task_payload)
             task_ledger.append(task_payload)
-            if str(t["status"]) not in ("RELEASED",):
+            phase_row = self._store.get_phase(str(t["phase_id"])) or {}
+            # Retired phases keep their history in the ledger but are never shown as live work.
+            if str(t["status"]) not in ("RELEASED",) and not phase_row.get("retired_at"):
                 active_tasks.append(task_payload)
 
         # Model scores
