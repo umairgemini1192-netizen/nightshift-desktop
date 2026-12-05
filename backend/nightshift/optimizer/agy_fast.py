@@ -3,13 +3,16 @@
 agy-fast is ONLY enabled if an automated probe proves that Antigravity (agy)
 can load the plugin per run via a session-only settings flag (--settings) or a
 project-local folder WITHOUT modifying ~/.gemini/config (verified by hashing
-all files in ~/.gemini/config before and after the probe).
+all files in ~/.gemini/config before and after the probe), or that the owner
+already installed the approved version in Antigravity's own plugins folder
+(checked read-only with ``agy plugin list``; Night-Shift never installs it there).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -189,6 +192,39 @@ def probe_agy_isolation(
                 candidates_tried=tried,
             )
 
+        # Candidate 3: the approved version is already installed and enabled in Antigravity's plugins folder.
+        # The owner approved that install (it is a global change Night-Shift itself never makes); this check
+        # only reads the plugin list and still refuses if anything under ~/.gemini/config changes.
+        if not any_global_mutation:
+            tried.append("global_plugin")
+            before_list = snapshot_directory_hashes(global_config_dir)
+            rc3, out3, _err3, timed_out3 = exec_fn([agy_binary, "plugin", "list"], project_dir, base_env, timeout_seconds)
+            mutated_list = before_list != snapshot_directory_hashes(global_config_dir)
+            any_global_mutation = any_global_mutation or mutated_list
+            match = re.search(r"agy-fast \(enabled, v?([0-9][0-9A-Za-z.\-]*)\)", out3 or "")
+            if not mutated_list and rc3 == 0 and not timed_out3 and match:
+                if match.group(1) == spec.version:
+                    return IsolationProbeResult(
+                        passed=True,
+                        method="global_plugin",
+                        reason=(
+                            f"agy-fast {spec.version} is installed and enabled in Antigravity's plugins folder "
+                            "(owner-approved install). Night-Shift only checked it and changed no configuration."
+                        ),
+                        global_config_modified=False,
+                        candidates_tried=tried,
+                    )
+                return IsolationProbeResult(
+                    passed=False,
+                    method="none",
+                    reason=(
+                        f"agy-fast {match.group(1)} is installed in Antigravity, but Night-Shift only allows the "
+                        f"approved version {spec.version}. It stays disabled until the versions match."
+                    ),
+                    global_config_modified=False,
+                    candidates_tried=tried,
+                )
+
     if any_global_mutation:
         reason = (
             "agy-fast stayed disabled because probing Antigravity modified ~/.gemini/config. "
@@ -240,6 +276,10 @@ def build_agy_fast_session_args(
             encoding="utf-8",
         )
         return ["--settings", str(settings_path)], env
+
+    if method == "global_plugin":
+        # Antigravity already loads the owner-installed plugin in every session: nothing to add per run.
+        return [], env
 
     if method == "project_local":
         local_dir = worktree_dir / ".nightshift" / "agy_fast_plugin"
