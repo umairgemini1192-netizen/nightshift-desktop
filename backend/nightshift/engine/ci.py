@@ -142,6 +142,18 @@ class CiPipelineManager:
         except Exception as exc:  # a failed push (e.g. flaky network) must not abort the heal loop
             logger.warning("Could not push %s: %s", label, exc)
 
+    def _runner_for(self, engine: str) -> Runner | None:
+        """The runner for an engine, loading it on demand when this run never started it."""
+        runner = self.runners.get(engine) or self.runners.get(engine.split("-")[0])
+        if runner is None and self.runner_resolver is not None:
+            try:
+                runner = self.runner_resolver(engine)
+            except Exception:
+                runner = None
+            if runner is not None:
+                self.runners[engine] = runner
+        return runner
+
     def sync_pr_body(self, repo: str, pr_number: int, worktree_dir: Path) -> None:
         """Use the agent's ``.nightshift/pr_body.md`` as the PR description, keeping any ui-review block."""
         if self.evidence_ops is None:
@@ -774,7 +786,7 @@ class CiPipelineManager:
                                     block_reason="no_fixer_available",
                                 )
                             active_engine = choice.engine
-                            runner_obj = self.runners.get(active_engine) or self.runners.get(active_engine.split("-")[0])
+                            runner_obj = self._runner_for(active_engine)
                             if not runner_obj:
                                 return CiWatchResult(
                                     passed=False,
@@ -878,7 +890,7 @@ class CiPipelineManager:
                             if not choice:
                                 return CiWatchResult(passed=False, rounds_used=round_num, detail="No engine available for review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             active_engine = choice.engine
-                            runner_obj = self.runners.get(active_engine) or self.runners.get(active_engine.split("-")[0])
+                            runner_obj = self._runner_for(active_engine)
                             if not runner_obj:
                                 return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected review fixer {active_engine} is unavailable.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             self.scheduler.record_invocation()
@@ -1100,7 +1112,7 @@ class CiPipelineManager:
             )
             prompt_file.write_text(fix_prompt, encoding="utf-8")
 
-            runner = self.runners.get(active_engine) or self.runners.get(active_engine.split("-")[0])
+            runner = self._runner_for(active_engine)
             if not runner:
                 return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected CI fixer {active_engine} is unavailable.", last_engine=active_engine)
 
