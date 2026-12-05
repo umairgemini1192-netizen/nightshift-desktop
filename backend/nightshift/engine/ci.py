@@ -104,6 +104,13 @@ class CiPipelineManager:
         if self.scheduler.router is not None and runners:
             self.scheduler.router.register_runners(runners)
 
+    def push_fixer_work(self, worktree_dir: Path, branch: str, label: str) -> None:
+        """Commit and push a fixer's work, since a fixer without GitHub access only commits locally."""
+        try:
+            self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: {label}")
+        except Exception as exc:  # a failed push (e.g. flaky network) must not abort the heal loop
+            logger.warning("Could not push %s: %s", label, exc)
+
     def select_reviewer(
         self,
         implementer_engine: str,
@@ -527,7 +534,7 @@ class CiPipelineManager:
                             )
                             fix_review_prompt = (
                                 f"{guardrail_header}\n\nIndependent reviewer ({rev_engine_name}) found blocking [P1] issues:\n"
-                                f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}`."
+                                f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}` (if GitHub is unreachable, commit locally; Night-Shift pushes)."
                             )
                             prompt_path = worktree_dir / ".nightshift_prompt.md"
                             fix_review_prompt = append_lessons(
@@ -609,6 +616,7 @@ class CiPipelineManager:
                                     wall_seconds=round(active_time() - fix_t0, 3),
                                     outcome="ok" if fix_res.rc == 0 else "retry",
                                 )
+                            self.push_fixer_work(worktree_dir, branch, f"review fix round {round_num + 1}")
                             continue
 
                         verified_reviewer_engine = rev_engine_name
@@ -648,7 +656,7 @@ class CiPipelineManager:
                             findings_text = "\n".join(f"- {f.message}" for f in p1_findings)
                             fix_review_prompt = (
                                 f"{guardrail_header}\n\nIndependent reviewer ({rev_engine_name}) found blocking [P1] issues:\n"
-                                f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}`."
+                                f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}` (if GitHub is unreachable, commit locally; Night-Shift pushes)."
                             )
                             prompt_path = worktree_dir / ".nightshift_prompt.md"
                             fix_review_prompt = append_lessons(
@@ -688,6 +696,7 @@ class CiPipelineManager:
                                 all_contributing_providers.add(fix_prov)
                             await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
                             await asyncio.sleep(0)
+                            self.push_fixer_work(worktree_dir, branch, f"review fix round {round_num + 1}")
                             # Re-verify CI after review fix
                             continue
 

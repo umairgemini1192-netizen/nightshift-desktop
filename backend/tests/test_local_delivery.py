@@ -93,3 +93,20 @@ def test_real_delivery_commits_uncommitted_work_pushes_and_skips_an_empty_branch
 
     ok, note = client.deliver_local_work("o/r", wt, "main", "T", "B")
     assert ok is False and "protected" in note
+
+
+def test_push_fixer_work_pushes_and_never_raises(tmp_path: Path) -> None:
+    from nightshift.engine.ci import CiPipelineManager
+
+    vcs = FakeGitGh()
+    mgr = CiPipelineManager.__new__(CiPipelineManager)
+    mgr.vcs = vcs
+    mgr.push_fixer_work(tmp_path, "feat/x", "review fix round 1")
+    assert vcs.checkpoints[-1]["message"] == "nightshift: review fix round 1"
+    assert vcs.branches["feat/x"] == vcs.checkpoints[-1]["sha"]
+
+    def boom(*_a: object, **_k: object) -> str:
+        raise RuntimeError("network down")
+
+    vcs.create_checkpoint_commit_and_push = boom  # type: ignore[method-assign]
+    mgr.push_fixer_work(tmp_path, "feat/x", "review fix round 2")  # logged, not raised

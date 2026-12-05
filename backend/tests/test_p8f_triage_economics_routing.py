@@ -1156,6 +1156,8 @@ async def test_task_attempt_and_fix_counters_enforce_contract_budgets(
     assert not rev_res.passed
     assert review_fix_calls == 1
     assert store_rev.get_task("t-cap-rev")["review_fix_rounds"] == 1
+    # A fixer that cannot reach GitHub only commits locally; Night-Shift pushes its work.
+    assert any("review fix round 1" in c["message"] for c in vcs_rev.checkpoints)
 
 
 def test_failed_attempts_excluded_from_acceptance_credit_and_escalation_costs_attributed(tmp_path: Path) -> None:
