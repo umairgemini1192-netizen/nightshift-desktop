@@ -453,3 +453,43 @@ def test_worktree_reuses_unpushed_local_checkpoint(tmp_path: Path) -> None:
     SubprocessGitGh().prepare_worktree(repo, worktree, "feat/checkpoint")
     assert git(worktree, "rev-parse", "HEAD") == checkpoint
     assert (worktree / "checkpoint.txt").read_text() == "work"
+
+@pytest.mark.asyncio
+async def test_ci_fixer_loaded_on_demand_when_resuming_at_ci_watch(tmp_path: Path) -> None:
+    """A run that resumes an open PR skips coding, so no runner was started yet: the fixer loads on demand."""
+    db = tmp_path / "ci_resume.db"
+    with Store(db) as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/p1", number=130)
+        vcs.ci_results[130] = [False, False, True]
+        sched = Scheduler(store, QuotaLedger(store))
+        agy = FakeRunner.success("agy")
+        asked: list[str] = []
+
+        def resolver(engine: str):
+            asked.append(engine)
+            return agy if engine.startswith("agy") else None
+
+        runners: dict = {}
+        ci_mgr = CiPipelineManager(vcs, store, sched, runners, runner_resolver=resolver)
+        wt = tmp_path / "wt"
+        wt.mkdir()
+
+        res = await ci_mgr.watch_and_heal(
+            repo="owner/repo",
+            local_repo=tmp_path,
+            worktree_dir=wt,
+            phase_id="p1",
+            phase_title="Phase 1",
+            branch="feat/p1",
+            pr_number=130,
+            initial_engine="agy",
+            risk=RiskAssessment(level="low"),
+        )
+        assert "is unavailable" not in (res.detail or "")
+        assert res.passed is True
+        assert asked and asked[0].startswith("agy")
+        assert agy.calls
+        # Loaded once, then reused from the runner map.
+        assert len(asked) == 1
