@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../src/app/store";
 import { MockBridge } from "../src/bridge/mockBridge";
-import type { PipelineLedgerOverview, PipelineTaskItem } from "../src/bridge/types";
+import type { PipelineLedgerOverview, PipelineStageSegmentItem, PipelineTaskItem } from "../src/bridge/types";
 import MissionControlPage from "../src/modules/mission-control/Page";
 import { LivePhaseCard } from "../src/modules/mission-control/LivePhaseCard";
 import {
@@ -197,6 +197,28 @@ describe("Live steps card with partial timing history", () => {
     const timed = Object.fromEntries(ids.map((id, i) => [id, i === ids.length - 1 ? 0 : 60]));
     const model = buildLiveModel(live, [task("old", ["done", "done", "done", "done"], [], { stageSeconds: timed })], Date.now());
     expect(model.steps[ids.length - 1].typicalSeconds).toBe(0);
+    expect(model.timeLeftComplete).toBe(true);
+  });
+
+  it("keeps review and fix time out of the verifying clock, like the finished-stage history does", () => {
+    const now = Date.parse("2026-12-05T03:00:00Z");
+    const stage = (id: string, status: PipelineStageSegmentItem["status"]) => ({ id, label: id.toLowerCase(), role: "r", executor: "AI", status });
+    const ids = ["MECHANICAL", "REVIEW", "GATES"];
+    const live = task("v", [], [], {
+      stages: [stage("MECHANICAL", "running"), stage("REVIEW", "pending"), stage("GATES", "pending")],
+      stageStartedAt: "2026-12-05T02:52:00Z", // verifying for 8 minutes
+      stageSeconds: { REVIEW: 360 }, // of which the review took 6
+    });
+    const old = task("old", [], [], {
+      stages: ids.map((id) => stage(id, "done")),
+      stageSeconds: { MECHANICAL: 240, REVIEW: 360, GATES: 0 },
+    });
+    const model = buildLiveModel(live, [old], now);
+    expect(model.runningSeconds).toBe(120);
+    expect(model.steps[0]).toMatchObject({ spentSeconds: 120, remainingSeconds: 120 });
+    expect(model.steps[1].spentSeconds).toBe(360);
+    // 2 minutes left on the checks; the review already took its usual time.
+    expect(model.timeLeftSeconds).toBe(120);
     expect(model.timeLeftComplete).toBe(true);
   });
 

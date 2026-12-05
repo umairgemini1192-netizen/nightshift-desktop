@@ -72,15 +72,26 @@ export function typicalStageSeconds(history: PipelineTaskItem[], excludeTaskId?:
   return out;
 }
 
+/**
+ * Steps the engine runs while the task is still verifying (CI is being watched): their own recorded time is
+ * kept apart from MECHANICAL, the same way the backend splits the finished-stage history.
+ */
+const INSIDE_MECHANICAL = ["TRIAGE", "FIX", "REVIEW"];
+
 export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem[], nowMs: number): LiveModel {
   const typical = typicalStageSeconds(history, task.id);
   const startedMs = task.stageStartedAt ? Date.parse(task.stageStartedAt) : Number.NaN;
-  const runningSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : null;
+  const statusSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : null;
   let timeLeft = 0;
   let anyKnown = false;
   let complete = true;
 
   const spent = stageSecondsOf(task);
+  const runningId = task.stages.find((s) => s.status === "running")?.id;
+  const verifying = runningId === "MECHANICAL";
+  // While verifying, the status clock also covers triage, fixes and the review that already ran inside it.
+  const insideSpent = verifying ? INSIDE_MECHANICAL.reduce((sum, id) => sum + (spent[id] ?? 0), 0) : 0;
+  const runningSeconds = statusSeconds === null ? null : Math.max(0, statusSeconds - insideSpent);
   const steps: LiveStep[] = task.stages.map((stage) => {
     const recorded = spent[stage.id] ?? null;
     const typicalSeconds = typical[stage.id] ?? null;
@@ -99,7 +110,9 @@ export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem
       }
     } else if (stage.status === "pending" || stage.status === "blocked") {
       if (typicalSeconds !== null) {
-        timeLeft += typicalSeconds;
+        // A step that already spent time inside this verification only needs what it usually takes beyond that.
+        const already = verifying && INSIDE_MECHANICAL.includes(stage.id) ? (recorded ?? 0) : 0;
+        timeLeft += Math.max(0, typicalSeconds - already);
         anyKnown = true;
       } else {
         complete = false;
