@@ -75,7 +75,7 @@ def startup_event(store: Store) -> str:
 def test_snapshot_has_nine_lessons_rule_and_open_items_stay_open() -> None:
     text = SNAPSHOT.read_text(encoding="utf-8")
     doc = parse_standards(text)
-    assert doc.revision == "v1.0" and doc.date == "2026-12-05"
+    assert doc.revision == "v1.1" and doc.date == "2026-12-05"
     assert [l.id for l in doc.lessons] == IDS
     assert RULE in text and "reference material only" in text
     issues = parse_open_issues(text)
@@ -89,7 +89,7 @@ def test_entry_points_append_exact_rule_and_keep_existing_content() -> None:
         assert text.count(RULE) == 1, name
     agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert agents.startswith("# Rules for AI agents working in this repo")
-    assert "10. Never commit secrets" in agents and agents.rstrip().endswith(RULE)
+    assert "10. Never commit secrets" in agents and RULE in agents
     assert "@AGENTS.md" in (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 
 
@@ -170,7 +170,7 @@ async def test_engine_launch_delivers_lessons_before_work_and_logs_startup(tmp_p
         assert prompts and "Build shell" in prompts[0] and "LSN-001" in prompts[0] and "Shared standards" in prompts[0]
         kinds = [r["kind"] for r in store.list_events()]
         assert kinds.index("lessons.startup") < kinds.index("runner.completed")
-        assert "Lessons loaded at start: source repo_snapshot, revision v1.0" in startup_event(store)
+        assert "Lessons loaded at start: source repo_snapshot, revision v1.1" in startup_event(store)
 
 
 # ---------------------------------------------------------------- 2. same PR number, different repos
@@ -193,17 +193,17 @@ def test_same_pr_number_resolves_to_the_correct_repository(store: Store, tmp_pat
 def test_missing_drive_falls_back_to_snapshot_and_logs_source_and_revision(store: Store, tmp_path: Path) -> None:
     make_projects(store, tmp_path)
     payload = startup_standards(store, EventBus(store), project_id="nightshift-desktop", moment="start")
-    assert (payload["source"], payload["revision"], payload["fallback"]) == ("repo_snapshot", "v1.0", True)
+    assert (payload["source"], payload["revision"], payload["fallback"]) == ("repo_snapshot", "v1.1", True)
     assert payload["lesson_ids"] and "Drive master" in payload["warning"]
     logged = startup_event(store)
-    assert "source repo_snapshot" in logged and "revision v1.0" in logged and "LSN-001" in logged and "fallback" in logged
+    assert "source repo_snapshot" in logged and "revision v1.1" in logged and "LSN-001" in logged and "fallback" in logged
     # A Drive fetcher that raises is the same as no connection
     def broken() -> str:
         raise OSError("offline")
     assert load_standards(drive_fetcher=broken).source == "repo_snapshot"
     # Drive available -> drive_master, no fallback
     ok = load_standards(drive_fetcher=lambda: SNAPSHOT.read_text(encoding="utf-8"))
-    assert (ok.source, ok.fallback, ok.revision) == ("drive_master", False, "v1.0")
+    assert (ok.source, ok.fallback, ok.revision) == ("drive_master", False, "v1.1")
 
 
 def test_both_sources_unavailable_surfaces_warning(store: Store, tmp_path: Path) -> None:
@@ -268,16 +268,16 @@ def test_updated_lesson_reaches_fresh_session_through_refresh(store: Store, tmp_
     startup_standards(store, events, project_id="nightshift-desktop", moment="start")
     project = store.get_project("nightshift-desktop")
     old, _ = standards_prompt_section(store, role="coder", project=project)
-    assert "v1.0" in old and "NEW-PROBE-RULE" not in old
+    assert "v1.1" in old and "NEW-PROBE-RULE" not in old
     # Documented refresh: master first, bump revision, copy into the snapshot, re-seed, new session.
-    text = snap.read_text(encoding="utf-8").replace("Revision: v1.0 (2026-12-05)", "Revision: v1.1 (2026-12-06)", 1)
+    text = snap.read_text(encoding="utf-8").replace("Revision: v1.1 (2026-12-05)", "Revision: v1.2 (2026-12-06)", 1)
     text = text.replace("Report a tool as installed/ready only after", "NEW-PROBE-RULE: report a tool as installed/ready only after")
     text = text.replace("Required Behavior: Confirm the selected app", "Required Behavior: Confirm the selected app")
     snap.write_text(text, encoding="utf-8")
     refreshed = startup_standards(store, events, project_id="nightshift-desktop", moment="resume")
-    assert refreshed["revision"] == "v1.1" and refreshed["seeded"] == {"added": 0, "updated": 9}
+    assert refreshed["revision"] == "v1.2" and refreshed["seeded"] == {"added": 0, "updated": 9}
     fresh, ids = standards_prompt_section(store, role="coder", project=project)
-    assert "v1.1" in fresh and "v1.0" not in fresh and "LSN-001" in ids
+    assert "v1.2" in fresh and "v1.1" not in fresh and "LSN-001" in ids
     row = [l for l in LessonsLibrary(store).list_lessons() if l["id"] == "LSN-005"][0]
     assert "NEW-PROBE-RULE" in row["text"]
     assert len([l for l in LessonsLibrary(store).list_lessons() if l["id"].startswith("LSN-")]) == 9
@@ -326,3 +326,10 @@ def test_starter_snapshot_matches_repo_snapshot_lessons() -> None:
     repo = parse_standards(SNAPSHOT.read_text(encoding="utf-8"))
     assert starter == repo
     assert "Open Night-Shift Issues Tracker" not in (TEMPLATE / "LESSONS_SNAPSHOT.md").read_text(encoding="utf-8")
+
+
+def test_platform_rule_is_in_every_entry_file_and_the_snapshot() -> None:
+    root = SNAPSHOT.parent.parent
+    needle = "All app development goes through Night-Shift."
+    for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".ai/LESSONS_SNAPSHOT.md"):
+        assert (root / name).read_text(encoding="utf-8").count(needle) == 1, name
