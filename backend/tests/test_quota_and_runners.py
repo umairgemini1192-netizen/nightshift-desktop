@@ -531,3 +531,49 @@ def test_agent_probes_request_scrubbed_env(monkeypatch, tmp_path):
     assert all(kwargs["scrub_env"] is True for _, kwargs in calls)
     checker._runner(["gh", "auth", "status"], 5)
     assert calls[-1][1]["scrub_env"] is False
+
+
+def test_idle_watchdog_cpu_window_restarts_after_other_activity(tmp_path, monkeypatch):
+    """Long output-only stretches must not dilute later CPU use: 2% of a core after output still counts."""
+    import subprocess
+    from nightshift.runners import base
+
+    state = {"t": 0, "cpu": 0, "calls": 0, "killed": False}
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    monkeypatch.setattr(base, "resolve_bin", lambda _: "runner")
+    monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda _: None)
+    monkeypatch.setattr(base, "_process_cpu_time", lambda _: state["cpu"])
+    monkeypatch.setattr(base, "_kill_process_tree", lambda *args: state.update(killed=True))
+    monkeypatch.setattr(base, "SleepClock", lambda: type("Clock", (), {"elapsed": lambda self: state["t"]})())
+
+    output_calls, total_calls = 720, 1200  # one hour of output with no CPU, then forty minutes of CPU only
+
+    class Process:
+        pid = 42
+        returncode = 0
+
+        def __init__(self, **kwargs):
+            self.output = kwargs["stdout"]
+
+        def communicate(self, timeout):
+            if state["killed"]:
+                return None, None
+            state["calls"] += 1
+            if state["calls"] == total_calls:
+                return None, None
+            state["t"] += 5
+            if state["calls"] <= output_calls:
+                self.output.write(b".")
+                self.output.flush()
+            else:
+                state["cpu"] += int(0.02 * 5 * base._CPU_UNITS_PER_SECOND)
+            raise subprocess.TimeoutExpired("runner", timeout)
+
+    monkeypatch.setattr(base.subprocess, "Popen", lambda *args, **kwargs: Process(**kwargs))
+    rc, _out, err, timed_out = base.run_subprocess_with_timeout(
+        ["runner"], cwd=worktree, timeout_seconds=100_000, idle_limit_seconds=1200,
+    )
+    assert state["killed"] is False
+    assert (rc, timed_out) == (0, False)
+    assert not err.startswith(base.IDLE_HANG_MARKER)

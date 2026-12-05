@@ -420,7 +420,6 @@ def run_subprocess_with_timeout(
                                 needed = MIN_CPU_SHARE_FOR_ACTIVITY * (now - cpu_mark_at) * _CPU_UNITS_PER_SECOND
                                 if new_cpu - cpu_mark >= needed:
                                     last_activity = now
-                                    cpu_mark, cpu_mark_at = new_cpu, now
                             elif new_cpu is not None:
                                 cpu_mark, cpu_mark_at = new_cpu, now
                             sizes = new_sizes
@@ -429,6 +428,10 @@ def run_subprocess_with_timeout(
                                 if _worktree_changed(cwd, scan_since):
                                     last_activity = now
                                 scan_since, last_scan = scan_started, now
+                            if last_activity == now and new_cpu is not None:
+                                # Any activity starts a fresh CPU window, so earlier quiet time never dilutes
+                                # later CPU use; the window is at most the idle limit long.
+                                cpu_mark, cpu_mark_at = new_cpu, now
                             if now - last_activity >= idle_limit_seconds:
                                 _kill_process_tree(proc, job_handle)
                                 try:
