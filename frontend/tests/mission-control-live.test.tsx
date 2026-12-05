@@ -222,6 +222,17 @@ describe("Live steps card with partial timing history", () => {
     expect(model.timeLeftComplete).toBe(true);
   });
 
+  it("counts coding time from before a pause when working out time left", () => {
+    const now = Date.parse("2026-12-05T03:00:00Z");
+    const live = task("r", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: "2026-12-05T02:58:00Z", // resumed 2 minutes ago
+      stageSeconds: { CODE: 600 }, // 10 minutes coded before the pause
+    });
+    const old = task("old", ["done", "done", "done", "done"], [], { stageSeconds: { CODE: 900 } });
+    const model = buildLiveModel(live, [old], now);
+    expect(model.steps[1]).toMatchObject({ spentSeconds: 720, remainingSeconds: 180 });
+  });
+
   it("titles the card with a real middle dot, not a mis-encoded one", () => {
     const live = task("p9", ["done", "running", "pending", "pending"]);
     const { container } = render(<LivePhaseCard task={live} history={[]} nowMs={Date.now()} />);

@@ -102,7 +102,8 @@ export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem
     if (stage.status === "running") {
       if (runningSeconds !== null) spentSeconds = (recorded ?? 0) + runningSeconds;
       if (typicalSeconds !== null) {
-        remainingSeconds = Math.max(0, typicalSeconds - (runningSeconds ?? 0));
+        // Count time this step already spent before a pause too, not only the current status clock.
+        remainingSeconds = Math.max(0, typicalSeconds - (spentSeconds ?? 0));
         timeLeft += remainingSeconds;
         anyKnown = true;
       } else {
