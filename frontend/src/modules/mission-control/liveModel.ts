@@ -89,8 +89,9 @@ export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem
   const spent = stageSecondsOf(task);
   const runningId = task.stages.find((s) => s.status === "running")?.id;
   const verifying = runningId === "MECHANICAL";
-  // While verifying, the status clock also covers triage, fixes and the review that already ran inside it.
-  const insideSpent = verifying ? INSIDE_MECHANICAL.reduce((sum, id) => sum + (spent[id] ?? 0), 0) : 0;
+  // While verifying, the status clock also covers triage, fixes and the review that already ran inside this
+  // verification. Only those come off; earlier verifications were already split in the stage history.
+  const insideSpent = verifying ? Math.max(0, task.openStageOperationSeconds ?? 0) : 0;
   const runningSeconds = statusSeconds === null ? null : Math.max(0, statusSeconds - insideSpent);
   const steps: LiveStep[] = task.stages.map((stage) => {
     const recorded = spent[stage.id] ?? null;

@@ -428,6 +428,8 @@ export interface PipelineTaskItem {
   prNumber?: number | null;
   /** Seconds each finished stage took (from status history; a stage's own attempts win). */
   stageSeconds?: Record<string, number>;
+  /** Seconds of triage, fix and review inside the verification still running (0 when not verifying). */
+  openStageOperationSeconds?: number;
   headSha: string;
   contractSha256: string;
   contributingProviders: string[];

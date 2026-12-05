@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from nightshift.engine.pipeline_economics import (
@@ -97,6 +97,57 @@ _LEDGER_ROLE_STAGE: dict[str, str] = {"reviewer": "REVIEW", "fixer": "FIX", "rev
 _STAGE_ORDER = [st["id"] for st in PIPELINE_STAGES]
 
 
+def _inside_verifying_operations(
+    attempts: list[dict[str, Any]], ledger_rows: list[dict[str, Any]] | None
+) -> list[tuple[str, float, datetime | None]]:
+    """TRIAGE (task attempts), REVIEW and FIX (ledger wall time): stage, seconds and when each one started."""
+    ops: list[tuple[str, float, datetime | None]] = []
+    for a in attempts:
+        secs = float(a.get("wall_seconds") or 0.0)
+        if secs > 0 and str(a.get("stage") or "").upper() == "TRIAGE":
+            ops.append(("TRIAGE", secs, _parse_ts(a.get("started_at"))))
+    for row in ledger_rows or []:
+        stage = _LEDGER_ROLE_STAGE.get(str(row.get("role") or "").lower())
+        secs = float(row.get("wall_seconds") or 0.0)
+        if stage and secs > 0:
+            # A ledger row is written when its operation finishes.
+            recorded = _parse_ts(row.get("created_at"))
+            started = recorded - timedelta(seconds=secs) if recorded is not None else None
+            ops.append((stage, secs, started))
+    return ops
+
+
+def _status_points(transitions: list[dict[str, Any]], created_at: Any) -> list[tuple[str, Any]]:
+    """Each status the task entered and when, opened by its creation (tasks are created QUEUED)."""
+    points: list[tuple[str, Any]] = [(str(tr.get("to_status") or "").upper(), tr.get("created_at")) for tr in transitions]
+    first_from = str(transitions[0].get("from_status") or "").upper() if transitions else ""
+    if created_at and (not transitions or first_from == "QUEUED"):
+        points.insert(0, ("QUEUED", created_at))
+    return points
+
+
+def _open_verifying_operation_seconds(
+    transitions: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    *,
+    created_at: Any = None,
+    ledger_rows: list[dict[str, Any]] | None = None,
+) -> float:
+    """Seconds of triage, fix and review that ran inside the VERIFYING span still open now (0 otherwise).
+
+    The live card takes these out of the running status clock, so it shows checks time only, the same split
+    _stage_seconds() uses for finished spans. Operations from earlier verifications are not counted again.
+    """
+    points = _status_points(transitions, created_at)
+    if not points or points[-1][0] != "VERIFYING":
+        return 0.0
+    start = _parse_ts(points[-1][1])
+    if start is None:
+        return 0.0
+    ops = _inside_verifying_operations(attempts, ledger_rows)
+    return round(sum(secs for _s, secs, at in ops if at is not None and at >= start), 1)
+
+
 def _stage_seconds(
     transitions: list[dict[str, Any]],
     attempts: list[dict[str, Any]],
@@ -114,33 +165,23 @@ def _stage_seconds(
     failed) took 0 seconds on this task, which is recorded so estimates can count it. The span still open has
     no end yet and is left out.
     """
+    ops = _inside_verifying_operations(attempts, ledger_rows)
     own: dict[str, float] = {}
-    for a in attempts:
-        secs = float(a.get("wall_seconds") or 0.0)
-        stage = str(a.get("stage") or "").upper()
-        if secs > 0 and stage == "TRIAGE":
-            own[stage] = own.get(stage, 0.0) + secs
-    for row in ledger_rows or []:
-        stage = _LEDGER_ROLE_STAGE.get(str(row.get("role") or "").lower())
-        secs = float(row.get("wall_seconds") or 0.0)
-        if stage and secs > 0:
-            own[stage] = own.get(stage, 0.0) + secs
+    for stage, secs, _at in ops:
+        own[stage] = own.get(stage, 0.0) + secs
 
-    points: list[tuple[str, Any]] = [(str(tr.get("to_status") or "").upper(), tr.get("created_at")) for tr in transitions]
-    first_from = str(transitions[0].get("from_status") or "").upper() if transitions else ""
-    if created_at and (not transitions or first_from == "QUEUED"):
-        points.insert(0, ("QUEUED", created_at))
-
+    points = _status_points(transitions, created_at)
     out: dict[str, float] = {}
     for (status, began), (_next_status, ended) in zip(points, points[1:]):
         stage = _STATUS_TIMES_STAGE.get(status)
         start, end = _parse_ts(began), _parse_ts(ended)
         if stage is None or start is None or end is None or end <= start:
             continue
-        out[stage] = out.get(stage, 0.0) + (end - start).total_seconds()
-    inside_verifying = sum(own.get(s, 0.0) for s in ("TRIAGE", "FIX", "REVIEW"))
-    if "MECHANICAL" in out and inside_verifying:
-        out["MECHANICAL"] = max(0.0, out["MECHANICAL"] - inside_verifying)
+        span = (end - start).total_seconds()
+        if status == "VERIFYING":
+            # Only the operations that ran inside this span come out of it; each one is counted once.
+            span -= sum(secs for _s, secs, at in ops if at is not None and start <= at < end)
+        out[stage] = out.get(stage, 0.0) + max(0.0, span)
     out.update(own)
     result = {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
 
@@ -296,6 +337,9 @@ class PipelineLedgerService:
                 "stages": _build_stage_segments(t, attempts),
                 "stageStartedAt": stage_start,
                 "stageSeconds": _stage_seconds(
+                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
+                ),
+                "openStageOperationSeconds": _open_verifying_operation_seconds(
                     transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
                 ),
                 "evidence": ev_items,

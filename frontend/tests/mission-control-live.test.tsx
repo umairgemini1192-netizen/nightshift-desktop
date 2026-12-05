@@ -208,6 +208,7 @@ describe("Live steps card with partial timing history", () => {
       stages: [stage("MECHANICAL", "running"), stage("REVIEW", "pending"), stage("GATES", "pending")],
       stageStartedAt: "2026-12-05T02:52:00Z", // verifying for 8 minutes
       stageSeconds: { REVIEW: 360 }, // of which the review took 6
+      openStageOperationSeconds: 360,
     });
     const old = task("old", [], [], {
       stages: ids.map((id) => stage(id, "done")),
@@ -220,6 +221,12 @@ describe("Live steps card with partial timing history", () => {
     // 2 minutes left on the checks; the review already took its usual time.
     expect(model.timeLeftSeconds).toBe(120);
     expect(model.timeLeftComplete).toBe(true);
+
+    // Verifying again (the base moved): the earlier review was already split out of the history, so the
+    // fresh checks clock is not reduced by it a second time.
+    const again = { ...live, stageSeconds: { MECHANICAL: 240, REVIEW: 360 }, openStageOperationSeconds: 0,
+      stageStartedAt: "2026-12-05T02:58:00Z" };
+    expect(buildLiveModel(again, [old], now).steps[0].spentSeconds).toBe(360);
   });
 
   it("counts coding time from before a pause when working out time left", () => {

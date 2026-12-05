@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from nightshift.modules.pipeline_ledger import _stage_seconds
+from nightshift.modules.pipeline_ledger import _open_verifying_operation_seconds, _stage_seconds
 
 
 def _tr(frm: str, to: str, at: str) -> dict[str, str]:
@@ -19,12 +19,13 @@ def test_released_task_times_every_stage_by_what_each_status_covers() -> None:
         _tr("APPROVED", "MERGED", "2026-12-05T01:38:00+00:00"),
         _tr("MERGED", "RELEASED", "2026-12-05T01:48:00+00:00"),
     ]
-    attempts = [{"stage": "TRIAGE", "wall_seconds": 60.0}]
+    attempts = [{"stage": "TRIAGE", "wall_seconds": 60.0, "started_at": "2026-12-05T01:23:00+00:00"}]
+    # Ledger rows are written when the operation finishes.
     ledger = [
-        {"role": "fixer", "wall_seconds": 90.0},
-        {"role": "review_fixer", "wall_seconds": 30.0},
-        {"role": "reviewer", "wall_seconds": 180.0},
-        {"role": "coder", "wall_seconds": 999.0},  # coder time is already the RUNNING span
+        {"role": "fixer", "wall_seconds": 90.0, "created_at": "2026-12-05T01:26:00+00:00"},
+        {"role": "review_fixer", "wall_seconds": 30.0, "created_at": "2026-12-05T01:27:00+00:00"},
+        {"role": "reviewer", "wall_seconds": 180.0, "created_at": "2026-12-05T01:30:00+00:00"},
+        {"role": "coder", "wall_seconds": 999.0, "created_at": "2026-12-05T01:20:00+00:00"},  # already the RUNNING span
     ]
     seconds = _stage_seconds(transitions, attempts, created_at="2026-12-05T01:00:00+00:00", ledger_rows=ledger)
     assert seconds == {
@@ -63,3 +64,26 @@ def test_open_span_is_left_out_and_finished_stages_without_time_count_as_zero() 
 def test_a_task_still_queued_has_no_timing_yet() -> None:
     assert _stage_seconds([], [], created_at="2026-12-05T01:00:00Z") == {}
     assert _stage_seconds([], []) == {}
+
+def test_each_verification_only_loses_the_operations_that_ran_inside_it() -> None:
+    # Verified once with a 6 minute review, then the base moved and the task is verifying again.
+    transitions = [
+        _tr("QUEUED", "RUNNING", "2026-12-05T01:00:00Z"),
+        _tr("RUNNING", "VERIFYING", "2026-12-05T01:10:00Z"),
+        _tr("VERIFYING", "RUNNING", "2026-12-05T01:20:00Z"),
+        _tr("RUNNING", "VERIFYING", "2026-12-05T01:25:00Z"),
+    ]
+    ledger = [{"role": "reviewer", "wall_seconds": 360.0, "created_at": "2026-12-05T01:19:00Z"}]
+    seconds = _stage_seconds(transitions, [], created_at="2026-12-05T01:00:00Z", ledger_rows=ledger)
+    assert seconds["MECHANICAL"] == 240.0  # 10 minutes less the review inside that first verification
+    assert seconds["REVIEW"] == 360.0
+    # The open verification has had no operations yet, so the live clock is not reduced by the old review.
+    assert _open_verifying_operation_seconds(transitions, [], created_at="2026-12-05T01:00:00Z", ledger_rows=ledger) == 0.0
+
+    # A triage that started in the open verification does come off its clock.
+    attempts = [{"stage": "TRIAGE", "wall_seconds": 45.0, "started_at": "2026-12-05T01:27:00Z"}]
+    assert _open_verifying_operation_seconds(
+        transitions, attempts, created_at="2026-12-05T01:00:00Z", ledger_rows=ledger
+    ) == 45.0
+    # Not verifying now: nothing to take off.
+    assert _open_verifying_operation_seconds(transitions[:3], attempts, ledger_rows=ledger) == 0.0
