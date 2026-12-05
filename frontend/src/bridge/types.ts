@@ -424,6 +424,8 @@ export interface PipelineTaskItem {
   status: string;
   riskClass: string;
   prNumber?: number | null;
+  /** Seconds each finished stage took (from status history; a stage's own attempts win). */
+  stageSeconds?: Record<string, number>;
   headSha: string;
   contractSha256: string;
   contributingProviders: string[];

@@ -163,6 +163,29 @@ describe("Live steps card with partial timing history", () => {
     expect(doneBy).toHaveTextContent("--");
     expect(doneBy).toHaveTextContent("shown once every step has timing");
   });
+
+  it("learns every step's time from status history when only triage records attempts", () => {
+    const live = task("p10", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: new Date(Date.now() - 60000).toISOString(),
+      stageSeconds: { PLAN: 30 },
+    });
+    const ids = live.stages.map((s) => s.id);
+    const timed = Object.fromEntries(ids.map((id) => [id, 120]));
+    const history = [task("old", ["done", "done", "done", "done"], [], { stageSeconds: timed })];
+    const model = buildLiveModel(live, history, Date.now());
+    expect(model.timeLeftComplete).toBe(true);
+    expect(model.steps[0].spentSeconds).toBe(30);
+    expect(model.steps[0].typicalSeconds).toBe(120);
+    render(<LivePhaseCard task={live} history={history} nowMs={Date.now()} />);
+    expect(screen.getByText("Done by").parentElement!).toHaveTextContent(/about \d\d:\d\d/);
+  });
+
+  it("titles the card with a real middle dot, not a mis-encoded one", () => {
+    const live = task("p9", ["done", "running", "pending", "pending"]);
+    const { container } = render(<LivePhaseCard task={live} history={[]} nowMs={Date.now()} />);
+    expect(screen.getByText(`Live steps · ${live.title}`)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/Â|Ã|â€/);
+  });
 });
 
 describe("Mission Control live dashboard", () => {

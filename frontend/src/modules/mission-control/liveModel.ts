@@ -35,23 +35,31 @@ function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function secondsFor(attempts: PipelineAttemptItem[], stageId: string): number | null {
-  const own = attempts.filter((a) => a.stage === stageId && a.wallSeconds > 0);
-  if (own.length === 0) return null;
-  return own.reduce((sum, a) => sum + a.wallSeconds, 0);
+function attemptSeconds(attempts: PipelineAttemptItem[]): Record<string, number> {
+  const perStage: Record<string, number> = {};
+  for (const attempt of attempts) {
+    if (!(attempt.wallSeconds > 0)) continue;
+    perStage[attempt.stage] = (perStage[attempt.stage] ?? 0) + attempt.wallSeconds;
+  }
+  return perStage;
 }
 
-/** Median per-stage seconds across past tasks (each task's attempts at one stage are summed first). */
+/**
+ * Seconds each finished stage of a task took. The backend derives these from the task's status history
+ * (every task has one); older payloads without it fall back to the recorded attempts.
+ */
+function stageSecondsOf(task: PipelineTaskItem): Record<string, number> {
+  const fromAttempts = attemptSeconds(task.attempts ?? []);
+  const fromHistory = Object.fromEntries(Object.entries(task.stageSeconds ?? {}).filter(([, s]) => s > 0));
+  return { ...fromHistory, ...fromAttempts };
+}
+
+/** Median per-stage seconds across past tasks (each task's time at one stage is summed first). */
 export function typicalStageSeconds(history: PipelineTaskItem[], excludeTaskId?: string): Record<string, number> {
   const samples: Record<string, number[]> = {};
   for (const task of history) {
     if (task.id === excludeTaskId) continue;
-    const perStage: Record<string, number> = {};
-    for (const attempt of task.attempts ?? []) {
-      if (!(attempt.wallSeconds > 0)) continue;
-      perStage[attempt.stage] = (perStage[attempt.stage] ?? 0) + attempt.wallSeconds;
-    }
-    for (const [stage, seconds] of Object.entries(perStage)) {
+    for (const [stage, seconds] of Object.entries(stageSecondsOf(task))) {
       (samples[stage] ??= []).push(seconds);
     }
   }
@@ -71,8 +79,9 @@ export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem
   let anyKnown = false;
   let complete = true;
 
+  const spent = stageSecondsOf(task);
   const steps: LiveStep[] = task.stages.map((stage) => {
-    const recorded = secondsFor(task.attempts ?? [], stage.id);
+    const recorded = spent[stage.id] ?? null;
     const typicalSeconds = typical[stage.id] ?? null;
     const latest = [...(task.attempts ?? [])].reverse().find((a) => a.stage === stage.id);
     const engine = latest?.engineId || stage.executor;

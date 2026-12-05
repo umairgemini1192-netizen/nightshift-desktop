@@ -162,7 +162,7 @@ export function LivePhaseCard({
 
   return (
     <GlassCard
-      title={`Live steps Â· ${task.title}`}
+      title={`Live steps · ${task.title}`}
       icon="ListChecks"
       live={model.steps.some((s) => s.status === "running")}
     >

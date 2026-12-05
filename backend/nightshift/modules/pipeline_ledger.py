@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from nightshift.engine.pipeline_economics import (
@@ -66,6 +67,44 @@ def _build_stage_segments(task: dict[str, Any], attempts: list[dict[str, Any]]) 
             }
         )
     return segments
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _stage_seconds(transitions: list[dict[str, Any]], attempts: list[dict[str, Any]]) -> dict[str, float]:
+    """Seconds each finished stage took, from the task's recorded status changes.
+
+    Only TRIAGE writes per-stage attempts today, so the status history is the timing source every task has:
+    the time between entering a status and leaving it belongs to the stage that status stands for. Stages
+    with their own attempts keep the attempt time, and that time is taken out of the status it ran inside
+    (triage runs while the task is VERIFYING) so it is not counted twice. The stage still running has no
+    closing transition and is left out.
+    """
+    attempt_seconds: dict[str, float] = {}
+    for a in attempts:
+        secs = float(a.get("wall_seconds") or 0.0)
+        if secs > 0:
+            stage = str(a.get("stage") or "").upper()
+            attempt_seconds[stage] = attempt_seconds.get(stage, 0.0) + secs
+    out: dict[str, float] = {}
+    for current, following in zip(transitions, transitions[1:]):
+        status = str(current.get("to_status") or "").upper()
+        idx = _STATUS_TO_STAGE_INDEX.get(status)
+        start, end = _parse_ts(current.get("created_at")), _parse_ts(following.get("created_at"))
+        if idx is None or start is None or end is None or end <= start:
+            continue
+        stage = PIPELINE_STAGES[idx]["id"]
+        out[stage] = out.get(stage, 0.0) + (end - start).total_seconds()
+    if "MECHANICAL" in out and attempt_seconds.get("TRIAGE"):
+        out["MECHANICAL"] = max(0.0, out["MECHANICAL"] - attempt_seconds["TRIAGE"])
+    out.update(attempt_seconds)
+    return {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
 
 
 _HALTED_PHASE_STATES = {"parked": "PARKED", "stopped": "STOPPED"}
@@ -210,6 +249,7 @@ class PipelineLedgerService:
                 "maturity": overall_maturity,
                 "stages": _build_stage_segments(t, attempts),
                 "stageStartedAt": stage_start,
+                "stageSeconds": _stage_seconds(transitions, attempts),
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
                 "ciMinutesEstimate": ci_minutes,
