@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -27,6 +29,26 @@ REQUIRED_OSS_RTK_ASSET = "rtk-oss-x86_64-pc-windows-msvc.zip"
 REQUIRED_AGY_FAST_COMMIT = "fe635e1"
 
 DownloaderFn = Callable[[str, Path], Path]
+NpmInstallerFn = Callable[[Path, Path], None]
+
+
+def _default_npm_installer(package: Path, target_dir: Path) -> None:
+    """Install a verified npm package tarball into target_dir only (no global install, no install scripts)."""
+    npm = shutil.which("npm") or shutil.which("npm.cmd")
+    if npm is None:
+        raise RuntimeError("Node.js (npm) is not installed on this PC")
+    env = {**os.environ, **TELEMETRY_OFF_ENV, "npm_config_update_notifier": "false"}
+    subprocess.run(
+        [
+            npm, "install", "--prefix", str(target_dir), "--no-save", "--no-audit", "--no-fund",
+            "--ignore-scripts", "--omit=dev", "--loglevel=error", str(package),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=env,
+    )
 
 
 def default_tools_root() -> Path:
@@ -146,11 +168,13 @@ class ToolManager:
         tools_root: Path | None = None,
         lockfile_path: Path | None = None,
         downloader: DownloaderFn | None = None,
+        npm_installer: NpmInstallerFn | None = None,
     ) -> None:
         self._store = store
         self._tools_root = Path(tools_root) if tools_root is not None else default_tools_root()
         self._lockfile_path = resolve_lockfile_path(lockfile_path)
         self._downloader: DownloaderFn = downloader or _default_downloader
+        self._npm_installer: NpmInstallerFn = npm_installer or _default_npm_installer
         self._specs: dict[str, ToolSpec] = self._load_lockfile(self._lockfile_path)
 
     @staticmethod
@@ -366,11 +390,10 @@ class ToolManager:
                 )
 
         # Locate executable if extracted into a nested folder inside tdir.
-        resolved_exe = exe_path
-        if not resolved_exe.exists():
-            matches = list(tdir.rglob(spec.executable))
-            if matches:
-                resolved_exe = matches[0]
+        resolved_exe = self._find_executable(tdir, spec.executable)
+
+        if resolved_exe is None:
+            resolved_exe = exe_path
 
         self._record_state(
             tool_name,
@@ -387,6 +410,46 @@ class ToolManager:
             actual_sha256=actual,
             warning="",
         )
+
+    def install_package(self, tool_name: str) -> ToolVerificationResult:
+        """Set up a verified npm package (.tgz) so its command exists, inside the versioned tool dir only.
+
+        Downloading and checking the SHA-256 only stores the tarball; the command (for example ccusage.cmd)
+        appears under node_modules/.bin after npm installs that exact tarball. No global install, no install
+        scripts. Other artifact kinds need no setup and are only verified.
+        """
+        verified = self.ensure_installed(tool_name)
+        spec = self.get_spec(tool_name)
+        if not verified.ok or spec is None or not spec.artifact.lower().endswith(".tgz"):
+            return verified
+        if verified.executable_path is not None and verified.executable_path.exists():
+            return verified
+        try:
+            self._npm_installer(self.artifact_path(tool_name), self.tool_dir(tool_name))
+        except Exception as exc:
+            detail = str(getattr(exc, "stderr", "") or exc).strip()
+            warning = f"Could not set up {spec.display_name} {spec.version}: {detail[:300]}"
+            self._record_state(tool_name, enabled=False, warning=warning)
+            return ToolVerificationResult(
+                tool=tool_name,
+                ok=False,
+                installed_path=verified.installed_path,
+                expected_sha256=verified.expected_sha256,
+                actual_sha256=verified.actual_sha256,
+                warning=warning,
+            )
+        return self.verify_installed(tool_name)
+
+    @staticmethod
+    def _find_executable(tdir: Path, executable: str) -> Path | None:
+        direct = tdir / executable
+        if direct.exists():
+            return direct
+        bin_entry = tdir / "node_modules" / ".bin" / executable
+        if bin_entry.exists():
+            return bin_entry
+        matches = sorted(tdir.rglob(executable)) if tdir.exists() else []
+        return matches[0] if matches else None
 
     @staticmethod
     def _safe_extract_zip(archive: Path, target_dir: Path) -> None:

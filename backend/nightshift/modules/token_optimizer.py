@@ -181,14 +181,14 @@ class TokenOptimizerService:
         spec = self._manager.get_spec(tool_name)
         if spec is None:
             raise ValueError(f"Unknown token optimizer tool: {tool_name}")
-        result = self._manager.ensure_installed(tool_name)
+        result = self._manager.install_package(tool_name)
         usable = result.ok and result.executable_path is not None and result.executable_path.exists()
         warning = result.warning
         if result.ok and not usable:
             warning = f"{spec.display_name} was downloaded and verified, but its executable is not available."
         if usable:
             for dependency in spec.requires_tools:
-                dep = self._manager.ensure_installed(dependency)
+                dep = self._manager.install_package(dependency)
                 if not dep.ok or dep.executable_path is None or not dep.executable_path.exists():
                     usable = False
                     warning = dep.warning or f"Could not install {dependency}."

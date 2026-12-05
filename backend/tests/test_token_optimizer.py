@@ -655,3 +655,61 @@ def test_settings_truth_for_missing_verified_and_tampered_tool(tmp_path: Path) -
     item = service.get_state()["tools"][0]
     assert item["status"] == "hash_mismatch" and not item["enabled"]
     assert not store.get_token_tool_state("repomix")["enabled"]
+
+
+def test_install_sets_up_a_verified_npm_package_inside_the_tools_folder(tmp_path: Path) -> None:
+    """Install unpacks a checksum-verified .tgz with npm into the tool's own folder so its command exists."""
+    from nightshift.modules.token_optimizer import TokenOptimizerService
+
+    store = _make_store(tmp_path)
+    payload = b"pinned-ccusage-tarball"
+    lock = _write_lockfile(tmp_path, {"ccusage": {
+        "version": "15.2.0", "artifact": "ccusage-15.2.0.tgz", "url": "https://example.invalid/ccusage-15.2.0.tgz",
+        "sha256": hashlib.sha256(payload).hexdigest(), "executable": "ccusage.cmd", "auto_update": False,
+    }})
+    calls: list[tuple[Path, Path]] = []
+
+    def fake_npm(package: Path, target: Path) -> None:
+        calls.append((package, target))
+        bin_dir = target / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "ccusage.cmd").write_text("@echo off")
+
+    tools_root = tmp_path / "tools"
+    service = TokenOptimizerService(store, tools_root=tools_root, lockfile_path=lock)
+    service._manager = ToolManager(
+        store=store, tools_root=tools_root, lockfile_path=lock,
+        downloader=lambda _u, d: (d.write_bytes(payload), d)[1], npm_installer=fake_npm,
+    )
+    state = service.install_tool("ccusage")
+    assert state["installResult"] == {"ok": True, "warning": ""}
+    tool_dir = tools_root / "ccusage" / "15.2.0"
+    assert calls == [(tool_dir / "ccusage-15.2.0.tgz", tool_dir)]
+    assert service._manager.verify_installed("ccusage").executable_path == tool_dir / "node_modules" / ".bin" / "ccusage.cmd"
+
+    # Already set up: a second Install does not run npm again.
+    service.install_tool("ccusage")
+    assert len(calls) == 1
+
+
+def test_install_reports_why_an_npm_package_could_not_be_set_up(tmp_path: Path) -> None:
+    from nightshift.modules.token_optimizer import TokenOptimizerService
+
+    store = _make_store(tmp_path)
+    payload = b"pinned-repomix-tarball"
+    lock = _write_lockfile(tmp_path, {"repomix": {
+        "version": "0.3.9", "artifact": "repomix-0.3.9.tgz", "url": "https://example.invalid/repomix-0.3.9.tgz",
+        "sha256": hashlib.sha256(payload).hexdigest(), "executable": "repomix.cmd", "auto_update": False,
+    }})
+
+    def no_npm(_package: Path, _target: Path) -> None:
+        raise RuntimeError("Node.js (npm) is not installed on this PC")
+
+    service = TokenOptimizerService(store, tools_root=tmp_path / "tools", lockfile_path=lock)
+    service._manager = ToolManager(
+        store=store, tools_root=tmp_path / "tools", lockfile_path=lock,
+        downloader=lambda _u, d: (d.write_bytes(payload), d)[1], npm_installer=no_npm,
+    )
+    result = service.install_tool("repomix")["installResult"]
+    assert result["ok"] is False
+    assert "npm" in result["warning"] and "repomix" in result["warning"]
