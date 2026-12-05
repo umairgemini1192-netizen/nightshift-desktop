@@ -19,13 +19,15 @@ from nightshift.events import Event, EventBus
 from nightshift.modules.base import ModuleBase
 from nightshift.store import Store
 
+# The stage shown as running for each task status. It matches _STATUS_TIMES_STAGE below, so the live clock
+# and the remaining estimate always refer to the operation actually running.
 _STATUS_TO_STAGE_INDEX: dict[str, int] = {
-    "QUEUED": 0,      # PLAN done, awaiting CODE
-    "RUNNING": 1,     # CODE / FIX
-    "VERIFYING": 2,   # MECHANICAL / TRIAGE
-    "REVIEWING": 5,   # REVIEW
-    "APPROVED": 6,    # GATES done, awaiting MERGE
-    "MERGED": 7,      # MERGE done, awaiting RELEASE
+    "QUEUED": 0,      # PLAN
+    "RUNNING": 1,     # CODE
+    "VERIFYING": 2,   # MECHANICAL: CI checks, with triage, fixes and the independent review inside
+    "REVIEWING": 6,   # GATES: the merge-gate check
+    "APPROVED": 7,    # MERGE: gate passed, merging
+    "MERGED": 8,      # RELEASE: merged, publishing and smoke-testing the release
     "RELEASED": 8,    # RELEASE done
 }
 
@@ -77,18 +79,21 @@ def _parse_ts(value: Any) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
-# Which stage the time spent in each task status measures. This differs from the progress-bar map:
-# APPROVED is entered once the merge gate passed and left when the merge finished, so that time is MERGE;
-# MERGED is left when the release is published and smoke-tested, so that time is RELEASE. The review and
-# the gate check both run while the task is REVIEWING, so that time is REVIEW (GATES has no span of its own).
+# Which stage the time spent in each task status measures. VERIFYING covers watching CI and everything the
+# engine does while it waits (triage, self-healing fixes, the independent review), so its span is MECHANICAL
+# only after those operations' own recorded time is taken out. REVIEWING is the merge-gate check (GATES);
+# APPROVED is left when the merge finished (MERGE); MERGED is left when the release is published and
+# smoke-tested (RELEASE).
 _STATUS_TIMES_STAGE: dict[str, str] = {
     "QUEUED": "PLAN",
     "RUNNING": "CODE",
     "VERIFYING": "MECHANICAL",
-    "REVIEWING": "REVIEW",
+    "REVIEWING": "GATES",
     "APPROVED": "MERGE",
     "MERGED": "RELEASE",
 }
+# Ledger roles whose recorded wall time belongs to a step that runs inside the VERIFYING span.
+_LEDGER_ROLE_STAGE: dict[str, str] = {"reviewer": "REVIEW", "fixer": "FIX", "review_fixer": "FIX"}
 _STAGE_ORDER = [st["id"] for st in PIPELINE_STAGES]
 
 
@@ -97,23 +102,29 @@ def _stage_seconds(
     attempts: list[dict[str, Any]],
     *,
     created_at: Any = None,
+    ledger_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, float]:
-    """Seconds each finished stage took, from the task's recorded status changes.
+    """Seconds each finished stage took, from the task's recorded status changes and operation timings.
 
-    Only TRIAGE writes per-stage attempts, so the status history is the timing source every task has: the
-    time between entering a status and leaving it belongs to the stage that status measures (see
-    _STATUS_TIMES_STAGE). A task is created QUEUED without a transition row, so its creation time opens the
-    first span. Attempt time wins for its own stage and is taken out of the status it ran inside (triage runs
-    while VERIFYING). A stage the task has moved past without any time of its own (GATES, or TRIAGE and FIX
-    when nothing failed) took 0 seconds on this task, which is recorded so estimates can count it. The span
-    still open has no end yet and is left out.
+    The status history is the timing source every task has: the time between entering a status and leaving
+    it belongs to the stage that status measures (see _STATUS_TIMES_STAGE). A task is created QUEUED without
+    a transition row, so its creation time opens the first span. TRIAGE (task attempts), REVIEW and FIX
+    (pipeline ledger wall time) run inside VERIFYING, so they keep their own recorded time and it is taken out
+    of MECHANICAL. A stage the task has moved past without any time of its own (for example FIX when nothing
+    failed) took 0 seconds on this task, which is recorded so estimates can count it. The span still open has
+    no end yet and is left out.
     """
-    attempt_seconds: dict[str, float] = {}
+    own: dict[str, float] = {}
     for a in attempts:
         secs = float(a.get("wall_seconds") or 0.0)
-        if secs > 0:
-            stage = str(a.get("stage") or "").upper()
-            attempt_seconds[stage] = attempt_seconds.get(stage, 0.0) + secs
+        stage = str(a.get("stage") or "").upper()
+        if secs > 0 and stage == "TRIAGE":
+            own[stage] = own.get(stage, 0.0) + secs
+    for row in ledger_rows or []:
+        stage = _LEDGER_ROLE_STAGE.get(str(row.get("role") or "").lower())
+        secs = float(row.get("wall_seconds") or 0.0)
+        if stage and secs > 0:
+            own[stage] = own.get(stage, 0.0) + secs
 
     points: list[tuple[str, Any]] = [(str(tr.get("to_status") or "").upper(), tr.get("created_at")) for tr in transitions]
     first_from = str(transitions[0].get("from_status") or "").upper() if transitions else ""
@@ -127,9 +138,10 @@ def _stage_seconds(
         if stage is None or start is None or end is None or end <= start:
             continue
         out[stage] = out.get(stage, 0.0) + (end - start).total_seconds()
-    if "MECHANICAL" in out and attempt_seconds.get("TRIAGE"):
-        out["MECHANICAL"] = max(0.0, out["MECHANICAL"] - attempt_seconds["TRIAGE"])
-    out.update(attempt_seconds)
+    inside_verifying = sum(own.get(s, 0.0) for s in ("TRIAGE", "FIX", "REVIEW"))
+    if "MECHANICAL" in out and inside_verifying:
+        out["MECHANICAL"] = max(0.0, out["MECHANICAL"] - inside_verifying)
+    out.update(own)
     result = {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
 
     # Stages before the one the task is in now are finished; any without time took none on this task.
@@ -283,7 +295,9 @@ class PipelineLedgerService:
                 "maturity": overall_maturity,
                 "stages": _build_stage_segments(t, attempts),
                 "stageStartedAt": stage_start,
-                "stageSeconds": _stage_seconds(transitions, attempts, created_at=t.get("created_at")),
+                "stageSeconds": _stage_seconds(
+                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
+                ),
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
                 "ciMinutesEstimate": ci_minutes,

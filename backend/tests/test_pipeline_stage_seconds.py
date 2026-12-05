@@ -19,16 +19,23 @@ def test_released_task_times_every_stage_by_what_each_status_covers() -> None:
         _tr("APPROVED", "MERGED", "2026-12-05T01:38:00+00:00"),
         _tr("MERGED", "RELEASED", "2026-12-05T01:48:00+00:00"),
     ]
-    attempts = [{"stage": "TRIAGE", "wall_seconds": 120.0}]
-    seconds = _stage_seconds(transitions, attempts, created_at="2026-12-05T01:00:00+00:00")
+    attempts = [{"stage": "TRIAGE", "wall_seconds": 60.0}]
+    ledger = [
+        {"role": "fixer", "wall_seconds": 90.0},
+        {"role": "review_fixer", "wall_seconds": 30.0},
+        {"role": "reviewer", "wall_seconds": 180.0},
+        {"role": "coder", "wall_seconds": 999.0},  # coder time is already the RUNNING span
+    ]
+    seconds = _stage_seconds(transitions, attempts, created_at="2026-12-05T01:00:00+00:00", ledger_rows=ledger)
     assert seconds == {
         "PLAN": 60.0,
         "CODE": 1200.0,
-        "MECHANICAL": 480.0,  # 10 minutes verifying, less the 2 minutes of triage inside it
-        "TRIAGE": 120.0,
-        "FIX": 0.0,  # nothing failed, so no fix time on this task
-        "REVIEW": 300.0,  # review and the gate check both run while REVIEWING
-        "GATES": 0.0,
+        # 10 minutes verifying, less triage (1m), fixes (2m) and the independent review (3m) that ran inside it
+        "MECHANICAL": 240.0,
+        "TRIAGE": 60.0,
+        "FIX": 120.0,
+        "REVIEW": 180.0,
+        "GATES": 300.0,  # REVIEWING is the merge-gate check
         "MERGE": 120.0,  # APPROVED -> MERGED is the merge itself
         "RELEASE": 600.0,  # MERGED -> RELEASED is publishing and the smoke test
     }
@@ -47,8 +54,10 @@ def test_open_span_is_left_out_and_finished_stages_without_time_count_as_zero() 
     assert seconds["CODE"] == 300.0  # the second RUNNING span ends at an unreadable time, so only the first counts
     assert seconds["MECHANICAL"] == 300.0
     assert seconds["TRIAGE"] == 0.0 and seconds["FIX"] == 0.0
-    # REVIEWING is still open: no REVIEW time yet, and nothing after it is counted.
-    assert "REVIEW" not in seconds and "GATES" not in seconds
+    # REVIEWING (the gate check) is still open: no GATES time yet, and nothing after it is counted.
+    # REVIEW ran inside VERIFYING with no recorded time, so it counts as 0 on this task.
+    assert seconds["REVIEW"] == 0.0
+    assert "GATES" not in seconds and "MERGE" not in seconds
 
 
 def test_a_task_still_queued_has_no_timing_yet() -> None:
