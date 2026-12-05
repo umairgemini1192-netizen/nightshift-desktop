@@ -723,3 +723,25 @@ test("plan builder run status and details screenshots", async ({ page }) => {
   const violations = (await new AxeBuilder({ page }).analyze()).violations.filter((v) => v.impact === "serious" || v.impact === "critical");
   expect(violations).toEqual([]);
 });
+test("screen-change approval setting: Ask me and Automatic", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "dark" });
+  for (const width of [1440, 900] as const) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/settings?scenario=idle", { waitUntil: "networkidle" });
+    await page.locator("main h1").waitFor({ state: "visible" });
+    const setting = page.getByTestId("screen-approval-setting");
+    await setting.scrollIntoViewIfNeeded();
+    await expect(page.getByRole("radio", { name: "Ask me" })).toHaveAttribute("aria-checked", "true");
+    await expect(setting).toContainText("waits for you to approve them");
+    const target = setting.locator("xpath=ancestor::section[1]");
+    await target.screenshot({ path: path.join(SCREENSHOTS_DIR, `settings-screen-approval-ask-${width}.png`) });
+
+    await page.getByRole("radio", { name: "Automatic" }).click();
+    await expect(page.getByRole("radio", { name: "Automatic" })).toHaveAttribute("aria-checked", "true");
+    await expect(setting).toContainText("independent AI reviewer checks");
+    await target.screenshot({ path: path.join(SCREENSHOTS_DIR, `settings-screen-approval-auto-${width}.png`) });
+  }
+
+  const axe = await new AxeBuilder({ page }).include('[data-testid="screen-approval-setting"]').analyze();
+  expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+});

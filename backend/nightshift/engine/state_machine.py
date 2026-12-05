@@ -51,6 +51,7 @@ from nightshift.engine.router import effective_model
 from nightshift.engine.planner import PhaseDefinition, drop_retired, get_runnable_phases, resolve_base_branch, validate_plan_dag
 from nightshift.engine.release import ReleaseManager, SmokeRunnerFn
 from nightshift.engine.scheduler import Scheduler
+from nightshift.engine.ui_evidence import EvidenceOps, agent_pr_body
 from nightshift.engine.vcs import GitGhClient, SubprocessGitGh
 from nightshift.engine.verify import assess_diff_risk, check_diff_guards, redact_secrets, verify_deliverable
 from nightshift.events import Event, EventBus, timed_activity
@@ -283,6 +284,8 @@ class EngineStateMachine:
             runners=self.runners,
             runner_resolver=self._resolve_runner,
             event_bus=event_bus,
+            # Real GitHub and CircleCI only: a fake VCS in tests has no PR checks to read.
+            evidence_ops=EvidenceOps() if isinstance(self.vcs, SubprocessGitGh) else None,
         )
         self.release_mgr = ReleaseManager(vcs=self.vcs, smoke_runner=smoke_runner)
 
@@ -1135,7 +1138,9 @@ class EngineStateMachine:
 
                 instruction = (
                     "Read and execute every instruction in .nightshift_prompt.md in the current directory. "
-                    "When done, commit your work and push the branch. If GitHub is unreachable, commit locally: Night-Shift pushes the branch and opens the PR."
+                    "When done, commit your work and push the branch. If GitHub is unreachable, commit locally: Night-Shift pushes the branch and opens the PR. "
+                    "Write the pull request description to .nightshift/pr_body.md (not committed): what changed and why, "
+                    "and a table that maps each requirement to the test that proves it. Night-Shift uses it as the PR description."
                 )
                 if implement_attempts > 1 and (wt_dir / ".nightshift" / "handoff.md").exists():
                     instruction += (
@@ -1244,7 +1249,7 @@ class EngineStateMachine:
                         wt_dir,
                         phase.branch,
                         title=phase.title,
-                        body=f"Opened by Night-Shift for phase {phase.id}: {phase.title}.",
+                        body=agent_pr_body(wt_dir) or f"Opened by Night-Shift for phase {phase.id}: {phase.title}.",
                     )
                     if delivered_locally:
                         self.events.emit(Event(kind="runner.delivered", plain_text=delivery_note, phase_id=phase.id))
@@ -1459,6 +1464,7 @@ class EngineStateMachine:
             pr_number=pr_number,
             initial_engine=active_runner_name,
             risk=risk,
+            max_retries=self.scheduler.max_ci_fix_rounds,
             guardrail_header=guardrail_header,
             on_status_change=on_ci_status,
             task_contract=pipeline_contract,
@@ -1516,11 +1522,12 @@ class EngineStateMachine:
                             "head_sha": ci_res.checked_sha,
                             "block_reason": ci_res.block_reason,
                             "block_detail": ci_res.detail,
-                            "next_step": "Provide an eligible independent reviewer or resolve review findings",
+                            "next_step": ci_res.next_step or "Provide an eligible independent reviewer or resolve review findings",
                         },
                         lease_token=lease_token,
                     )
-            self._park_phase(project.id, phase, reason=ci_res.detail, next_step="Fix remaining CI or review failure")
+            self._park_phase(project.id, phase, reason=ci_res.detail,
+                             next_step=ci_res.next_step or "Fix remaining CI or review failure")
             return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": ci_res.detail}
 
         # Step 3b: Authoritative CI & screenshot evidence integrity check (Amendment F / Phase 8d)

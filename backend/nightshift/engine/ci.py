@@ -12,8 +12,16 @@ from pathlib import Path
 from typing import Any, Callable
 
 from nightshift.clock import active_time, SleepClock
+from nightshift.engine.ci_recovery import (
+    DEFAULT_CI_FIX_ROUNDS,
+    NO_PROGRESS_ROUNDS,
+    FailureClass,
+    ProgressTracker,
+    classify_failures,
+    failure_signature,
+)
 from nightshift.engine.lesson_prompts import append_lessons, reviewer_standards, task_context
-from nightshift.events import EventBus, timed_activity
+from nightshift.events import Event, EventBus, timed_activity
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.engine.pipeline_review import (
@@ -25,6 +33,15 @@ from nightshift.engine.pipeline_review import (
     tier_for_engine,
 )
 from nightshift.engine.scheduler import Scheduler
+from nightshift.engine.ui_evidence import (
+    PR_BODY_FILE,
+    EvidenceOutcome,
+    LookVerdict,
+    keep_ui_review_block,
+    look_review_prompt,
+    parse_look_verdict,
+    recover_ui_evidence,
+)
 from nightshift.engine.vcs import GitGhClient
 from nightshift.engine.verify import RiskAssessment, check_diff_guards
 from nightshift.quota.usage import parse_cli_usage
@@ -62,6 +79,16 @@ class CiWatchResult:
     effective_risk_class: str = ""
     block_reason: str = ""
     review_result: ValidatedReviewResult | None = None
+    next_step: str = ""
+
+
+def _first_error(log: str) -> str:
+    """The first line of a log that names a failure, for a one-line summary."""
+    for line in (log or "").splitlines():
+        stripped = line.strip()
+        if stripped and any(k in stripped for k in ("FAILED", "Error", "error:", "Exception", "AssertionError")):
+            return stripped[:200]
+    return (log or "").strip().splitlines()[0][:200] if (log or "").strip() else "no log"
 
 
 def parse_review_findings(text: str) -> list[ReviewFinding]:
@@ -91,8 +118,12 @@ class CiPipelineManager:
         runners: dict[str, Runner],
         runner_resolver: Callable[[str], Runner | None] | None = None,
         event_bus: EventBus | None = None,
+        evidence_ops: Any | None = None,
     ) -> None:
         self.vcs = vcs
+        # Reads PR checks, publishes screenshot evidence and re-runs the UI contract job. None keeps the
+        # older behaviour (no failure classification, no evidence step), as in tests with a fake VCS.
+        self.evidence_ops = evidence_ops
         self.store = store
         self.events = event_bus if event_bus is not None else EventBus(store)
         self.scheduler = scheduler
@@ -110,6 +141,110 @@ class CiPipelineManager:
             self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: {label}")
         except Exception as exc:  # a failed push (e.g. flaky network) must not abort the heal loop
             logger.warning("Could not push %s: %s", label, exc)
+
+    def sync_pr_body(self, repo: str, pr_number: int, worktree_dir: Path) -> None:
+        """Use the agent's ``.nightshift/pr_body.md`` as the PR description, keeping any ui-review block."""
+        if self.evidence_ops is None:
+            return
+        body_file = worktree_dir / PR_BODY_FILE
+        try:
+            new_body = body_file.read_text(encoding="utf-8").strip() if body_file.is_file() else ""
+            if not new_body:
+                return
+            old_body = self.evidence_ops.get_pr_body(repo, pr_number)
+            if old_body is None:
+                return
+            merged = keep_ui_review_block(old_body, new_body)
+            if merged.strip() != old_body.replace("\r\n", "\n").strip():
+                self.evidence_ops.update_pr_body(repo, pr_number, merged)
+        except Exception as exc:  # the description is a nicety; never stop the heal loop for it
+            logger.warning("Could not update the PR description from %s: %s", body_file, exc)
+
+    async def recover_evidence(
+        self,
+        *,
+        repo: str,
+        local_repo: Path,
+        worktree_dir: Path,
+        pr_number: int,
+        phase_id: str,
+        phase_title: str,
+        branch: str,
+        head: str,
+        task_id: str | None,
+        failure: FailureClass,
+        active_engine: str,
+        contributing_providers: set[str],
+        risk_class: str,
+    ) -> EvidenceOutcome:
+        """Run the evidence step for ``head`` (see ``ui_evidence``)."""
+        checks = self.vcs.get_commit_ci_checks(repo, head, branch=branch)
+        artifacts = [a for c in checks if c.status == "success" for a in (c.artifacts or [])]
+        changed = self.vcs.list_changed_files(worktree_dir)
+
+        async def look_reviewer(folder: Path, screen: str) -> LookVerdict:
+            if not self.scheduler.has_run_budget_remaining():
+                return LookVerdict(
+                    approved=False,
+                    error="Runaway protection: the run reached its maximum AI calls before the look review "
+                    "(raise Max AI calls per run in Settings, or resume in a new run).",
+                )
+            engine, runner = self.select_reviewer(
+                active_engine, contributing_providers=contributing_providers, risk_class=risk_class, task_id=task_id
+            )
+            if not engine or runner is None:
+                return LookVerdict(approved=False, error="No independent reviewer engine is available.")
+            self.scheduler.record_invocation()
+            timeout = self.scheduler.invocation_timeout_seconds(phase_id, engine, 900)
+            res = await runner.run(look_review_prompt(phase_title, changed, screen), folder,
+                                   effort="medium", timeout_seconds=timeout)
+            await asyncio.sleep(0)
+            return parse_look_verdict(f"{res.stdout}\n{res.stderr}", engine)
+
+        try:
+            return await recover_ui_evidence(
+                ops=self.evidence_ops,
+                store=self.store,
+                repo=repo,
+                local_repo=local_repo,
+                pr_number=pr_number,
+                phase_id=phase_id,
+                phase_title=phase_title,
+                head=head,
+                task_id=task_id,
+                changed_files=changed,
+                producer_artifacts=artifacts,
+                evidence_links=[c.link for c in failure.evidence],
+                look_reviewer=look_reviewer,
+            )
+        except Exception as exc:
+            logger.exception("Evidence step failed")
+            return EvidenceOutcome("park", f"The evidence step failed: {exc}", block_reason="evidence_step_failed",
+                                   next_step="Resume to try the evidence step again")
+
+    def save_stall_lesson(
+        self, phase_id: str, phase_title: str, signature: str, failed_log: str, engines: list[str]
+    ) -> str:
+        """Remember a failure that several fix rounds and engines could not fix, for later prompts."""
+        lesson_id = f"ci-stall-{phase_id}-{signature}"
+        try:
+            from nightshift.lessons import LessonsLibrary
+
+            tried = ", ".join(engines) or "the fixers"
+            LessonsLibrary(self.store).upsert(
+                id=lesson_id,
+                kind="lesson",
+                text=(
+                    f"CI fixes for '{phase_title}' stalled on the same failure ({_first_error(failed_log)}); "
+                    f"{tried} could not fix it by changing code. Read the failing test and the code under test "
+                    "together before editing: the test setup or the plan itself may be wrong."
+                )[:600],
+                tags={"stage": ["ci_fix"]},
+                replay={"phase": phase_id, "signature": signature},
+            )
+        except Exception as exc:
+            logger.warning("Could not save the stall lesson %s: %s", lesson_id, exc)
+        return lesson_id
 
     def select_reviewer(
         self,
@@ -223,7 +358,7 @@ class CiPipelineManager:
         initial_engine: str,
         risk: RiskAssessment,
         *,
-        max_retries: int = 4,
+        max_retries: int = DEFAULT_CI_FIX_ROUNDS,
         guardrail_header: str = "",
         on_status_change: Callable[[str], None] | None = None,
         task_contract: dict[str, Any] | None = None,
@@ -233,8 +368,13 @@ class CiPipelineManager:
         max_review_fix_rounds: int = 2,
         require_independent_reviewer: bool = True,
         require_codex_review: bool | None = None,
+        no_progress_rounds: int = NO_PROGRESS_ROUNDS,
     ) -> CiWatchResult:
-        """Watch CI checks and auto-fix failures up to max_retries with engine rotation."""
+        """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
+
+        Fix rounds that end on the same failure ``no_progress_rounds`` times in a row switch to another
+        engine once; if that engine stalls the same way, the phase parks with a saved lesson.
+        """
         active_engine = initial_engine
         engine_failure_count = 0
         flaky_detected = False
@@ -251,33 +391,88 @@ class CiPipelineManager:
         task_id_val = str(task_contract.get("task_id") or "") or None if task_contract is not None else None
         base_risk_for_routing = str(risk_class or (task_contract or {}).get("risk_class") or "business_logic")
         allowed_runner_ids = set(self.runners.keys()) if self.runners else None
+        progress = ProgressTracker(no_progress_rounds) if no_progress_rounds else None
+        rotated_for_stall = False
+        evidence_attempts: dict[str, int] = {}
+        look_feedback = ""
+        self.sync_pr_body(repo, pr_number, worktree_dir)
 
         for round_num in range(max_retries + 1):
             if on_status_change:
                 on_status_change(f"WATCHING_CI ({round_num + 1}/{max_retries + 1})")
 
-            # Bind the check and review to a stable PR head and base branch SHA.
-            expected_base_sha = self.vcs.remote_branch_sha(local_repo, "main")
-            snapshot = self.vcs.find_open_pr(repo, branch)
-            checked_sha = str(snapshot.get("headRefOid") or "") if snapshot else ""
-            if not checked_sha or self.vcs.local_head_sha(worktree_dir) != checked_sha:
-                return CiWatchResult(passed=False, detail="Local checkout does not match the PR head.", last_engine=active_engine)
-            wake_clock = SleepClock()
-            with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
-                passed, ci_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
-            await asyncio.sleep(0)
-            if wake_clock.jumped() and self.scheduler.login_checker is not None:
-                self.scheduler.login_checker.check_all(repo=repo, force=True)
-
-            # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
-            if not passed and round_num == 0:
+            failure: FailureClass | None = None
+            while True:
+                # Bind the check and review to a stable PR head and base branch SHA.
+                expected_base_sha = self.vcs.remote_branch_sha(local_repo, "main")
+                snapshot = self.vcs.find_open_pr(repo, branch)
+                checked_sha = str(snapshot.get("headRefOid") or "") if snapshot else ""
+                if not checked_sha or self.vcs.local_head_sha(worktree_dir) != checked_sha:
+                    return CiWatchResult(passed=False, detail="Local checkout does not match the PR head.", last_engine=active_engine)
+                wake_clock = SleepClock()
                 with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
-                    rerun_passed, rerun_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+                    passed, ci_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
                 await asyncio.sleep(0)
-                if rerun_passed:
-                    flaky_detected = True
-                    passed = True
-                    ci_msg = "Passed on re-run without code change (flaky test)"
+                if wake_clock.jumped() and self.scheduler.login_checker is not None:
+                    self.scheduler.login_checker.check_all(repo=repo, force=True)
+
+                # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
+                if not passed and round_num == 0 and not evidence_attempts:
+                    with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
+                        rerun_passed, rerun_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+                    await asyncio.sleep(0)
+                    if rerun_passed:
+                        flaky_detected = True
+                        passed = True
+                        ci_msg = "Passed on re-run without code change (flaky test)"
+
+                failure = None
+                if passed or self.evidence_ops is None:
+                    break
+                # 2. Read the failure. Only the UI contract failing means evidence is missing, not code:
+                # the evidence step handles it and no fix round is used.
+                failure = classify_failures(self.evidence_ops.list_pr_checks(repo, pr_number))
+                if failure.kind != "evidence_only":
+                    break
+                tries = evidence_attempts.get(checked_sha, 0)
+                if tries >= 2:
+                    return CiWatchResult(
+                        passed=False,
+                        rounds_used=round_num,
+                        detail="The UI contract still fails after Night-Shift added screenshot evidence twice for "
+                        f"{checked_sha[:7]}. Last check output: {ci_msg[-300:]}",
+                        last_engine=active_engine,
+                        checked_sha=checked_sha,
+                        contributing_engines=list(contributing_engines),
+                        block_reason="evidence_rejected",
+                        next_step="Read the UI contract job output and fix the ui-review block",
+                    )
+                evidence_attempts[checked_sha] = tries + 1
+                if on_status_change:
+                    on_status_change("ADDING_UI_EVIDENCE")
+                outcome = await self.recover_evidence(
+                    repo=repo, local_repo=local_repo, worktree_dir=worktree_dir, pr_number=pr_number,
+                    phase_id=phase_id, phase_title=phase_title, branch=branch, head=checked_sha,
+                    task_id=task_id_val, failure=failure, active_engine=active_engine,
+                    contributing_providers=all_contributing_providers, risk_class=base_risk_for_routing,
+                )
+                self.events.emit(Event(kind="ci.evidence", phase_id=phase_id, plain_text=outcome.detail,
+                                       payload={"outcome": outcome.kind, "head": checked_sha}))
+                if outcome.kind == "retry":
+                    continue
+                if outcome.kind == "fix":
+                    look_feedback = outcome.feedback
+                    break
+                return CiWatchResult(
+                    passed=False,
+                    rounds_used=round_num,
+                    detail=outcome.detail,
+                    last_engine=active_engine,
+                    checked_sha=checked_sha,
+                    contributing_engines=list(contributing_engines),
+                    block_reason=outcome.block_reason,
+                    next_step=outcome.next_step,
+                )
 
             if passed:
                 # CI is green! Now run Risk-based independent review (AGENT_PIPELINE §§6.1, 9.2)
@@ -738,8 +933,47 @@ class CiPipelineManager:
                     last_engine=active_engine,
                 )
 
-            # Pull failed CI log
+            # Pull failed CI log. CircleCI projects have no GitHub Actions log, so read the failed
+            # CircleCI steps too: a fixer that never sees the failing tests cannot fix them.
             failed_log = self.vcs.get_failed_ci_log(repo, branch)
+            code_check_names: list[str] = []
+            evidence_failing = False
+            if failure is not None and self.evidence_ops is not None:
+                code_check_names = [c.name for c in failure.code]
+                evidence_failing = bool(failure.evidence)
+                circle_log = self.evidence_ops.failed_log([c.link for c in failure.code])
+                if circle_log:
+                    gh_log_useful = bool(failed_log) and not failed_log.startswith(("No failed workflow", "Could not list"))
+                    failed_log = circle_log + ("\n\n" + failed_log if gh_log_useful else "")
+            if look_feedback:
+                failed_log = look_feedback + "\n\n" + failed_log
+
+            # No-progress detector: the same failure after a fix round means the fixes are not working.
+            # The first stall switches to another engine for fresh eyes; a second stall parks the phase.
+            stalled_rotate = False
+            signature = failure_signature(code_check_names or [ci_msg[:80]], failed_log)
+            if progress is not None and round_num > 0 and progress.record(signature):
+                if rotated_for_stall:
+                    lesson_id = self.save_stall_lesson(phase_id, phase_title, signature, failed_log, contributing_engines)
+                    return CiWatchResult(
+                        passed=False,
+                        rounds_used=round_num,
+                        detail=(
+                            "CI fixes stopped making progress: the same failure came back round after round, "
+                            f"also with a second engine. Saved lesson {lesson_id}. Failure: {_first_error(failed_log)}"
+                        ),
+                        last_engine=active_engine,
+                        checked_sha=checked_sha,
+                        contributing_engines=list(contributing_engines),
+                        block_reason="ci_no_progress",
+                        next_step="Read the saved lesson and the failing tests; the test or the plan may need a change",
+                    )
+                rotated_for_stall = True
+                stalled_rotate = True
+                progress = ProgressTracker(no_progress_rounds)
+                progress.record(signature)
+            elif progress is not None and round_num == 0:
+                progress.record(signature)
 
             # Stage 4 TRIAGE on small_job_ladder (AGENT_PIPELINE §2, §7.2 — Phase 8f)
             triage_block = ""
@@ -764,6 +998,7 @@ class CiPipelineManager:
             # Rotate engine after 2 failed rounds by the same engine
             engine_failure_count += 1
             rotate, park = self.scheduler.same_error_detector.record_error(phase_id, active_engine, failed_log)
+            rotate = rotate or stalled_rotate
             if park:
                 return CiWatchResult(
                     passed=False,
@@ -843,10 +1078,18 @@ class CiPipelineManager:
             if not merge_ok:
                 conflict_note = f"\n\nMERGE CONFLICT with origin/main: {merge_msg}\nResolve conflicts before pushing."
 
+            evidence_note = (
+                "\n\nThe UI contract check also fails because screenshot evidence for this head is not in "
+                "place yet. Ignore it: Night-Shift adds the evidence after the code checks pass. Do not edit "
+                "the PR description, the evidence branch or the gate scripts."
+                if evidence_failing else ""
+            )
+            look_note = "\n\nThis round fixes how the screen looks, not a failing test." if look_feedback else ""
+            look_feedback = ""
             fix_prompt = (
                 f"{guardrail_header}\n\nCI failed on PR #{pr_number} (branch `{branch}`).\n"
-                f"Fix the root cause, commit, and push to `{branch}`.{conflict_note}{triage_block}\n\n"
-                f"Failed CI Log Tail:\n```\n{failed_log[-2000:]}\n```"
+                f"Fix the root cause, commit, and push to `{branch}`.{conflict_note}{triage_block}{evidence_note}{look_note}\n\n"
+                f"Failed CI log (failing tests first, then the tail):\n```\n{failed_log[:8000]}\n```"
             )
             prompt_file = worktree_dir / ".nightshift_prompt.md"
             fix_prompt = append_lessons(
@@ -903,6 +1146,7 @@ class CiPipelineManager:
                     self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: auto-fix round {round_num + 1}")
                 except Exception as exc:  # a failed checkpoint (e.g. flaky network) must not abort the heal loop
                     logger.warning("Could not checkpoint auto-fix round %s: %s", round_num + 1, exc)
+            self.sync_pr_body(repo, pr_number, worktree_dir)
 
         return CiWatchResult(
             passed=False,
