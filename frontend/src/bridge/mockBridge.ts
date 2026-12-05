@@ -59,6 +59,7 @@ export class MockBridge implements Bridge {
   private listeners = new Map<string, Set<BridgeEventCallback>>();
   private stopArmed = false;
   private autostartEnabled = false;
+  private screenApproval: "ask" | "auto" = "ask";
   private firstRunDismissed = false;
   private phoneStatus: {
     enabled: boolean;
@@ -956,13 +957,22 @@ export class MockBridge implements Bridge {
       case "settings.getGuardLimits":
         return {
           maxAttempts: 3,
-          maxCiRetries: 4,
+          maxCiRetries: 10,
           maxRunInvocations: 30,
           runnerTimeoutMinutes: 90,
         } as T;
 
       case "settings.setGuardLimits":
         return { ok: true } as T;
+
+      case "settings.getScreenApproval":
+        return { mode: this.screenApproval } as T;
+
+      case "settings.setScreenApproval": {
+        const mode = args?.mode === "auto" ? "auto" : "ask";
+        this.screenApproval = mode;
+        return { mode } as T;
+      }
 
       case "settings.getDataFolder":
         return { path: "C:\\Users\\AppData\\Local\\NightShift" } as T;

@@ -1900,7 +1900,7 @@ class Store:
             "max_tokens": 120000,
             "max_usd_est": 0.0,
             "max_attempts": 4,
-            "max_ci_fix_rounds": 4,
+            "max_ci_fix_rounds": 10,
             "max_wall_minutes": 90,
         })
         owner_req = bool(owner_approval_required or risk_class in ("governance", "high_risk"))

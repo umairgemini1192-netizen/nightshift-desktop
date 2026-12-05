@@ -40,6 +40,13 @@ const ECONOMY_KEY_ENGINES = [
   { id: "minimax", label: "MiniMax", runner: "claude-compatible", model: "minimax-text-01" },
 ] as const;
 
+type ScreenApprovalMode = "ask" | "auto";
+
+const SCREEN_APPROVAL_OPTIONS = [
+  { value: "ask", label: "Ask me", icon: "Eye" },
+  { value: "auto", label: "Automatic", icon: "Sparkles" },
+] as const;
+
 interface GuardLimits {
   maxAttempts: number;
   maxCiRetries: number;
@@ -90,7 +97,7 @@ export default function SettingsPage() {
   // Guard limits state
   const [guardLimits, setGuardLimits] = useState<GuardLimits>({
     maxAttempts: 3,
-    maxCiRetries: 4,
+    maxCiRetries: 10,
     maxRunInvocations: 30,
     runnerTimeoutMinutes: 90,
   });
@@ -108,6 +115,7 @@ export default function SettingsPage() {
   const [keepAwake, setKeepAwake] = useState(true);
   const [notifications, setNotifications] = useState(true);
   const [autostart, setAutostart] = useState(false);
+  const [screenApproval, setScreenApproval] = useState<ScreenApprovalMode>("ask");
   const [dataFolder, setDataFolder] = useState<string>("Loading...");
 
   const loadSettingsData = useCallback(async () => {
@@ -145,6 +153,39 @@ export default function SettingsPage() {
   useEffect(() => {
     void loadSettingsData();
   }, [loadSettingsData]);
+
+  useEffect(() => {
+    // Loaded apart from the other settings so an older backend without it cannot break the page.
+    bridge
+      .call<{ mode: ScreenApprovalMode }>("settings.getScreenApproval")
+      .then((res) => {
+        if (res?.mode === "auto" || res?.mode === "ask") setScreenApproval(res.mode);
+      })
+      .catch(() => undefined);
+  }, [bridge]);
+
+  const handleScreenApproval = async (mode: ScreenApprovalMode) => {
+    const previous = screenApproval;
+    setScreenApproval(mode);
+    try {
+      await bridge.call("settings.setScreenApproval", { mode });
+      pushToast({
+        title: mode === "auto" ? "Screen changes: Automatic" : "Screen changes: Ask me",
+        description:
+          mode === "auto"
+            ? "An independent AI reviewer approves the screenshots and Night-Shift finishes the PR by itself."
+            : "Night-Shift waits for your approval of the screenshots before it finishes the PR.",
+        tone: "info",
+      });
+    } catch (err) {
+      setScreenApproval(previous);
+      pushToast({
+        title: "Could not change screen-change approval",
+        description: String(err),
+        tone: "danger",
+      });
+    }
+  };
 
   const handleOpenAddProject = () => {
     setEditingProject({ ...DEFAULT_PROJECT });
@@ -626,7 +667,7 @@ export default function SettingsPage() {
                 maxCiRetries: Number.parseInt(e.target.value, 10) || 1,
               }))
             }
-            helperText="Default: 4 rounds"
+            helperText="Default: 10 rounds; stops early when two rounds in a row fix nothing"
           />
 
           <TextField
@@ -676,6 +717,20 @@ export default function SettingsPage() {
       {/* Automation & System */}
       <GlassCard title="Automation & System" icon="Cpu">
         <div className="flex flex-col gap-4">
+          <div data-testid="screen-approval-setting">
+            <SegmentedControl<ScreenApprovalMode>
+              label="Screen changes"
+              value={screenApproval}
+              options={SCREEN_APPROVAL_OPTIONS}
+              onChange={(mode) => void handleScreenApproval(mode)}
+            />
+            <p className="mt-1.5 text-xs text-text-secondary">
+              {screenApproval === "auto"
+                ? "Automatic: an independent AI reviewer checks the standard, large-font and compact screenshots. If they look right, Night-Shift adds the evidence and finishes the PR by itself."
+                : "Ask me: Night-Shift prepares the screenshots and waits for you to approve them before it finishes the PR."}
+            </p>
+          </div>
+
           <Toggle
             id="toggle-keep-awake"
             label="Keep Windows awake while running"

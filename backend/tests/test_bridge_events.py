@@ -356,6 +356,14 @@ def test_bridge_plan_and_runs_and_engines_list(tmp_path, monkeypatch) -> None:
     guards_set = bridge.call("settings.setGuardLimits", {"maxAttempts": 5})
     assert guards_set["ok"]
     assert bridge.call("settings.getGuardLimits")["data"]["maxAttempts"] == 5
+    assert bridge.call("settings.getGuardLimits")["data"]["maxCiRetries"] == 10
+
+    # Screen-change approval: Ask me unless the owner picks Automatic; anything else is refused.
+    assert bridge.call("settings.getScreenApproval")["data"]["mode"] == "ask"
+    assert bridge.call("settings.setScreenApproval", {"mode": "auto"})["data"]["mode"] == "auto"
+    assert bridge.call("settings.getScreenApproval")["data"]["mode"] == "auto"
+    assert bridge.call("settings.setScreenApproval", {"mode": "always"})["ok"] is False
+    assert bridge.call("settings.getScreenApproval")["data"]["mode"] == "auto"
 
     data_folder_info = bridge.call("settings.getDataFolder")
     assert data_folder_info["ok"]

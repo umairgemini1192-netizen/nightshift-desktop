@@ -616,7 +616,7 @@ class PipelineEconomics:
                 max_tokens = int(budget.get("max_tokens", 120000))
                 max_usd = 0.0 if free_only else float(budget.get("max_usd_est", 0.50))
                 max_attempts = int(budget.get("max_attempts", 4))
-                max_ci_fix = int(budget.get("max_ci_fix_rounds", 4))
+                max_ci_fix = int(budget.get("max_ci_fix_rounds", 10))
                 max_rev_fix = int(budget.get("max_review_fix_rounds", 2))
                 max_wall_min = float(budget.get("max_wall_minutes", 90.0))
 

@@ -126,7 +126,7 @@ class Scheduler:
         quota_ledger: QuotaLedger,
         login_checker: LoginHealthChecker | None = None,
         max_implement_attempts: int = 4,
-        max_ci_fix_rounds: int = 4,
+        max_ci_fix_rounds: int = 10,
         max_run_invocations: int = 60,
         max_run_hours: float = 12.0,
         aggressive_switchback: bool = False,

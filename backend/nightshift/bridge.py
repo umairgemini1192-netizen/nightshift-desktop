@@ -1646,7 +1646,7 @@ class BridgeAPI:
                 "ok": True,
                 "data": {
                     "maxAttempts": int(self._store.get_setting("guard.maxAttempts", "3") or "3"),
-                    "maxCiRetries": int(self._store.get_setting("guard.maxCiRetries", "4") or "4"),
+                    "maxCiRetries": int(self._store.get_setting("guard.maxCiRetries", "10") or "10"),
                     "maxRunInvocations": int(self._store.get_setting("guard.maxRunInvocations", "30") or "30"),
                     "runnerTimeoutMinutes": int(self._store.get_setting("guard.runnerTimeoutMinutes", "90") or "90"),
                 },
@@ -1662,6 +1662,36 @@ class BridgeAPI:
             if "runnerTimeoutMinutes" in payload:
                 self._store.set_setting("guard.runnerTimeoutMinutes", str(payload["runnerTimeoutMinutes"]))
             return {"ok": True, "data": payload}
+
+        if method == "settings.getScreenApproval":
+            from nightshift.engine.ui_evidence import screen_approval_mode
+
+            return {"ok": True, "data": {"mode": screen_approval_mode(self._store)}}
+
+        if method == "settings.setScreenApproval":
+            from nightshift.engine.ui_evidence import (
+                SCREEN_APPROVAL_ASK,
+                SCREEN_APPROVAL_AUTO,
+                SCREEN_APPROVAL_SETTING,
+            )
+
+            mode = str(payload.get("mode") or "").strip().lower()
+            if mode not in (SCREEN_APPROVAL_ASK, SCREEN_APPROVAL_AUTO):
+                return {"ok": False, "error": "mode must be 'ask' or 'auto'."}
+            self._store.set_setting(SCREEN_APPROVAL_SETTING, mode)
+            self._events.emit(
+                Event(
+                    kind="settings.screen_approval",
+                    plain_text=(
+                        "Screen changes: Automatic. An independent AI reviewer approves the screenshots and "
+                        "Night-Shift finishes the PR by itself."
+                        if mode == SCREEN_APPROVAL_AUTO
+                        else "Screen changes: Ask me. Night-Shift waits for your approval of the screenshots."
+                    ),
+                    level="info",
+                )
+            )
+            return {"ok": True, "data": {"mode": mode}}
 
         if method == "settings.getDataFolder":
             folder = str(self._store.db_path.parent)
