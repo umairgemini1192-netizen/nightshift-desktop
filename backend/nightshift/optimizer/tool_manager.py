@@ -26,7 +26,8 @@ TELEMETRY_OFF_ENV: dict[str, str] = {
 
 FORBIDDEN_NON_OSS_RTK_ASSET = "rtk-x86_64-pc-windows-msvc.zip"
 REQUIRED_OSS_RTK_ASSET = "rtk-oss-x86_64-pc-windows-msvc.zip"
-REQUIRED_AGY_FAST_COMMIT = "fe635e1"
+# INK-Q/agy-fast v0.3.4 (https://github.com/INK-Q/agy-fast), approved by the owner on 5 Dec 2026.
+REQUIRED_AGY_FAST_COMMIT = "55160df"
 
 DownloaderFn = Callable[[str, Path], Path]
 NpmInstallerFn = Callable[[Path, Path], None]

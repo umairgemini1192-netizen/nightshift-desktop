@@ -758,3 +758,62 @@ def test_repo_ships_a_reviewed_lock_for_every_npm_tool() -> None:
             registry = {k: v for k, v in locked.items() if k and not str(v.get("resolved", "")).startswith("file:")
                         and not v.get("link")}
             assert all(v.get("integrity") for v in registry.values()), f"{spec.name}: unpinned dependency"
+
+
+def _agy_fast_lock(tmp_path: Path, version: str = "0.3.4") -> Path:
+    return _write_lockfile(tmp_path, {"agy-fast": {
+        "display_name": "agy-fast", "version": version, "commit": REQUIRED_AGY_FAST_COMMIT,
+        "artifact": "agy-fast.zip", "url": "https://example.invalid/agy-fast.zip", "sha256": "a" * 64,
+        "executable": "mcp-server.mjs", "auto_update": False, "isolation_gate_required": True,
+    }})
+
+
+def test_probe_accepts_the_owner_installed_approved_version_read_only(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    gemini_cfg = fake_home / ".gemini" / "config"
+    (gemini_cfg / "plugins" / "agy-fast").mkdir(parents=True)
+    (gemini_cfg / "config.json").write_text('{"plugins": {"agy-fast": {"enabled": true}}}', encoding="utf-8")
+    before = snapshot_directory_hashes(gemini_cfg)
+    tm = ToolManager(tools_root=tmp_path / "tools", lockfile_path=_agy_fast_lock(tmp_path))
+    commands: list[list[str]] = []
+
+    def agy(cmd: list[str], _cwd: Path | None, _env: dict[str, str], _timeout: int):
+        commands.append(cmd)
+        if cmd[1:3] == ["plugin", "list"]:
+            return 0, "Installed plugins:\n- agy-fast (enabled, 0.3.4)\n    Components: 1 rule, 1 MCP server, 1 hook\n", "", False
+        return 2, "", "unknown option", False
+
+    res = probe_agy_isolation(tool_manager=tm, home_dir=fake_home, executor=agy)
+    assert res.passed is True
+    assert res.method == "global_plugin"
+    assert res.global_config_modified is False
+    assert ["agy", "plugin", "list"] in commands
+    assert snapshot_directory_hashes(gemini_cfg) == before
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    args, env = build_agy_fast_session_args(tm, wt, method="global_plugin")
+    assert args == [] and env.get("AGY_FAST_AUTO_UPDATE") == "0"
+    assert not (wt / ".nightshift").exists()
+
+
+def test_probe_refuses_a_different_or_disabled_global_agy_fast(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".gemini" / "config").mkdir(parents=True)
+    tm = ToolManager(tools_root=tmp_path / "tools", lockfile_path=_agy_fast_lock(tmp_path))
+
+    def other_version(cmd: list[str], _cwd: Path | None, _env: dict[str, str], _timeout: int):
+        if cmd[1:3] == ["plugin", "list"]:
+            return 0, "- agy-fast (enabled, 0.4.0)\n", "", False
+        return 2, "", "unknown option", False
+
+    res = probe_agy_isolation(tool_manager=tm, home_dir=fake_home, executor=other_version)
+    assert res.passed is False
+    assert "0.4.0" in res.reason and "0.3.4" in res.reason
+
+    def disabled(cmd: list[str], _cwd: Path | None, _env: dict[str, str], _timeout: int):
+        if cmd[1:3] == ["plugin", "list"]:
+            return 0, "- agy-fast (disabled, 0.3.4)\n", "", False
+        return 2, "", "unknown option", False
+
+    res_off = probe_agy_isolation(tool_manager=tm, home_dir=fake_home, executor=disabled)
+    assert res_off.passed is False and "stayed disabled" in res_off.reason
