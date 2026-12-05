@@ -3,6 +3,8 @@ export type ScenarioName =
   | "first-run-live"
   | "running"
   | "running-elsewhere"
+  | "coding"
+  | "coding-stalled"
   | "failure"
   | "empty"
   | "gemini-logged-out"

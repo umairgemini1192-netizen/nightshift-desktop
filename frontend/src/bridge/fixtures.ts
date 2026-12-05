@@ -827,6 +827,12 @@ SCENARIO_FIXTURES["running-elsewhere"].runningNow = {
   isViewedProject: false,
 };
 
+// The coder is working on the phase: the live steps card shows files changed so far, healthy or stalled.
+for (const name of ["coding", "coding-stalled"] as const) {
+  SCENARIO_FIXTURES[name] = structuredClone(SCENARIO_FIXTURES.running);
+  SCENARIO_FIXTURES[name].scenario = name;
+}
+
 export function parseScenarioParam(search: string): ScenarioName {
   const params = new URLSearchParams(search);
   const value = params.get("scenario") as ScenarioName | null;

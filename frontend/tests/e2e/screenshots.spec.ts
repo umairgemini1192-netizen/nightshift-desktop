@@ -32,6 +32,8 @@ const MISSION_CONTROL_SCENARIOS = [
   "idle",
   "running",
   "running-elsewhere",
+  "coding",
+  "coding-stalled",
   "first-run-live",
   "failure",
   "empty",
@@ -69,6 +71,13 @@ for (const scenario of MISSION_CONTROL_SCENARIOS) {
         if (scenario === "running") {
           await expect(page.getByText(/Already merged before this run: Previously merged phase/)).toBeVisible();
           await expect(page.getByRole("progressbar", { name: "Overall progress" })).toHaveAttribute("aria-valuenow", "40");
+        }
+
+        if (scenario === "coding" || scenario === "coding-stalled") {
+          const activity = page.getByTestId("worktree-activity");
+          await expect(activity).toBeVisible();
+          await expect(activity).toHaveAttribute("data-stale", scenario === "coding-stalled" ? "true" : "false");
+          await activity.scrollIntoViewIfNeeded();
         }
 
         if (scenario === "running-elsewhere") {
