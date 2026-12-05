@@ -467,6 +467,8 @@ async def test_ci_fixer_loaded_on_demand_when_resuming_at_ci_watch(tmp_path: Pat
         # Only agy is usable, as on the owner's laptop; CI machines have no engines installed.
         sched.is_engine_available = lambda engine, model="": engine.startswith("agy")
         agy = FakeRunner.success("agy")
+        # The router knows the fake engine, but the manager's runner map stays empty, as when coding was skipped.
+        sched.router.register_runners({"agy": agy})
         asked: list[str] = []
 
         def resolver(engine: str):
