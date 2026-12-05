@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from nightshift.engine.pipeline_economics import (
@@ -18,13 +19,15 @@ from nightshift.events import Event, EventBus
 from nightshift.modules.base import ModuleBase
 from nightshift.store import Store
 
+# The stage shown as running for each task status. It matches _STATUS_TIMES_STAGE below, so the live clock
+# and the remaining estimate always refer to the operation actually running.
 _STATUS_TO_STAGE_INDEX: dict[str, int] = {
-    "QUEUED": 0,      # PLAN done, awaiting CODE
-    "RUNNING": 1,     # CODE / FIX
-    "VERIFYING": 2,   # MECHANICAL / TRIAGE
-    "REVIEWING": 5,   # REVIEW
-    "APPROVED": 6,    # GATES done, awaiting MERGE
-    "MERGED": 7,      # MERGE done, awaiting RELEASE
+    "QUEUED": 0,      # PLAN
+    "RUNNING": 1,     # CODE
+    "VERIFYING": 2,   # MECHANICAL: CI checks, with triage, fixes and the independent review inside
+    "REVIEWING": 6,   # GATES: the merge-gate check
+    "APPROVED": 7,    # MERGE: gate passed, merging
+    "MERGED": 8,      # RELEASE: merged, publishing and smoke-testing the release
     "RELEASED": 8,    # RELEASE done
 }
 
@@ -67,6 +70,129 @@ def _build_stage_segments(task: dict[str, Any], attempts: list[dict[str, Any]]) 
         )
     return segments
 
+
+def _parse_ts(value: Any) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+# Which stage the time spent in each task status measures. VERIFYING covers watching CI and everything the
+# engine does while it waits (triage, self-healing fixes, the independent review), so its span is MECHANICAL
+# only after those operations' own recorded time is taken out. REVIEWING is the merge-gate check (GATES);
+# APPROVED is left when the merge finished (MERGE); MERGED is left when the release is published and
+# smoke-tested (RELEASE).
+_STATUS_TIMES_STAGE: dict[str, str] = {
+    "QUEUED": "PLAN",
+    "RUNNING": "CODE",
+    "VERIFYING": "MECHANICAL",
+    "REVIEWING": "GATES",
+    "APPROVED": "MERGE",
+    "MERGED": "RELEASE",
+}
+# Ledger roles whose recorded wall time belongs to a step that runs inside the VERIFYING span.
+_LEDGER_ROLE_STAGE: dict[str, str] = {"reviewer": "REVIEW", "fixer": "FIX", "review_fixer": "FIX"}
+_STAGE_ORDER = [st["id"] for st in PIPELINE_STAGES]
+
+
+def _inside_verifying_operations(
+    attempts: list[dict[str, Any]], ledger_rows: list[dict[str, Any]] | None
+) -> list[tuple[str, float, datetime | None]]:
+    """TRIAGE (task attempts), REVIEW and FIX (ledger wall time): stage, seconds and when each one started."""
+    ops: list[tuple[str, float, datetime | None]] = []
+    for a in attempts:
+        secs = float(a.get("wall_seconds") or 0.0)
+        if secs > 0 and str(a.get("stage") or "").upper() == "TRIAGE":
+            ops.append(("TRIAGE", secs, _parse_ts(a.get("started_at"))))
+    for row in ledger_rows or []:
+        stage = _LEDGER_ROLE_STAGE.get(str(row.get("role") or "").lower())
+        secs = float(row.get("wall_seconds") or 0.0)
+        if stage and secs > 0:
+            # A ledger row is written when its operation finishes.
+            recorded = _parse_ts(row.get("created_at"))
+            started = recorded - timedelta(seconds=secs) if recorded is not None else None
+            ops.append((stage, secs, started))
+    return ops
+
+
+def _status_points(transitions: list[dict[str, Any]], created_at: Any) -> list[tuple[str, Any]]:
+    """Each status the task entered and when, opened by its creation (tasks are created QUEUED)."""
+    points: list[tuple[str, Any]] = [(str(tr.get("to_status") or "").upper(), tr.get("created_at")) for tr in transitions]
+    first_from = str(transitions[0].get("from_status") or "").upper() if transitions else ""
+    if created_at and (not transitions or first_from == "QUEUED"):
+        points.insert(0, ("QUEUED", created_at))
+    return points
+
+
+def _open_verifying_operation_seconds(
+    transitions: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    *,
+    created_at: Any = None,
+    ledger_rows: list[dict[str, Any]] | None = None,
+) -> float:
+    """Seconds of triage, fix and review that ran inside the VERIFYING span still open now (0 otherwise).
+
+    The live card takes these out of the running status clock, so it shows checks time only, the same split
+    _stage_seconds() uses for finished spans. Operations from earlier verifications are not counted again.
+    """
+    points = _status_points(transitions, created_at)
+    if not points or points[-1][0] != "VERIFYING":
+        return 0.0
+    start = _parse_ts(points[-1][1])
+    if start is None:
+        return 0.0
+    ops = _inside_verifying_operations(attempts, ledger_rows)
+    return round(sum(secs for _s, secs, at in ops if at is not None and at >= start), 1)
+
+
+def _stage_seconds(
+    transitions: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    *,
+    created_at: Any = None,
+    ledger_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, float]:
+    """Seconds each finished stage took, from the task's recorded status changes and operation timings.
+
+    The status history is the timing source every task has: the time between entering a status and leaving
+    it belongs to the stage that status measures (see _STATUS_TIMES_STAGE). A task is created QUEUED without
+    a transition row, so its creation time opens the first span. TRIAGE (task attempts), REVIEW and FIX
+    (pipeline ledger wall time) run inside VERIFYING, so they keep their own recorded time and it is taken out
+    of MECHANICAL. A stage the task has moved past without any time of its own (for example FIX when nothing
+    failed) took 0 seconds on this task, which is recorded so estimates can count it. The span still open has
+    no end yet and is left out.
+    """
+    ops = _inside_verifying_operations(attempts, ledger_rows)
+    own: dict[str, float] = {}
+    for stage, secs, _at in ops:
+        own[stage] = own.get(stage, 0.0) + secs
+
+    points = _status_points(transitions, created_at)
+    out: dict[str, float] = {}
+    for (status, began), (_next_status, ended) in zip(points, points[1:]):
+        stage = _STATUS_TIMES_STAGE.get(status)
+        start, end = _parse_ts(began), _parse_ts(ended)
+        if stage is None or start is None or end is None or end <= start:
+            continue
+        span = (end - start).total_seconds()
+        if status == "VERIFYING":
+            # Only the operations that ran inside this span come out of it; each one is counted once.
+            span -= sum(secs for _s, secs, at in ops if at is not None and start <= at < end)
+        out[stage] = out.get(stage, 0.0) + max(0.0, span)
+    out.update(own)
+    result = {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
+
+    # Stages before the one the task is in now are finished; any without time took none on this task.
+    current = points[-1][0] if points else ""
+    reached = len(_STAGE_ORDER) if current == "RELEASED" else (
+        _STAGE_ORDER.index(_STATUS_TIMES_STAGE[current]) if current in _STATUS_TIMES_STAGE else 0
+    )
+    for stage in _STAGE_ORDER[:reached]:
+        result.setdefault(stage, 0.0)
+    return result
 
 _HALTED_PHASE_STATES = {"parked": "PARKED", "stopped": "STOPPED"}
 
@@ -210,6 +336,12 @@ class PipelineLedgerService:
                 "maturity": overall_maturity,
                 "stages": _build_stage_segments(t, attempts),
                 "stageStartedAt": stage_start,
+                "stageSeconds": _stage_seconds(
+                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
+                ),
+                "openStageOperationSeconds": _open_verifying_operation_seconds(
+                    transitions, attempts, created_at=t.get("created_at"), ledger_rows=ledger_rows
+                ),
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
                 "ciMinutesEstimate": ci_minutes,
@@ -221,7 +353,9 @@ class PipelineLedgerService:
             }
             _apply_phase_halt(self._store, t, task_payload)
             task_ledger.append(task_payload)
-            if str(t["status"]) not in ("RELEASED",):
+            phase_row = self._store.get_phase(str(t["phase_id"])) or {}
+            # Retired phases keep their history in the ledger but are never shown as live work.
+            if str(t["status"]) not in ("RELEASED",) and not phase_row.get("retired_at"):
                 active_tasks.append(task_payload)
 
         # Model scores

@@ -187,7 +187,8 @@ def generate_deck_data(
     phase_ids = {str(p["id"]) for p in all_phases}
     skipped_ids = {str(e["phase_id"]) for e in run_events
                    if e["kind"] == "phase.skipped" and str(e.get("phase_id")) in phase_ids}
-    active = next((p for p in all_phases if p.get("status") in ACTIVE_STATUSES), None)
+    # A retired phase can be left in a mid-run status (for example verifying_build); it is not running.
+    active = next((p for p in all_phases if p.get("status") in ACTIVE_STATUSES and not p.get("retired_at")), None)
     if active and current_phase_title is None:
         current_phase_title = str(active.get("title") or active["id"])
         stage = str(active.get("status") or "running")
@@ -208,7 +209,7 @@ def generate_deck_data(
                 steps = store.list_steps(active["id"])
                 current_engine = str(steps[-1].get("runner") or "") if steps else None
                 runner = current_engine or runner
-        remaining = sum(1 for p in all_phases if p.get("status") in ("pending", "queued"))
+        remaining = sum(1 for p in all_phases if p.get("status") in ("pending", "queued") and not p.get("retired_at"))
         eta_formatted = Scheduler(store, QuotaLedger(store)).calculate_eta(remaining, "implement", runner).formatted
     done_tonight: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -228,7 +229,7 @@ def generate_deck_data(
                 "runners": runners,
                 "pr_number": ph.get("pr_number"),
             })
-        elif st in ("pending", "queued"):
+        elif st in ("pending", "queued") and not ph.get("retired_at"):
             upcoming.append({
                 "phase_id": ph["id"],
                 "title": ph.get("title", ph["id"]),
@@ -330,6 +331,7 @@ def generate_deck_data(
         "progress": {"done": len(done_tonight), "total": len(all_phases) - len(skipped)},
         "now": {
             "phase": current_phase_title,
+            "phase_id": str(active["id"]) if active else None,
             "step": current_step,
             "engine": current_engine,
             "eta": eta_formatted,

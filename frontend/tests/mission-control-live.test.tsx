@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../src/app/store";
 import { MockBridge } from "../src/bridge/mockBridge";
-import type { PipelineLedgerOverview, PipelineTaskItem } from "../src/bridge/types";
+import type { PipelineLedgerOverview, PipelineStageSegmentItem, PipelineTaskItem } from "../src/bridge/types";
 import MissionControlPage from "../src/modules/mission-control/Page";
 import { LivePhaseCard } from "../src/modules/mission-control/LivePhaseCard";
 import {
@@ -102,6 +102,15 @@ describe("live model", () => {
     expect(pickLiveTask([])).toBeNull();
   });
 
+  it("follows the phase the hero card shows, so both panels describe the same phase", () => {
+    const other = task("other", ["done", "running", "pending", "pending"]);
+    const current = task("current", ["done", "done", "pending", "pending"], [], { phaseId: "p-current" });
+    expect(pickLiveTask([other, current], "p-current")?.id).toBe("current");
+    // No current phase, or no task for it: fall back to the running task.
+    expect(pickLiveTask([other, current], null)?.id).toBe("other");
+    expect(pickLiveTask([other, current], "p-missing")?.id).toBe("other");
+  });
+
   it("keeps the newest CircleCI result per job", () => {
     const t = task("c", ["done", "done", "running", "pending"], [], {
       evidence: [
@@ -162,6 +171,80 @@ describe("Live steps card with partial timing history", () => {
     const doneBy = screen.getByText("Done by").parentElement!;
     expect(doneBy).toHaveTextContent("--");
     expect(doneBy).toHaveTextContent("shown once every step has timing");
+  });
+
+  it("learns every step's time from status history when only triage records attempts", () => {
+    const live = task("p10", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: new Date(Date.now() - 60000).toISOString(),
+      stageSeconds: { PLAN: 30 },
+    });
+    const ids = live.stages.map((s) => s.id);
+    const timed = Object.fromEntries(ids.map((id) => [id, 120]));
+    const history = [task("old", ["done", "done", "done", "done"], [], { stageSeconds: timed })];
+    const model = buildLiveModel(live, history, Date.now());
+    expect(model.timeLeftComplete).toBe(true);
+    expect(model.steps[0].spentSeconds).toBe(30);
+    expect(model.steps[0].typicalSeconds).toBe(120);
+    render(<LivePhaseCard task={live} history={history} nowMs={Date.now()} />);
+    expect(screen.getByText("Done by").parentElement!).toHaveTextContent(/about \d\d:\d\d/);
+  });
+
+  it("counts a stage past tasks skipped (0 seconds) so the estimate can still complete", () => {
+    const live = task("p11", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const ids = live.stages.map((s) => s.id);
+    const timed = Object.fromEntries(ids.map((id, i) => [id, i === ids.length - 1 ? 0 : 60]));
+    const model = buildLiveModel(live, [task("old", ["done", "done", "done", "done"], [], { stageSeconds: timed })], Date.now());
+    expect(model.steps[ids.length - 1].typicalSeconds).toBe(0);
+    expect(model.timeLeftComplete).toBe(true);
+  });
+
+  it("keeps review and fix time out of the verifying clock, like the finished-stage history does", () => {
+    const now = Date.parse("2026-12-05T03:00:00Z");
+    const stage = (id: string, status: PipelineStageSegmentItem["status"]) => ({ id, label: id.toLowerCase(), role: "r", executor: "AI", status });
+    const ids = ["MECHANICAL", "REVIEW", "GATES"];
+    const live = task("v", [], [], {
+      stages: [stage("MECHANICAL", "running"), stage("REVIEW", "pending"), stage("GATES", "pending")],
+      stageStartedAt: "2026-12-05T02:52:00Z", // verifying for 8 minutes
+      stageSeconds: { REVIEW: 360 }, // of which the review took 6
+      openStageOperationSeconds: 360,
+    });
+    const old = task("old", [], [], {
+      stages: ids.map((id) => stage(id, "done")),
+      stageSeconds: { MECHANICAL: 240, REVIEW: 360, GATES: 0 },
+    });
+    const model = buildLiveModel(live, [old], now);
+    expect(model.runningSeconds).toBe(120);
+    expect(model.steps[0]).toMatchObject({ spentSeconds: 120, remainingSeconds: 120 });
+    expect(model.steps[1].spentSeconds).toBe(360);
+    // 2 minutes left on the checks; the review already took its usual time.
+    expect(model.timeLeftSeconds).toBe(120);
+    expect(model.timeLeftComplete).toBe(true);
+
+    // Verifying again (the base moved): the earlier review was already split out of the history, so the
+    // fresh checks clock is not reduced by it a second time.
+    const again = { ...live, stageSeconds: { MECHANICAL: 240, REVIEW: 360 }, openStageOperationSeconds: 0,
+      stageStartedAt: "2026-12-05T02:58:00Z" };
+    expect(buildLiveModel(again, [old], now).steps[0].spentSeconds).toBe(360);
+  });
+
+  it("counts coding time from before a pause when working out time left", () => {
+    const now = Date.parse("2026-12-05T03:00:00Z");
+    const live = task("r", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: "2026-12-05T02:58:00Z", // resumed 2 minutes ago
+      stageSeconds: { CODE: 600 }, // 10 minutes coded before the pause
+    });
+    const old = task("old", ["done", "done", "done", "done"], [], { stageSeconds: { CODE: 900 } });
+    const model = buildLiveModel(live, [old], now);
+    expect(model.steps[1]).toMatchObject({ spentSeconds: 720, remainingSeconds: 180 });
+  });
+
+  it("titles the card with a real middle dot, not a mis-encoded one", () => {
+    const live = task("p9", ["done", "running", "pending", "pending"]);
+    const { container } = render(<LivePhaseCard task={live} history={[]} nowMs={Date.now()} />);
+    expect(screen.getByText(`Live steps · ${live.title}`)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/Â|Ã|â€/);
   });
 });
 

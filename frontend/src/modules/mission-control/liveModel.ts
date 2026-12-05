@@ -35,23 +35,32 @@ function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function secondsFor(attempts: PipelineAttemptItem[], stageId: string): number | null {
-  const own = attempts.filter((a) => a.stage === stageId && a.wallSeconds > 0);
-  if (own.length === 0) return null;
-  return own.reduce((sum, a) => sum + a.wallSeconds, 0);
+function attemptSeconds(attempts: PipelineAttemptItem[]): Record<string, number> {
+  const perStage: Record<string, number> = {};
+  for (const attempt of attempts) {
+    if (!(attempt.wallSeconds > 0)) continue;
+    perStage[attempt.stage] = (perStage[attempt.stage] ?? 0) + attempt.wallSeconds;
+  }
+  return perStage;
 }
 
-/** Median per-stage seconds across past tasks (each task's attempts at one stage are summed first). */
+/**
+ * Seconds each finished stage of a task took. The backend derives these from the task's status history
+ * (every task has one); older payloads without it fall back to the recorded attempts.
+ */
+function stageSecondsOf(task: PipelineTaskItem): Record<string, number> {
+  const fromAttempts = attemptSeconds(task.attempts ?? []);
+  // 0 is a real value: the task moved past that stage without spending time in it (for example no fix needed).
+  const fromHistory = Object.fromEntries(Object.entries(task.stageSeconds ?? {}).filter(([, s]) => s >= 0));
+  return { ...fromHistory, ...fromAttempts };
+}
+
+/** Median per-stage seconds across past tasks (each task's time at one stage is summed first). */
 export function typicalStageSeconds(history: PipelineTaskItem[], excludeTaskId?: string): Record<string, number> {
   const samples: Record<string, number[]> = {};
   for (const task of history) {
     if (task.id === excludeTaskId) continue;
-    const perStage: Record<string, number> = {};
-    for (const attempt of task.attempts ?? []) {
-      if (!(attempt.wallSeconds > 0)) continue;
-      perStage[attempt.stage] = (perStage[attempt.stage] ?? 0) + attempt.wallSeconds;
-    }
-    for (const [stage, seconds] of Object.entries(perStage)) {
+    for (const [stage, seconds] of Object.entries(stageSecondsOf(task))) {
       (samples[stage] ??= []).push(seconds);
     }
   }
@@ -63,16 +72,29 @@ export function typicalStageSeconds(history: PipelineTaskItem[], excludeTaskId?:
   return out;
 }
 
+/**
+ * Steps the engine runs while the task is still verifying (CI is being watched): their own recorded time is
+ * kept apart from MECHANICAL, the same way the backend splits the finished-stage history.
+ */
+const INSIDE_MECHANICAL = ["TRIAGE", "FIX", "REVIEW"];
+
 export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem[], nowMs: number): LiveModel {
   const typical = typicalStageSeconds(history, task.id);
   const startedMs = task.stageStartedAt ? Date.parse(task.stageStartedAt) : Number.NaN;
-  const runningSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : null;
+  const statusSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : null;
   let timeLeft = 0;
   let anyKnown = false;
   let complete = true;
 
+  const spent = stageSecondsOf(task);
+  const runningId = task.stages.find((s) => s.status === "running")?.id;
+  const verifying = runningId === "MECHANICAL";
+  // While verifying, the status clock also covers triage, fixes and the review that already ran inside this
+  // verification. Only those come off; earlier verifications were already split in the stage history.
+  const insideSpent = verifying ? Math.max(0, task.openStageOperationSeconds ?? 0) : 0;
+  const runningSeconds = statusSeconds === null ? null : Math.max(0, statusSeconds - insideSpent);
   const steps: LiveStep[] = task.stages.map((stage) => {
-    const recorded = secondsFor(task.attempts ?? [], stage.id);
+    const recorded = spent[stage.id] ?? null;
     const typicalSeconds = typical[stage.id] ?? null;
     const latest = [...(task.attempts ?? [])].reverse().find((a) => a.stage === stage.id);
     const engine = latest?.engineId || stage.executor;
@@ -81,7 +103,8 @@ export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem
     if (stage.status === "running") {
       if (runningSeconds !== null) spentSeconds = (recorded ?? 0) + runningSeconds;
       if (typicalSeconds !== null) {
-        remainingSeconds = Math.max(0, typicalSeconds - (runningSeconds ?? 0));
+        // Count time this step already spent before a pause too, not only the current status clock.
+        remainingSeconds = Math.max(0, typicalSeconds - (spentSeconds ?? 0));
         timeLeft += remainingSeconds;
         anyKnown = true;
       } else {
@@ -89,7 +112,9 @@ export function buildLiveModel(task: PipelineTaskItem, history: PipelineTaskItem
       }
     } else if (stage.status === "pending" || stage.status === "blocked") {
       if (typicalSeconds !== null) {
-        timeLeft += typicalSeconds;
+        // A step that already spent time inside this verification only needs what it usually takes beyond that.
+        const already = verifying && INSIDE_MECHANICAL.includes(stage.id) ? (recorded ?? 0) : 0;
+        timeLeft += Math.max(0, typicalSeconds - already);
         anyKnown = true;
       } else {
         complete = false;
@@ -130,8 +155,14 @@ export function formatClock(ms: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/** Pick the task the dashboard should follow: a running one first, then any blocked or failed one, then the first. */
-export function pickLiveTask(tasks: PipelineTaskItem[]): PipelineTaskItem | null {
+/**
+ * Pick the task the dashboard should follow. The phase the engine reports as current (the hero card) wins,
+ * so both panels always describe the same phase; otherwise a running task, then a blocked or failed one,
+ * then the first.
+ */
+export function pickLiveTask(tasks: PipelineTaskItem[], currentPhaseId?: string | null): PipelineTaskItem | null {
+  const current = currentPhaseId ? tasks.find((t) => t.phaseId === currentPhaseId) : undefined;
+  if (current) return current;
   return (
     tasks.find((t) => t.stages.some((s) => s.status === "running")) ??
     tasks.find((t) => t.stages.some((s) => s.status === "failed" || s.status === "blocked")) ??

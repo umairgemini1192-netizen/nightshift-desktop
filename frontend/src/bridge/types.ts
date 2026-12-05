@@ -105,6 +105,8 @@ export interface DeckPayload {
     why?: string | null;
     eta?: string | null;
     risk_class?: string | null;
+    /** Id of the phase the hero card shows; Live steps follows the same phase. */
+    phase_id?: string | null;
     pipeline_stage?: string | null;
     phase_started_at?: string | null;
     stage_started_at?: string | null;
@@ -424,6 +426,10 @@ export interface PipelineTaskItem {
   status: string;
   riskClass: string;
   prNumber?: number | null;
+  /** Seconds each finished stage took (from status history; a stage's own attempts win). */
+  stageSeconds?: Record<string, number>;
+  /** Seconds of triage, fix and review inside the verification still running (0 when not verifying). */
+  openStageOperationSeconds?: number;
   headSha: string;
   contractSha256: string;
   contributingProviders: string[];
