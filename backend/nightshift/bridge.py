@@ -36,6 +36,7 @@ from nightshift.engine.router import Router, test_engine_cli_version
 from nightshift.engine.state_machine import ProjectConfig, set_keep_awake
 from nightshift.events import Event, EventBus
 from nightshift.lessons import LessonsLibrary
+from nightshift.standards import startup_standards
 from nightshift.modules.registry import ModuleRegistry
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.runners.base import build_scrubbed_env, resolve_bin
@@ -845,6 +846,7 @@ class BridgeAPI:
                 plan = imported["plan"]
                 self._store.create_plan(plan["id"], proj["id"], plan["title"], plan.get("goal", ""))
                 self._active_project_id = proj["id"]
+                startup_standards(self._store, self._events, project_id=proj["id"], repo=proj.get("repo"), moment="import")
                 imported_ids = {ph.id for ph in imported["phases"]}
                 for old_ph in self._store.list_phases(plan["id"]):
                     if str(old_ph["id"]) not in imported_ids:
@@ -1585,6 +1587,7 @@ class BridgeAPI:
                     **evidence_kwargs,
                 )
                 self._store.set_setting("onboarding.completed", "1")
+                startup_standards(self._store, self._events, project_id=pid, repo=repo, moment="create")
                 return {"ok": True, "data": created}
 
         if method == "settings.deleteProject":

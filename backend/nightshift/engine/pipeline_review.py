@@ -645,6 +645,7 @@ def build_isolated_review_prompt(
     head_sha: str = "",
     max_diff_chars: int = 60000,
     retry_validation_errors: list[str] | None = None,
+    standards_section: str = "",
 ) -> str:
     """Build a strictly input-isolated independent reviewer prompt (AGENT_PIPELINE §9.2).
 
@@ -653,6 +654,8 @@ def build_isolated_review_prompt(
     2. The raw ``git diff`` (priority-packed, whole hunks),
     3. Read-only worktree inspection instructions, and
     4. The required JSON output schema.
+
+    4b. Optionally, the shared review standards (reference rules, not PR narrative).
 
     NEVER includes PR title, PR body, commit messages, or coder self-justification.
     """
@@ -667,6 +670,7 @@ def build_isolated_review_prompt(
             "Fix every error above and return ONLY valid JSON matching the schema.\n"
         )
 
+    standards_block = f"SHARED REVIEW STANDARDS:\n{standards_section}\n" if standards_section else ""
     return (
         f"You are an independent cross-provider code reviewer inspecting a repository checkout{sha_note}.\n"
         "You have READ-ONLY access to the checked-out worktree to verify callers and context.\n"
@@ -675,6 +679,7 @@ def build_isolated_review_prompt(
         f"```json\n{contract_canonical_json}\n```\n\n"
         "RAW GIT DIFF:\n"
         f"```diff\n{packed_diff}\n```\n\n"
+        f"{standards_block}"
         "REVIEW RULES:\n"
         "- P1 = blocking defect (bug, crash, data loss, security/privacy flaw, broken accessibility, "
         "trust-boundary bypass, or missing acceptance criterion).\n"

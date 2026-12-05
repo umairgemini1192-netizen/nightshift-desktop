@@ -19,3 +19,5 @@ Read `docs/BLUEPRINT.md` and `docs/DESIGN_SYSTEM.md` before writing any code. Th
 8. User-facing text follows DESIGN_SYSTEM section 5 (plain English, estimates labelled).
 9. The PR description lists: what changed, how it was tested, screenshots produced, and anything left undone.
 10. Never commit secrets, tokens, `.env` files, or personal data.
+
+Before planning, coding, implementing, or reviewing, read the project instructions and load the relevant rules from Umair’s App Development Lessons & Standards. Use the repository snapshot if the master is unavailable. Record the revision and lesson IDs used. After a confirmed recurring defect is fixed, update the lesson and link its verification.

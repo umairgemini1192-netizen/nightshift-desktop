@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from nightshift.clock import active_time, SleepClock
-from nightshift.engine.lesson_prompts import append_lessons, task_context
+from nightshift.engine.lesson_prompts import append_lessons, reviewer_standards, task_context
 from nightshift.events import EventBus, timed_activity
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
@@ -410,6 +410,7 @@ class CiPipelineManager:
                             contract_canonical_json=contract_json,
                             raw_diff=diff_text,
                             head_sha=checked_sha,
+                        standards_section=reviewer_standards(self.store, self.events, phase_id),
                         )
                         rev_t0 = active_time()
                         rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
@@ -430,6 +431,7 @@ class CiPipelineManager:
                                 contract_canonical_json=contract_json,
                                 raw_diff=diff_text,
                                 head_sha=checked_sha,
+                                standards_section=reviewer_standards(self.store, self.events, phase_id),
                                 retry_validation_errors=retry_errors,
                             )
                             rev_t1 = active_time()

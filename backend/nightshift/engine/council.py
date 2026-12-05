@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from nightshift.engine.lesson_prompts import planner_standards
 from nightshift.engine.planner import PhaseDefinition, validate_plan, validate_plan_dag
 from nightshift.engine.router import Router, SIZE_LARGE, TIER_GOLD
 from nightshift.quota.usage import parse_cli_usage
@@ -345,7 +346,7 @@ class PlanningCouncil:
         )
 
         plan, raw, retries, usage = await self._execute_role_with_retry(
-            "draft", runner, prompt, repo_path, model, self._validate_phases_schema
+            "draft", runner, prompt + planner_standards(self.store), repo_path, model, self._validate_phases_schema
         )
         elapsed = round(time.time() - t0, 2)
 
