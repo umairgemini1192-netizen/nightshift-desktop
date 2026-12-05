@@ -50,7 +50,8 @@ function attemptSeconds(attempts: PipelineAttemptItem[]): Record<string, number>
  */
 function stageSecondsOf(task: PipelineTaskItem): Record<string, number> {
   const fromAttempts = attemptSeconds(task.attempts ?? []);
-  const fromHistory = Object.fromEntries(Object.entries(task.stageSeconds ?? {}).filter(([, s]) => s > 0));
+  // 0 is a real value: the task moved past that stage without spending time in it (for example no fix needed).
+  const fromHistory = Object.fromEntries(Object.entries(task.stageSeconds ?? {}).filter(([, s]) => s >= 0));
   return { ...fromHistory, ...fromAttempts };
 }
 

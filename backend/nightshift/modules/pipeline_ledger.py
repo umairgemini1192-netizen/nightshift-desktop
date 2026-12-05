@@ -77,14 +77,36 @@ def _parse_ts(value: Any) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
-def _stage_seconds(transitions: list[dict[str, Any]], attempts: list[dict[str, Any]]) -> dict[str, float]:
+# Which stage the time spent in each task status measures. This differs from the progress-bar map:
+# APPROVED is entered once the merge gate passed and left when the merge finished, so that time is MERGE;
+# MERGED is left when the release is published and smoke-tested, so that time is RELEASE. The review and
+# the gate check both run while the task is REVIEWING, so that time is REVIEW (GATES has no span of its own).
+_STATUS_TIMES_STAGE: dict[str, str] = {
+    "QUEUED": "PLAN",
+    "RUNNING": "CODE",
+    "VERIFYING": "MECHANICAL",
+    "REVIEWING": "REVIEW",
+    "APPROVED": "MERGE",
+    "MERGED": "RELEASE",
+}
+_STAGE_ORDER = [st["id"] for st in PIPELINE_STAGES]
+
+
+def _stage_seconds(
+    transitions: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    *,
+    created_at: Any = None,
+) -> dict[str, float]:
     """Seconds each finished stage took, from the task's recorded status changes.
 
-    Only TRIAGE writes per-stage attempts today, so the status history is the timing source every task has:
-    the time between entering a status and leaving it belongs to the stage that status stands for. Stages
-    with their own attempts keep the attempt time, and that time is taken out of the status it ran inside
-    (triage runs while the task is VERIFYING) so it is not counted twice. The stage still running has no
-    closing transition and is left out.
+    Only TRIAGE writes per-stage attempts, so the status history is the timing source every task has: the
+    time between entering a status and leaving it belongs to the stage that status measures (see
+    _STATUS_TIMES_STAGE). A task is created QUEUED without a transition row, so its creation time opens the
+    first span. Attempt time wins for its own stage and is taken out of the status it ran inside (triage runs
+    while VERIFYING). A stage the task has moved past without any time of its own (GATES, or TRIAGE and FIX
+    when nothing failed) took 0 seconds on this task, which is recorded so estimates can count it. The span
+    still open has no end yet and is left out.
     """
     attempt_seconds: dict[str, float] = {}
     for a in attempts:
@@ -92,20 +114,32 @@ def _stage_seconds(transitions: list[dict[str, Any]], attempts: list[dict[str, A
         if secs > 0:
             stage = str(a.get("stage") or "").upper()
             attempt_seconds[stage] = attempt_seconds.get(stage, 0.0) + secs
+
+    points: list[tuple[str, Any]] = [(str(tr.get("to_status") or "").upper(), tr.get("created_at")) for tr in transitions]
+    first_from = str(transitions[0].get("from_status") or "").upper() if transitions else ""
+    if created_at and (not transitions or first_from == "QUEUED"):
+        points.insert(0, ("QUEUED", created_at))
+
     out: dict[str, float] = {}
-    for current, following in zip(transitions, transitions[1:]):
-        status = str(current.get("to_status") or "").upper()
-        idx = _STATUS_TO_STAGE_INDEX.get(status)
-        start, end = _parse_ts(current.get("created_at")), _parse_ts(following.get("created_at"))
-        if idx is None or start is None or end is None or end <= start:
+    for (status, began), (_next_status, ended) in zip(points, points[1:]):
+        stage = _STATUS_TIMES_STAGE.get(status)
+        start, end = _parse_ts(began), _parse_ts(ended)
+        if stage is None or start is None or end is None or end <= start:
             continue
-        stage = PIPELINE_STAGES[idx]["id"]
         out[stage] = out.get(stage, 0.0) + (end - start).total_seconds()
     if "MECHANICAL" in out and attempt_seconds.get("TRIAGE"):
         out["MECHANICAL"] = max(0.0, out["MECHANICAL"] - attempt_seconds["TRIAGE"])
     out.update(attempt_seconds)
-    return {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
+    result = {stage: round(secs, 1) for stage, secs in out.items() if secs > 0}
 
+    # Stages before the one the task is in now are finished; any without time took none on this task.
+    current = points[-1][0] if points else ""
+    reached = len(_STAGE_ORDER) if current == "RELEASED" else (
+        _STAGE_ORDER.index(_STATUS_TIMES_STAGE[current]) if current in _STATUS_TIMES_STAGE else 0
+    )
+    for stage in _STAGE_ORDER[:reached]:
+        result.setdefault(stage, 0.0)
+    return result
 
 _HALTED_PHASE_STATES = {"parked": "PARKED", "stopped": "STOPPED"}
 
@@ -249,7 +283,7 @@ class PipelineLedgerService:
                 "maturity": overall_maturity,
                 "stages": _build_stage_segments(t, attempts),
                 "stageStartedAt": stage_start,
-                "stageSeconds": _stage_seconds(transitions, attempts),
+                "stageSeconds": _stage_seconds(transitions, attempts, created_at=t.get("created_at")),
                 "evidence": ev_items,
                 "tokensEstimate": tokens_total,
                 "ciMinutesEstimate": ci_minutes,

@@ -189,6 +189,17 @@ describe("Live steps card with partial timing history", () => {
     expect(screen.getByText("Done by").parentElement!).toHaveTextContent(/about \d\d:\d\d/);
   });
 
+  it("counts a stage past tasks skipped (0 seconds) so the estimate can still complete", () => {
+    const live = task("p11", ["done", "running", "pending", "pending"], [], {
+      stageStartedAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const ids = live.stages.map((s) => s.id);
+    const timed = Object.fromEntries(ids.map((id, i) => [id, i === ids.length - 1 ? 0 : 60]));
+    const model = buildLiveModel(live, [task("old", ["done", "done", "done", "done"], [], { stageSeconds: timed })], Date.now());
+    expect(model.steps[ids.length - 1].typicalSeconds).toBe(0);
+    expect(model.timeLeftComplete).toBe(true);
+  });
+
   it("titles the card with a real middle dot, not a mis-encoded one", () => {
     const live = task("p9", ["done", "running", "pending", "pending"]);
     const { container } = render(<LivePhaseCard task={live} history={[]} nowMs={Date.now()} />);
