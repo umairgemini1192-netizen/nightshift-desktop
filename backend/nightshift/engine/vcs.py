@@ -306,6 +306,15 @@ class GitGhClient(Protocol):
         message: str,
     ) -> str | None: ...
 
+    def deliver_local_work(
+        self,
+        repo: str,
+        worktree_dir: Path,
+        branch: str,
+        title: str,
+        body: str,
+    ) -> tuple[bool, str]: ...
+
     def merge_main_into_branch(self, worktree_dir: Path) -> tuple[bool, str]: ...
 
     def revert_via_pr(self, repo: str, local_repo: Path, commit_sha: str) -> tuple[bool, str]: ...
@@ -1520,6 +1529,56 @@ class SubprocessGitGh:
             raise RuntimeError(f"Cannot push checkpoint: {err}")
         return self.local_head_sha(worktree_dir)
 
+    def deliver_local_work(
+        self,
+        repo: str,
+        worktree_dir: Path,
+        branch: str,
+        title: str,
+        body: str,
+    ) -> tuple[bool, str]:
+        """Push a coding agent's local commits and open the PR when the agent did not.
+
+        Agents may run where GitHub is unreachable, so they may only commit locally. Uncommitted
+        changes are committed first. Nothing happens when the branch has no work beyond main.
+        """
+        if branch.strip().lower() in ("main", "master"):
+            return False, f"Refusing to push protected branch '{branch}'."
+
+        def git(args: list[str], timeout: int = 60) -> tuple[int, str, str, bool]:
+            return run_subprocess_with_timeout(["git", *args], cwd=worktree_dir, timeout_seconds=timeout)
+
+        rc, current, err, _ = git(["branch", "--show-current"])
+        if rc != 0 or current.strip() != branch:
+            return False, f"Worktree is not on {branch}: {err or current}".strip()
+        rc, status, err, _ = git(["status", "--porcelain"])
+        if rc != 0:
+            return False, f"Cannot read worktree status: {err}"
+        if status.strip():
+            rc, _, err, _ = git(["add", "-A"])
+            if rc == 0:
+                rc, _, err, _ = git(["commit", "-m", "nightshift: commit the agent's uncommitted work"])
+            if rc != 0:
+                return False, f"Cannot commit the agent's work: {err}"
+        rc, ahead, err, _ = git(["rev-list", "--count", "origin/main..HEAD"])
+        if rc != 0:
+            return False, f"Cannot compare with origin/main: {err}"
+        if int((ahead or "0").strip() or "0") == 0:
+            return False, "No commits beyond main to deliver."
+        rc, out, err, _ = git(["push", "-u", "origin", branch], timeout=120)
+        if rc != 0:
+            return False, f"Push failed: {err or out}"
+        if self.find_open_pr(repo, branch) is not None:
+            return True, f"Pushed {branch}; its PR was already open."
+        rc, out, err, _ = run_subprocess_with_timeout(
+            ["gh", "pr", "create", "--repo", repo, "--base", "main", "--head", branch, "--title", title, "--body", body],
+            cwd=worktree_dir,
+            timeout_seconds=60,
+        )
+        if rc != 0:
+            return False, f"Pushed {branch} but could not open the PR: {err or out}"
+        return True, f"Pushed {branch} and opened its PR."
+
     def merge_main_into_branch(self, worktree_dir: Path) -> tuple[bool, str]:
         run_subprocess_with_timeout(["git", "fetch", "origin", "main"], cwd=worktree_dir, timeout_seconds=60)
         rc, out, err, _ = run_subprocess_with_timeout(
@@ -1890,6 +1949,9 @@ class FakeGitGh:
         }
         self.merge_conflict: bool = False
         self._next_pr_number = 100
+        # Commits an agent made locally but did not push, keyed by branch (for deliver_local_work).
+        self.local_commits: dict[str, str] = {}
+        self.delivery_calls: list[dict[str, str]] = []
 
     def add_pr(self, branch: str, number: int | None = None, url: str | None = None, head_sha: str = "sha_head_1") -> dict[str, Any]:
         num = number or self._next_pr_number
@@ -2175,6 +2237,27 @@ class FakeGitGh:
         if branch in self.prs:
             self.prs[branch]["headRefOid"] = new_sha
         return new_sha
+
+    def deliver_local_work(
+        self,
+        repo: str,
+        worktree_dir: Path,
+        branch: str,
+        title: str,
+        body: str,
+    ) -> tuple[bool, str]:
+        self.delivery_calls.append({"branch": branch, "title": title})
+        if branch.strip().lower() in ("main", "master"):
+            return False, f"Refusing to push protected branch '{branch}'."
+        sha = self.local_commits.pop(branch, None)
+        if not sha:
+            return False, "No commits beyond main to deliver."
+        self.branches[branch] = sha
+        if branch in self.prs:
+            self.prs[branch]["headRefOid"] = sha
+            return True, f"Pushed {branch}; its PR was already open."
+        self.add_pr(branch, head_sha=sha)
+        return True, f"Pushed {branch} and opened its PR."
 
     def merge_main_into_branch(self, worktree_dir: Path) -> tuple[bool, str]:
         if self.merge_conflict:
