@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from nightshift.engine.ci_recovery import circle_token, parse_job_link
+from nightshift.engine.ci_recovery import circle_token, http_json_any, parse_job_link, resolve_circle_job
 
 SCENARIOS = ("standard", "large_font", "compact")
 SCREEN_APPROVAL_SETTING = "pipeline.screenChangeApproval"
@@ -258,9 +258,11 @@ class EvidenceOps:
     """The side effects of the evidence step. Every method is safe to retry."""
 
     def __init__(self, http_bytes_get: Callable[[str, dict[str, str], int], bytes | None] | None = None,
-                 http_post_json: Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any] | None] | None = None) -> None:
+                 http_post_json: Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any] | None] | None = None,
+                 http_json_get: Callable[[str, dict[str, str], int], Any] | None = None) -> None:
         self._http_bytes_get = http_bytes_get
         self._http_post_json = http_post_json
+        self._http_json_get = http_json_get
 
     def list_pr_checks(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
         rc, out, _ = _run(["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,state,bucket,link"], timeout=60)
@@ -272,10 +274,10 @@ class EvidenceOps:
         return rows if isinstance(rows, list) else []
 
     def failed_log(self, links: Iterable[str]) -> str:
-        from nightshift.engine.ci_recovery import circleci_failed_log, http_json_any
+        from nightshift.engine.ci_recovery import circleci_failed_log
 
         try:
-            return circleci_failed_log([link for link in links if link], http_json_any)
+            return circleci_failed_log([link for link in links if link], self._http_json_get or http_json_any)
         except Exception:
             return ""
 
@@ -350,7 +352,10 @@ class EvidenceOps:
         for link in links:
             ids = parse_job_link(link)
             if not ids:
-                return False, f"Not a CircleCI job link: {link}"
+                job = resolve_circle_job(link, self._http_json_get or http_json_any)
+                ids = (str(job["workflow_id"]), str(job.get("id") or "")) if job and job.get("id") else None
+            if not ids:
+                return False, f"Could not resolve the CircleCI job behind {link}"
             workflow_id, job_id = ids
             result = self._post(f"https://circleci.com/api/v2/workflow/{workflow_id}/rerun", {"jobs": [job_id]}, token)
             if result is None:

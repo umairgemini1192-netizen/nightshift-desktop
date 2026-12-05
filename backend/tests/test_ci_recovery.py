@@ -392,3 +392,36 @@ async def test_evidence_reruns_go_through_the_durable_guard(tmp_path: Path) -> N
         second = await recover_ui_evidence(**kwargs)
         assert second.kind == "park" and second.block_reason == "evidence_rerun_limit"
         assert ops.reruns == [[UI_LINK]]  # the same evidence is never re-submitted
+
+
+def test_every_circleci_link_form_resolves_for_logs_and_reruns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nightshift.engine.ci_recovery import resolve_circle_job
+    from nightshift.engine.ui_evidence import EvidenceOps
+
+    slug = "gh/o/r"
+    items = {"items": [{"id": BUILD_JOB, "job_number": 316, "name": "android-build", "project_slug": slug}]}
+
+    def fake_get(url: str, headers: dict[str, str], timeout: int) -> Any:
+        if url.endswith(f"/workflow/{WF}/job"):
+            return items
+        if url.endswith(f"/project/{slug}/job/316"):
+            return {"latest_workflow": {"id": WF}}
+        return None
+
+    links = [
+        BUILD_LINK,
+        f"https://app.circleci.com/pipelines/github/o/r/90/workflows/{WF}/jobs/316",
+        "https://circleci.com/gh/o/r/316",
+    ]
+    for link in links:
+        job = resolve_circle_job(link, fake_get)
+        assert job is not None, link
+        assert (job["id"], job["workflow_id"], job["job_number"]) == (BUILD_JOB, WF, 316)
+    assert resolve_circle_job("https://example.com/not-ci", fake_get) is None
+
+    posted: list[tuple[str, dict[str, Any]]] = []
+    ops = EvidenceOps(http_json_get=fake_get, http_post_json=lambda url, payload, headers: posted.append((url, payload)) or {})
+    monkeypatch.setenv("CIRCLE_TOKEN", "test-token")
+    ok, msg = ops.rerun_jobs(links[1:])
+    assert ok, msg
+    assert posted == [(f"https://circleci.com/api/v2/workflow/{WF}/rerun", {"jobs": [BUILD_JOB]})] * 2
