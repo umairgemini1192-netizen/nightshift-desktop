@@ -344,7 +344,7 @@ def test_missing_binary_is_transient(tmp_path):
         assert QuotaLedger(store).is_quota_or_transient_error(127, "", "command not found")
 
 
-@pytest.mark.parametrize("activity", ["silent", "output", "file", "cpu", "disabled"])
+@pytest.mark.parametrize("activity", ["silent", "output", "file", "cpu", "disabled", "cpu_trickle", "build_output"])
 def test_idle_watchdog_activity_and_cleanup(tmp_path, monkeypatch, activity):
     import os
     import subprocess
@@ -358,7 +358,14 @@ def test_idle_watchdog_activity_and_cleanup(tmp_path, monkeypatch, activity):
     monkeypatch.setattr(base.tempfile, "tempdir", str(temp_root))
     monkeypatch.setattr(base, "resolve_bin", lambda _: "runner")
     monkeypatch.setattr(base, "_attach_windows_kill_on_close_job", lambda _: None)
-    monkeypatch.setattr(base, "_process_cpu_time", lambda _: ticks["value"] if activity == "cpu" else None)
+    def cpu_time(_proc):
+        if activity == "cpu":  # half of one core, in GetProcessTimes' 100 ns units
+            return int(ticks["value"] * base._CPU_UNITS_PER_SECOND * 0.5)
+        if activity == "cpu_trickle":  # a heartbeat: a sliver of CPU on every check
+            return ticks["calls"] * 1000
+        return None
+
+    monkeypatch.setattr(base, "_process_cpu_time", cpu_time)
     monkeypatch.setattr(base, "_kill_process_tree", lambda *args: ticks.update(killed=True))
     monkeypatch.setattr(base, "SleepClock", lambda: type("Clock", (), {"elapsed": lambda self: ticks["value"]})())
 
@@ -379,8 +386,10 @@ def test_idle_watchdog_activity_and_cleanup(tmp_path, monkeypatch, activity):
             if activity == "output":
                 self.output.write(b"working\n")
                 self.output.flush()
-            if activity == "file":
-                path = worktree / "change"
+            if activity in ("file", "build_output"):
+                folder = worktree / "app" / "build" if activity == "build_output" else worktree
+                folder.mkdir(parents=True, exist_ok=True)
+                path = folder / "change"
                 path.write_text(str(ticks["calls"]))
                 os.utime(path, (base.time.time() + 1, base.time.time() + 1))
             raise subprocess.TimeoutExpired("runner", timeout)
@@ -390,9 +399,10 @@ def test_idle_watchdog_activity_and_cleanup(tmp_path, monkeypatch, activity):
         ["runner"], cwd=worktree, timeout_seconds=60,
         idle_limit_seconds=0 if activity == "disabled" else 35,
     )
-    assert ticks["killed"] == (activity == "silent")
-    assert (rc, timed_out) == ((1, False) if activity == "silent" else (0, False))
-    assert err.startswith(base.IDLE_HANG_MARKER) == (activity == "silent")
+    stalled = activity in ("silent", "cpu_trickle", "build_output")
+    assert ticks["killed"] == stalled
+    assert (rc, timed_out) == ((1, False) if stalled else (0, False))
+    assert err.startswith(base.IDLE_HANG_MARKER) == stalled
     assert out == ("\n".join(["working"] * 8) if activity == "output" else "")
     assert list(temp_root.iterdir()) == []
 

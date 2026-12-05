@@ -16,6 +16,8 @@ from nightshift.engine.pipeline_economics import (
 )
 from nightshift.engine.deck import later_ts
 from nightshift.engine.pipeline_review import tier_for_engine
+from nightshift.engine.worktree_activity import worktree_activity
+from nightshift.runners.base import DEFAULT_IDLE_LIMIT_SECONDS
 from nightshift.events import Event, EventBus
 from nightshift.modules.base import ModuleBase
 from nightshift.store import Store
@@ -366,6 +368,12 @@ class PipelineLedgerService:
                 "blockReason": str(t.get("block_reason") or ""),
                 "blockDetail": str(t.get("block_detail") or ""),
             }
+            if str(t["status"]) == "RUNNING":
+                # What the agent has changed so far, so a stalled run shows even while its process ticks.
+                activity = worktree_activity(str(t["phase_id"]))
+                task_payload["worktreeFilesChanged"] = activity["filesChanged"] if activity else None
+                task_payload["worktreeLastChangeAt"] = activity["lastChangeAt"] if activity else None
+                task_payload["idleLimitSeconds"] = DEFAULT_IDLE_LIMIT_SECONDS
             _apply_phase_halt(self._store, t, task_payload)
             task_ledger.append(task_payload)
             phase_row = self._store.get_phase(str(t["phase_id"])) or {}

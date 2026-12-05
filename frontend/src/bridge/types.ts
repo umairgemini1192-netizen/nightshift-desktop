@@ -430,6 +430,12 @@ export interface PipelineTaskItem {
   stageSeconds?: Record<string, number>;
   /** Seconds of triage, fix and review inside the verification still running (0 when not verifying). */
   openStageOperationSeconds?: number;
+  /** Running task only: files the agent changed so far in its worktree (null when the folder can't be read). */
+  worktreeFilesChanged?: number | null;
+  /** Running task only: time of the newest change in the worktree, ISO; null when nothing changed yet. */
+  worktreeLastChangeAt?: string | null;
+  /** Running task only: how long without activity before the runner's watchdog stops it. */
+  idleLimitSeconds?: number;
   headSha: string;
   contractSha256: string;
   contributingProviders: string[];

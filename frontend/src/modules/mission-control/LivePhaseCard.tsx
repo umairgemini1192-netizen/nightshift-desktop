@@ -1,6 +1,14 @@
 import { Badge, type BadgeTone, GlassCard, Icon } from "../../design";
 import type { PipelineStageSegmentItem, PipelineTaskItem } from "../../bridge/types";
-import { buildLiveModel, formatClock, formatDuration, type LiveModel, type LiveStep } from "./liveModel";
+import {
+  buildLiveModel,
+  formatClock,
+  formatDuration,
+  type LiveModel,
+  type LiveStep,
+  type WorktreeActivity,
+  worktreeActivity,
+} from "./liveModel";
 
 const SEGMENT_STROKE: Record<PipelineStageSegmentItem["status"], string> = {
   done: "var(--status-success)",
@@ -90,7 +98,7 @@ export function PhaseStepRing({ model, size = 184 }: { model: LiveModel; size?: 
   );
 }
 
-function StepRow({ step, index }: { step: LiveStep; index: number }) {
+function StepRow({ step, index, activity }: { step: LiveStep; index: number; activity?: WorktreeActivity | null }) {
   let timing: string;
   if (step.status === "running") {
     timing =
@@ -118,6 +126,15 @@ function StepRow({ step, index }: { step: LiveStep; index: number }) {
       <div className="min-w-0 flex-1">
         <p className={`text-sm ${isRunning ? "font-semibold text-text-primary" : "text-text-secondary"}`}>{step.label}</p>
         <p className="text-xs text-text-muted ns-tabular">{timing}</p>
+        {isRunning && activity && (
+          <p
+            className={`text-xs ns-tabular ${activity.stale ? "text-status-warning" : "text-text-muted"}`}
+            data-testid="worktree-activity"
+            data-stale={activity.stale ? "true" : "false"}
+          >
+            {activity.text}
+          </p>
+        )}
       </div>
       <span className="hidden sm:inline truncate max-w-xs text-xs text-text-muted" title={step.engine}>
         {step.engine}
@@ -150,6 +167,7 @@ export function LivePhaseCard({
   phaseStartedAt?: string | null;
 }) {
   const model = buildLiveModel(task, history, nowMs);
+  const activity = worktreeActivity(task, nowMs);
   const total = model.steps.length;
   const phaseStartMs = phaseStartedAt ? Date.parse(phaseStartedAt) : Number.NaN;
   const phaseSeconds = Number.isFinite(phaseStartMs)
@@ -187,7 +205,7 @@ export function LivePhaseCard({
           </div>
           <ol className="flex flex-col gap-2" aria-label="Phase steps with timing">
             {model.steps.map((step, i) => (
-              <StepRow key={step.id} step={step} index={i} />
+              <StepRow key={step.id} step={step} index={i} activity={activity} />
             ))}
           </ol>
         </div>

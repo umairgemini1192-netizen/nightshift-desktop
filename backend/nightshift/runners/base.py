@@ -67,6 +67,16 @@ SENSITIVE_ENV_PREFIXES: tuple[str, ...] = (
 MAX_RUNNER_OUTPUT_BYTES: int = 10 * 1024 * 1024  # 10 MB per attempt (AGENT_PIPELINE §8.1)
 IDLE_HANG_MARKER = "Runner idle hang:"
 DEFAULT_IDLE_LIMIT_SECONDS = 20 * 60
+# A runner counts as busy on CPU only while it uses at least this share of one core. Background ticks
+# (an MCP heartbeat, a process waiting on a hung child) stay far below it, so they cannot keep a stalled
+# run looking healthy. 5 Dec 2026: agy gained 0.38 s of CPU in 40 minutes while it waited on a hung build.
+MIN_CPU_SHARE_FOR_ACTIVITY = 0.01
+_CPU_UNITS_PER_SECOND = 10_000_000  # GetProcessTimes reports 100 ns units
+# Folders whose changes are not progress: version control, dependencies and build output. A build writes
+# here constantly, which would otherwise reset the watchdog however stuck the agent is.
+WORKTREE_SCAN_SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "__pycache__", "build", ".gradle", ".kotlin", ".cxx", ".pytest_cache",
+})
 
 
 @dataclass(frozen=True)
@@ -301,7 +311,7 @@ def _worktree_changed(cwd: Path | None, since: float, cap: int = 10000) -> bool:
                     count += 1
                     if count > cap:
                         break
-                    if entry.name in {".git", "node_modules", ".venv", "__pycache__"}:
+                    if entry.name in WORKTREE_SCAN_SKIP_DIRS:
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -387,7 +397,7 @@ def run_subprocess_with_timeout(
                 last_activity = last_scan = 0.0
                 scan_since = time.time()
                 sizes = (0, 0)
-                cpu = _process_cpu_time(proc)
+                cpu_mark, cpu_mark_at = _process_cpu_time(proc), 0.0
                 while True:
                     remaining = timeout_seconds - clock.elapsed()
                     if remaining <= 0:
@@ -402,11 +412,18 @@ def run_subprocess_with_timeout(
                         if idle_limit_seconds and idle_limit_seconds > 0:
                             new_sizes = (os.fstat(stdout_file.fileno()).st_size, os.fstat(stderr_file.fileno()).st_size)
                             new_cpu = _process_cpu_time(proc)
-                            if any(new > old for new, old in zip(new_sizes, sizes)) or (
-                                cpu is not None and new_cpu is not None and new_cpu > cpu
-                            ):
+                            if any(new > old for new, old in zip(new_sizes, sizes)):
                                 last_activity = now
-                            sizes, cpu = new_sizes, new_cpu
+                            if cpu_mark is not None and new_cpu is not None and now > cpu_mark_at:
+                                # CPU since the mark must reach the minimum share of the time since the mark;
+                                # small ticks accumulate but never reset the clock on their own.
+                                needed = MIN_CPU_SHARE_FOR_ACTIVITY * (now - cpu_mark_at) * _CPU_UNITS_PER_SECOND
+                                if new_cpu - cpu_mark >= needed:
+                                    last_activity = now
+                                    cpu_mark, cpu_mark_at = new_cpu, now
+                            elif new_cpu is not None:
+                                cpu_mark, cpu_mark_at = new_cpu, now
+                            sizes = new_sizes
                             if now - last_scan >= min(30.0, max(idle_limit_seconds / 2, 1.0)):
                                 scan_started = time.time()
                                 if _worktree_changed(cwd, scan_since):
