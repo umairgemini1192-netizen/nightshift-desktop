@@ -27,17 +27,20 @@ def worktree_dir_for_phase(phase_id: str, root: Path | None = None) -> Path:
     return (root or WORKTREE_ROOT) / phase_id.replace("/", "_").replace("\\", "_")
 
 
-def _git(wt: Path, *args: str) -> list[str] | None:
+def _git_z(wt: Path, *args: str, nul: bool = True) -> list[str] | None:
+    """Run git with NUL-separated output, so non-ASCII or spaced paths come back unquoted."""
     try:
         out = subprocess.run(
-            ["git", *args], cwd=wt, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=15, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+            ["git", *args, *(["-z"] if nul else [])], cwd=wt, capture_output=True, timeout=15,
+            stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
         return None
-    return [line for line in out.stdout.splitlines() if line.strip()]
+    text = out.stdout.decode("utf-8", errors="surrogateescape")
+    parts = text.split(chr(0)) if nul else text.splitlines()
+    return [part for part in parts if part.strip()]
 
 
 def _counts(path: str) -> bool:
@@ -48,15 +51,16 @@ def scan_worktree(wt: Path, base: str = "origin/main") -> dict[str, Any] | None:
     """Changed files (committed since ``base`` plus uncommitted) and the newest change time, or None."""
     if not (wt / ".git").exists():
         return None
-    committed = _git(wt, "diff", "--name-only", f"{base}...HEAD")
-    status = _git(wt, "status", "--porcelain", "--untracked-files=all")
-    if committed is None or status is None:
+    merge_base = _git_z(wt, "merge-base", base, "HEAD", nul=False)
+    if not merge_base:
         return None
-    paths = set(committed)
-    for line in status:
-        entry = line[3:]
-        paths.add(entry.split(" -> ")[-1].strip('"'))
-    paths = {p for p in paths if _counts(p)}
+    # Net change against where the branch left main: committed, staged and unstaged edits together, so a
+    # file added and then renamed counts once, under its current name. Untracked files are listed apart.
+    tracked = _git_z(wt, "diff", "--name-only", "--no-renames", merge_base[0].strip())
+    untracked = _git_z(wt, "ls-files", "--others", "--exclude-standard")
+    if tracked is None or untracked is None:
+        return None
+    paths = {p for p in set(tracked) | set(untracked) if _counts(p)}
     newest = 0.0
     for rel in paths:
         try:

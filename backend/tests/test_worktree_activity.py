@@ -47,6 +47,22 @@ def test_counts_committed_and_uncommitted_files_and_reports_the_newest_change(tm
     assert datetime.fromisoformat(result["lastChangeAt"]).timestamp() == 1_900_000_000
 
 
+def test_non_ascii_spaced_and_renamed_paths_resolve_to_real_files(tmp_path: Path) -> None:
+    wt = _repo(tmp_path)
+    (wt / "café.txt").write_text("1", encoding="utf-8")
+    (wt / "old name.txt").write_text("x", encoding="utf-8")
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-m", "files")
+    (wt / "café.txt").write_text("2", encoding="utf-8")  # committed, then modified
+    _git(wt, "mv", "old name.txt", "new name.txt")  # staged rename
+    os.utime(wt / "café.txt", (1_900_000_100, 1_900_000_100))
+
+    result = wa.scan_worktree(wt)
+    assert result is not None
+    assert result["filesChanged"] == 2  # café.txt and new name.txt, each once
+    assert datetime.fromisoformat(result["lastChangeAt"]).timestamp() == 1_900_000_100
+
+
 def test_build_output_and_dependencies_are_not_progress(tmp_path: Path) -> None:
     wt = _repo(tmp_path)
     for rel in ("app/build/out.class", ".gradle/cache.bin", "node_modules/x/index.js"):
