@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -28,6 +30,33 @@ REQUIRED_OSS_RTK_ASSET = "rtk-oss-x86_64-pc-windows-msvc.zip"
 REQUIRED_AGY_FAST_COMMIT = "55160df"
 
 DownloaderFn = Callable[[str, Path], Path]
+NpmInstallerFn = Callable[[Path, Path], None]
+
+
+def _default_npm_installer(package: Path, target_dir: Path) -> None:
+    """Install a verified npm tarball into target_dir with ``npm ci`` against its committed lockfile.
+
+    target_dir already holds the reviewed package.json and package-lock.json (copied from tool-locks/), so
+    every dependency is the exact version and integrity hash recorded there. No global install, no install
+    scripts, nothing saved back.
+    """
+    if not (target_dir / "package-lock.json").exists():
+        raise RuntimeError(f"no reviewed dependency lock next to {package.name}")
+    npm = shutil.which("npm") or shutil.which("npm.cmd")
+    if npm is None:
+        raise RuntimeError("Node.js (npm) is not installed on this PC")
+    env = {**os.environ, **TELEMETRY_OFF_ENV, "npm_config_update_notifier": "false"}
+    subprocess.run(
+        [
+            npm, "ci", "--prefix", str(target_dir), "--no-audit", "--no-fund",
+            "--ignore-scripts", "--omit=dev", "--loglevel=error",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=env,
+    )
 
 
 def default_tools_root() -> Path:
@@ -147,11 +176,13 @@ class ToolManager:
         tools_root: Path | None = None,
         lockfile_path: Path | None = None,
         downloader: DownloaderFn | None = None,
+        npm_installer: NpmInstallerFn | None = None,
     ) -> None:
         self._store = store
         self._tools_root = Path(tools_root) if tools_root is not None else default_tools_root()
         self._lockfile_path = resolve_lockfile_path(lockfile_path)
         self._downloader: DownloaderFn = downloader or _default_downloader
+        self._npm_installer: NpmInstallerFn = npm_installer or _default_npm_installer
         self._specs: dict[str, ToolSpec] = self._load_lockfile(self._lockfile_path)
 
     @staticmethod
@@ -367,11 +398,10 @@ class ToolManager:
                 )
 
         # Locate executable if extracted into a nested folder inside tdir.
-        resolved_exe = exe_path
-        if not resolved_exe.exists():
-            matches = list(tdir.rglob(spec.executable))
-            if matches:
-                resolved_exe = matches[0]
+        resolved_exe = self._find_executable(tdir, spec.executable)
+
+        if resolved_exe is None:
+            resolved_exe = exe_path
 
         self._record_state(
             tool_name,
@@ -388,6 +418,61 @@ class ToolManager:
             actual_sha256=actual,
             warning="",
         )
+
+    def npm_lock_dir(self, tool_name: str) -> Path:
+        """Folder with the reviewed package.json and package-lock.json for an npm tool (next to tools.lock.json)."""
+        spec = self._specs[tool_name]
+        return self._lockfile_path.parent / "tool-locks" / f"{spec.name}-{spec.version}"
+
+    def install_package(self, tool_name: str) -> ToolVerificationResult:
+        """Set up a verified npm package (.tgz) so its command exists, inside the versioned tool dir only.
+
+        Downloading and checking the SHA-256 only stores the tarball; the command (for example ccusage.cmd)
+        appears under node_modules/.bin after `npm ci` installs that exact tarball with the dependency graph
+        pinned in tool-locks/<name>-<version>/package-lock.json. No global install, no install scripts, and no
+        install at all without that reviewed lock. Other artifact kinds need no setup and are only verified.
+        """
+        verified = self.ensure_installed(tool_name)
+        spec = self.get_spec(tool_name)
+        if not verified.ok or spec is None or not spec.artifact.lower().endswith(".tgz"):
+            return verified
+        if verified.executable_path is not None and verified.executable_path.exists():
+            return verified
+        lock_dir = self.npm_lock_dir(tool_name)
+        try:
+            if not (lock_dir / "package-lock.json").exists() or not (lock_dir / "package.json").exists():
+                raise RuntimeError(
+                    f"no reviewed dependency lock for it (expected {lock_dir.name} in tool-locks); "
+                    "Night-Shift only installs npm tools whose whole dependency graph is pinned"
+                )
+            tdir = self.tool_dir(tool_name)
+            shutil.copyfile(lock_dir / "package.json", tdir / "package.json")
+            shutil.copyfile(lock_dir / "package-lock.json", tdir / "package-lock.json")
+            self._npm_installer(self.artifact_path(tool_name), tdir)
+        except Exception as exc:
+            detail = str(getattr(exc, "stderr", "") or exc).strip()
+            warning = f"Could not set up {spec.display_name} {spec.version}: {detail[:300]}"
+            self._record_state(tool_name, enabled=False, warning=warning)
+            return ToolVerificationResult(
+                tool=tool_name,
+                ok=False,
+                installed_path=verified.installed_path,
+                expected_sha256=verified.expected_sha256,
+                actual_sha256=verified.actual_sha256,
+                warning=warning,
+            )
+        return self.verify_installed(tool_name)
+
+    @staticmethod
+    def _find_executable(tdir: Path, executable: str) -> Path | None:
+        direct = tdir / executable
+        if direct.exists():
+            return direct
+        bin_entry = tdir / "node_modules" / ".bin" / executable
+        if bin_entry.exists():
+            return bin_entry
+        matches = sorted(tdir.rglob(executable)) if tdir.exists() else []
+        return matches[0] if matches else None
 
     @staticmethod
     def _safe_extract_zip(archive: Path, target_dir: Path) -> None:

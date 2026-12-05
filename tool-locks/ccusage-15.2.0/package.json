@@ -1,0 +1,9 @@
+{
+  "name": "nightshift-tool-ccusage",
+  "version": "15.2.0",
+  "private": true,
+  "description": "Locked dependency graph for the pinned ccusage 15.2.0 tarball (installed with npm ci).",
+  "dependencies": {
+    "ccusage": "file:ccusage-15.2.0.tgz"
+  }
+}
