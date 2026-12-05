@@ -667,9 +667,15 @@ def test_install_sets_up_a_verified_npm_package_inside_the_tools_folder(tmp_path
         "version": "15.2.0", "artifact": "ccusage-15.2.0.tgz", "url": "https://example.invalid/ccusage-15.2.0.tgz",
         "sha256": hashlib.sha256(payload).hexdigest(), "executable": "ccusage.cmd", "auto_update": False,
     }})
+    lock_dir = tmp_path / "tool-locks" / "ccusage-15.2.0"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "package.json").write_text('{"dependencies": {"ccusage": "file:ccusage-15.2.0.tgz"}}')
+    (lock_dir / "package-lock.json").write_text('{"lockfileVersion": 3, "packages": {}}')
     calls: list[tuple[Path, Path]] = []
 
     def fake_npm(package: Path, target: Path) -> None:
+        # npm ci runs against the reviewed lock copied next to the tarball.
+        assert (target / "package-lock.json").read_text() == (lock_dir / "package-lock.json").read_text()
         calls.append((package, target))
         bin_dir = target / "node_modules" / ".bin"
         bin_dir.mkdir(parents=True)
@@ -702,6 +708,11 @@ def test_install_reports_why_an_npm_package_could_not_be_set_up(tmp_path: Path) 
         "sha256": hashlib.sha256(payload).hexdigest(), "executable": "repomix.cmd", "auto_update": False,
     }})
 
+    lock_dir = tmp_path / "tool-locks" / "repomix-0.3.9"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "package.json").write_text("{}")
+    (lock_dir / "package-lock.json").write_text("{}")
+
     def no_npm(_package: Path, _target: Path) -> None:
         raise RuntimeError("Node.js (npm) is not installed on this PC")
 
@@ -713,3 +724,37 @@ def test_install_reports_why_an_npm_package_could_not_be_set_up(tmp_path: Path) 
     result = service.install_tool("repomix")["installResult"]
     assert result["ok"] is False
     assert "npm" in result["warning"] and "repomix" in result["warning"]
+
+def test_install_refuses_an_npm_tool_without_a_reviewed_dependency_lock(tmp_path: Path) -> None:
+    """Without a committed package-lock.json the dependency graph is not pinned, so nothing is installed."""
+    from nightshift.modules.token_optimizer import TokenOptimizerService
+
+    store = _make_store(tmp_path)
+    payload = b"pinned-tool-tarball"
+    lock = _write_lockfile(tmp_path, {"newtool": {
+        "version": "1.0.0", "artifact": "newtool-1.0.0.tgz", "url": "https://example.invalid/newtool-1.0.0.tgz",
+        "sha256": hashlib.sha256(payload).hexdigest(), "executable": "newtool.cmd", "auto_update": False,
+    }})
+    calls: list[Path] = []
+    service = TokenOptimizerService(store, tools_root=tmp_path / "tools", lockfile_path=lock)
+    service._manager = ToolManager(
+        store=store, tools_root=tmp_path / "tools", lockfile_path=lock,
+        downloader=lambda _u, d: (d.write_bytes(payload), d)[1], npm_installer=lambda p, _t: calls.append(p),
+    )
+    result = service.install_tool("newtool")["installResult"]
+    assert result["ok"] is False
+    assert "dependency lock" in result["warning"]
+    assert calls == []
+
+
+def test_repo_ships_a_reviewed_lock_for_every_npm_tool() -> None:
+    tm = ToolManager(lockfile_path=resolve_lockfile_path())
+    for spec in tm.list_specs():
+        if spec.artifact.endswith(".tgz") and not spec.catalogue_only:
+            lock_dir = tm.npm_lock_dir(spec.name)
+            pkg = json.loads((lock_dir / "package.json").read_text(encoding="utf-8"))
+            assert pkg["dependencies"] == {spec.name: f"file:{spec.artifact}"}
+            locked = json.loads((lock_dir / "package-lock.json").read_text(encoding="utf-8"))["packages"]
+            registry = {k: v for k, v in locked.items() if k and not str(v.get("resolved", "")).startswith("file:")
+                        and not v.get("link")}
+            assert all(v.get("integrity") for v in registry.values()), f"{spec.name}: unpinned dependency"

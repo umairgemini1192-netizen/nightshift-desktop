@@ -33,15 +33,22 @@ NpmInstallerFn = Callable[[Path, Path], None]
 
 
 def _default_npm_installer(package: Path, target_dir: Path) -> None:
-    """Install a verified npm package tarball into target_dir only (no global install, no install scripts)."""
+    """Install a verified npm tarball into target_dir with ``npm ci`` against its committed lockfile.
+
+    target_dir already holds the reviewed package.json and package-lock.json (copied from tool-locks/), so
+    every dependency is the exact version and integrity hash recorded there. No global install, no install
+    scripts, nothing saved back.
+    """
+    if not (target_dir / "package-lock.json").exists():
+        raise RuntimeError(f"no reviewed dependency lock next to {package.name}")
     npm = shutil.which("npm") or shutil.which("npm.cmd")
     if npm is None:
         raise RuntimeError("Node.js (npm) is not installed on this PC")
     env = {**os.environ, **TELEMETRY_OFF_ENV, "npm_config_update_notifier": "false"}
     subprocess.run(
         [
-            npm, "install", "--prefix", str(target_dir), "--no-save", "--no-audit", "--no-fund",
-            "--ignore-scripts", "--omit=dev", "--loglevel=error", str(package),
+            npm, "ci", "--prefix", str(target_dir), "--no-audit", "--no-fund",
+            "--ignore-scripts", "--omit=dev", "--loglevel=error",
         ],
         check=True,
         capture_output=True,
@@ -411,12 +418,18 @@ class ToolManager:
             warning="",
         )
 
+    def npm_lock_dir(self, tool_name: str) -> Path:
+        """Folder with the reviewed package.json and package-lock.json for an npm tool (next to tools.lock.json)."""
+        spec = self._specs[tool_name]
+        return self._lockfile_path.parent / "tool-locks" / f"{spec.name}-{spec.version}"
+
     def install_package(self, tool_name: str) -> ToolVerificationResult:
         """Set up a verified npm package (.tgz) so its command exists, inside the versioned tool dir only.
 
         Downloading and checking the SHA-256 only stores the tarball; the command (for example ccusage.cmd)
-        appears under node_modules/.bin after npm installs that exact tarball. No global install, no install
-        scripts. Other artifact kinds need no setup and are only verified.
+        appears under node_modules/.bin after `npm ci` installs that exact tarball with the dependency graph
+        pinned in tool-locks/<name>-<version>/package-lock.json. No global install, no install scripts, and no
+        install at all without that reviewed lock. Other artifact kinds need no setup and are only verified.
         """
         verified = self.ensure_installed(tool_name)
         spec = self.get_spec(tool_name)
@@ -424,8 +437,17 @@ class ToolManager:
             return verified
         if verified.executable_path is not None and verified.executable_path.exists():
             return verified
+        lock_dir = self.npm_lock_dir(tool_name)
         try:
-            self._npm_installer(self.artifact_path(tool_name), self.tool_dir(tool_name))
+            if not (lock_dir / "package-lock.json").exists() or not (lock_dir / "package.json").exists():
+                raise RuntimeError(
+                    f"no reviewed dependency lock for it (expected {lock_dir.name} in tool-locks); "
+                    "Night-Shift only installs npm tools whose whole dependency graph is pinned"
+                )
+            tdir = self.tool_dir(tool_name)
+            shutil.copyfile(lock_dir / "package.json", tdir / "package.json")
+            shutil.copyfile(lock_dir / "package-lock.json", tdir / "package-lock.json")
+            self._npm_installer(self.artifact_path(tool_name), tdir)
         except Exception as exc:
             detail = str(getattr(exc, "stderr", "") or exc).strip()
             warning = f"Could not set up {spec.display_name} {spec.version}: {detail[:300]}"

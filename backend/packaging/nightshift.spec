@@ -42,6 +42,8 @@ datas = [
     (str(FRONTEND_DIST), "frontend/dist"),
     (str(ICON_PATH), "packaging"),
     (str(TOOLS_LOCK), "."),
+    # Reviewed npm dependency locks for optimizer tools (installed with npm ci), next to tools.lock.json.
+    (str(REPO_ROOT / "tool-locks"), "tool-locks"),
 ]
 
 block_cipher = None

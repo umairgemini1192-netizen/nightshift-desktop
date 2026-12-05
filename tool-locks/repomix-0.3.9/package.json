@@ -1,0 +1,9 @@
+{
+  "name": "nightshift-tool-repomix",
+  "version": "0.3.9",
+  "private": true,
+  "description": "Locked dependency graph for the pinned repomix 0.3.9 tarball (installed with npm ci).",
+  "dependencies": {
+    "repomix": "file:repomix-0.3.9.tgz"
+  }
+}
