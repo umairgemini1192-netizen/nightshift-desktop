@@ -122,6 +122,8 @@ class Scheduler:
 
     # The last pipeline route (role, engine, provider, reason), so callers can show why it was chosen or blocked.
     last_route_decision: PipelineRouteDecision | None = None
+    # Engine ids and runners the last pipeline selection left out only because they are cooling down.
+    last_cooldown_excluded: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -311,6 +313,7 @@ class Scheduler:
             # runner itself is unavailable (logged out, cooling down, runner-wide cap), so one disabled
             # or capped model never blocks a sibling model of the same runner that is still eligible.
             runner_rows_ok: dict[str, list[bool]] = {}
+            cooldown_excluded: set[str] = set()
             for eng_row in self.store.list_engines():
                 e_id = str(eng_row.get("id") or "")
                 e_runner = str(eng_row.get("runner") or "")
@@ -318,6 +321,9 @@ class Scheduler:
                 row_ok = self.is_engine_available(e_id, e_model) if e_id else False
                 if e_id and not row_ok:
                     effective_excluded.add(e_id)
+                    cooling_runner = e_runner or e_id
+                    if self.quota_ledger.is_cooling_down(cooling_runner, e_model) or self.quota_ledger.is_cooling_down(cooling_runner):
+                        cooldown_excluded.add(e_id)
                 if e_runner:
                     runner_rows_ok.setdefault(e_runner, []).append(row_ok)
             for e_runner, rows_ok in runner_rows_ok.items():
@@ -326,6 +332,9 @@ class Scheduler:
                 # own business and is already reflected in rows_ok.
                 if not any(rows_ok) or not self.is_engine_available(e_runner, "default"):
                     effective_excluded.add(e_runner)
+                    if self.quota_ledger.is_cooling_down(e_runner, "default") or self.quota_ledger.is_cooling_down(e_runner):
+                        cooldown_excluded.add(e_runner)
+            self.last_cooldown_excluded = frozenset(cooldown_excluded)
             owner_override = (
                 preferred_engine if has_explicit_assignment and preferred_engine not in effective_excluded else None
             )
