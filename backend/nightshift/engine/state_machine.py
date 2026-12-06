@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -877,11 +878,39 @@ class EngineStateMachine:
                 summary_rows.append(row)
                 if row["status"] == "PAUSED":
                     return True
+                if row["status"] == "PARKED":
+                    self._keep_retried_task_blocked(phase)
                 if row["status"] in ("COMPLETED", "MERGED") and self.vcs.find_merged_pr(project.repo, phase.branch):
                     parked_ids.discard(phase.id)
                     completed_ids.add(phase.id)
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
         return False
+
+    def _eligible_cooldown_reset(self, allowed_engines: set[str] | None) -> datetime | None:
+        """Earliest cooldown reset among enabled engines that routing turned down only for their cooldown.
+
+        When the last route decision names its blockers, only engines it reports as cooling down count, so a
+        disabled, over-budget or unrelated engine never delays the phase. ``None`` means do not wait.
+        """
+        route = getattr(self.scheduler, "last_route_decision", None)
+        reason = str(getattr(route, "reason", "") or "")
+        cooling_named = set(re.findall(r"([\w.-]+) is cooling down until", reason))
+        if reason and not cooling_named:
+            return None
+        resets: list[datetime] = []
+        now = datetime.now(timezone.utc)
+        for row in self.store.list_engines():
+            eng_id, runner = str(row.get("id") or ""), str(row.get("runner") or "")
+            if not int(row.get("enabled") or 0):
+                continue
+            if allowed_engines is not None and eng_id not in allowed_engines and runner not in allowed_engines:
+                continue
+            if cooling_named and eng_id not in cooling_named and runner not in cooling_named:
+                continue
+            reset = self.quota.get_reset_at(runner, str(row.get("model") or "")) or self.quota.get_reset_at(runner)
+            if reset is not None and reset > now:
+                resets.append(reset)
+        return min(resets) if resets else None
 
     def _needs_main_refresh(self, phase: PhaseDefinition) -> bool:
         """True when the phase stopped because main moved, or its merge failed (often a conflict with main)."""
@@ -891,11 +920,11 @@ class EngineStateMachine:
         task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
         return str(task.get("block_reason") or "") in REFRESH_FROM_MAIN_BLOCK_REASONS
 
-    def _refresh_branch_from_main(self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path) -> None:
+    async def _refresh_branch_from_main(self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path) -> None:
         """Merge the latest main into the phase branch and push it, so CI re-checks the up-to-date head.
 
-        A conflict is undone (never committed) and left to the CI fix round, which resolves it with the error in
-        its prompt.
+        A conflict is undone (never committed) and handed to a fixer AI in its own round, with the conflict in
+        its prompt. CI, the diff guards and the independent review then check what it pushed.
         """
         ok, msg = self.vcs.merge_main_into_branch(wt_dir)
         if not ok:
@@ -903,10 +932,11 @@ class EngineStateMachine:
             self.events.emit(Event(
                 kind="branch.refresh_conflict",
                 level="warn",
-                plain_text=f"{phase.title}: main could not be merged into {phase.branch} automatically. The fix step resolves the conflict.",
+                plain_text=f"{phase.title}: main could not be merged into {phase.branch} automatically. Handing the conflict to an AI to resolve.",
                 phase_id=phase.id,
                 payload={"project_id": project.id, "detail": str(msg)[:300]},
             ))
+            await self._resolve_main_conflict(project, phase, wt_dir, str(msg))
             return
         try:
             self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: update {phase.branch} from main")
@@ -920,6 +950,54 @@ class EngineStateMachine:
             phase_id=phase.id,
             payload={"project_id": project.id},
         ))
+
+    def _keep_retried_task_blocked(self, phase: PhaseDefinition) -> None:
+        """A retry that fails again on the same head reuses the earlier BLOCKED transition key, which the
+        orchestrator treats as already applied, so the task can stay in VERIFYING after adopting its PR.
+        Put it back to BLOCKED (its block reason is kept), matching the parked phase."""
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}")
+        if task and task.get("status") not in ("BLOCKED", "MERGED", "RELEASED"):
+            self.store.update_task_fields(str(task["id"]), status="BLOCKED", blocked_from_status=str(task.get("status") or ""))
+
+    async def _resolve_main_conflict(self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path, conflict: str) -> None:
+        """Explicit fix round for a conflict with main: a fixer merges main, resolves it, tests, commits and pushes."""
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+        choice = self.scheduler.select_engine(
+            phase_id=phase.id,
+            step_kind="ci_fix",
+            task_id=str(task.get("id") or "") or None,
+            risk_class=str(task.get("risk_class") or phase.risk_class or "business_logic"),
+            role="fixer",
+            allowed_engines=set(self.runners.keys()) if (self._restrict_to_registered_runners and self.runners) else None,
+            enforce_pipeline_safeguards=True,
+        )
+        runner = (self.runners.get(choice.engine) or self._resolve_runner(choice.engine)) if choice else None
+        if not choice or runner is None:
+            self.events.emit(Event(
+                kind="branch.refresh_conflict",
+                level="warn",
+                plain_text=f"{phase.title}: no AI is free to resolve the conflict with main now; the retry carries on and CI decides.",
+                phase_id=phase.id,
+                payload={"project_id": project.id},
+            ))
+            return
+        instruction = (
+            f"Branch `{phase.branch}` conflicts with `main`. Run `git fetch origin main` and `git merge origin/main`, "
+            "resolve every conflict so both sides' intent is kept, run the project's tests, then commit the merge and "
+            f"push `{phase.branch}`. Change nothing unrelated to the conflict. Never push to main.\n\n"
+            f"Conflict report:\n{conflict[:4000]}"
+        )
+        self.events.emit(Event(
+            kind="branch.conflict_fix",
+            level="info",
+            plain_text=f"{choice.engine} is resolving the conflict between {phase.branch} and main.",
+            phase_id=phase.id,
+            payload={"project_id": project.id, "engine": choice.engine},
+        ))
+        try:
+            await runner.run(instruction, wt_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=45 * 60)
+        except Exception as exc:
+            logger.warning("Conflict fix by %s failed for %s: %s", choice.engine, phase.id, exc)
 
     def _end_wait_for_owner(self, project: ProjectConfig) -> bool:
         """Stop or Pause pressed during a retry wait: end the run the same way a phase boundary does."""
@@ -1073,7 +1151,7 @@ class EngineStateMachine:
             return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": str(e)}
         if phase.id in self._refresh_from_main:
             self._refresh_from_main.discard(phase.id)
-            self._refresh_branch_from_main(project, phase, wt_dir)
+            await self._refresh_branch_from_main(project, phase, wt_dir)
 
         # Ensure a durable pipeline task + frozen requirement contract exists before coding/merging (AGENT_PIPELINE §3.1)
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)
@@ -1310,6 +1388,8 @@ class EngineStateMachine:
                     if not pending_budget.allowed:
                         pending_choice = None
 
+                if pending_choice is None:
+                    self.scheduler.last_route_decision = None
                 choice = pending_choice or self.scheduler.select_engine(
                     phase_id=phase.id,
                     step_kind="implement",
@@ -1322,8 +1402,9 @@ class EngineStateMachine:
                 )
                 pending_choice = None
                 if not choice:
-                    # All engines exhausted, blocked by safeguards, or cooling down
-                    earliest = self.quota.earliest_cooldown_expiry()
+                    # All engines exhausted, blocked by safeguards, or cooling down. Only a cooldown on an engine
+                    # that could otherwise do this step is worth waiting for; settings and budgets park at once.
+                    earliest = self._eligible_cooldown_reset(allowed_coder_engines)
                     earliest_str = earliest.strftime("%H:%M UTC") if earliest else "soon"
                     wait_s = (earliest - datetime.now(timezone.utc)).total_seconds() if earliest else 0.0
                     # Capacity, not a failure (stop audit M2): wait out the cooldown and carry on.

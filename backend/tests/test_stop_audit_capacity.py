@@ -46,7 +46,8 @@ async def test_cooldown_is_waited_out_instead_of_parking(tmp_path: Path) -> None
             return None if calls["n"] == 1 else real_select(*args, **kwargs)
 
         engine.scheduler.select_engine = flaky_select  # type: ignore[method-assign]
-        engine.quota.earliest_cooldown_expiry = lambda: datetime.now(timezone.utc) + timedelta(seconds=0.2)  # type: ignore[method-assign]
+        soon = datetime.now(timezone.utc) + timedelta(seconds=0.2)
+        engine.quota.get_reset_at = lambda runner, model="": soon if runner == "agy" else None  # type: ignore[method-assign]
         project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
         with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"), \
                 patch.object(EngineStateMachine, "_wait_interruptible", wraps=engine._wait_interruptible) as waited:
@@ -74,7 +75,9 @@ async def test_blocking_setting_parks_with_the_exact_reason(tmp_path: Path) -> N
             return None
 
         engine.scheduler.select_engine = blocked_select  # type: ignore[method-assign]
-        engine.quota.earliest_cooldown_expiry = lambda: None  # type: ignore[method-assign]
+        # Another engine cooling down must not delay a phase blocked by a setting.
+        soon = datetime.now(timezone.utc) + timedelta(minutes=20)
+        engine.quota.get_reset_at = lambda runner, model="": soon  # type: ignore[method-assign]
         project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
         with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
             rows = await engine.execute_plan(project, [PhaseDefinition(id="pb", title="Blocked phase", branch="feat/blocked")])

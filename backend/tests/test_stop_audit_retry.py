@@ -98,28 +98,44 @@ def test_safety_stops_are_never_retried(tmp_path: Path) -> None:
             assert engine._is_transient_park(phase) is expected, reason
 
 
-def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None:
     with Store(tmp_path / "refresh.db") as store:
         store.migrate()
         vcs = FakeGitGh()
         vcs.add_pr("feat/moved", number=31)
-        engine = _engine(store, vcs, FakeRunner(name="agy"))
+        fixer = FakeRunner(name="agy")
+        engine = _engine(store, vcs, fixer)
         project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
         phase = PhaseDefinition(id="pm", title="Moved phase", branch="feat/moved")
         store.get_parked = lambda _pid: {"reason": "Merge failed: base branch was modified"}  # type: ignore[method-assign]
         assert engine._needs_main_refresh(phase) is True
 
-        engine._refresh_branch_from_main(project, phase, tmp_path)
+        await engine._refresh_branch_from_main(project, phase, tmp_path)
         assert vcs.main_merges == [str(tmp_path)]
         assert vcs.checkpoints and vcs.checkpoints[-1]["branch"] == "feat/moved"
+        assert not fixer.calls
 
         vcs.merge_conflict = True
         before = len(vcs.checkpoints)
-        engine._refresh_branch_from_main(project, phase, tmp_path)
+        await engine._refresh_branch_from_main(project, phase, tmp_path)
         assert vcs.aborted_merges == [str(tmp_path)], "a conflicted merge is undone"
-        assert len(vcs.checkpoints) == before, "conflict markers are never committed or pushed"
+        assert len(vcs.checkpoints) == before, "conflict markers are never committed by Night-Shift"
+        assert len(fixer.calls) == 1, "an AI gets an explicit round to resolve the conflict"
         kinds = [e["kind"] for e in store.list_events(limit=-1)]
-        assert "branch.refreshed" in kinds and "branch.refresh_conflict" in kinds
+        assert "branch.refreshed" in kinds and "branch.refresh_conflict" in kinds and "branch.conflict_fix" in kinds
 
         store.get_parked = lambda _pid: {"reason": "Diff guard failed"}  # type: ignore[method-assign]
         assert engine._needs_main_refresh(phase) is False
+
+
+def test_a_retried_park_keeps_its_task_blocked(tmp_path: Path) -> None:
+    with Store(tmp_path / "blocked.db") as store:
+        store.migrate()
+        engine = _engine(store, FakeGitGh(), FakeRunner(name="agy"))
+        phase = PhaseDefinition(id="pk", title="Kept phase", branch="feat/kept")
+        updates: list[dict] = []
+        store.get_task_by_branch = lambda _b: {"id": "task-pk", "status": "VERIFYING", "block_reason": "ci_results_unreadable"}  # type: ignore[method-assign]
+        store.update_task_fields = lambda tid, **kw: updates.append({"id": tid, **kw})  # type: ignore[method-assign]
+        engine._keep_retried_task_blocked(phase)
+        assert updates == [{"id": "task-pk", "status": "BLOCKED", "blocked_from_status": "VERIFYING"}]
