@@ -38,6 +38,7 @@ from nightshift.engine.pipeline_evidence import (
     _select_observed_job,
     persist_ci_evidence,
     persist_screenshot_evidence,
+    resolve_required_ci_jobs,
     validate_ci_evidence,
     validate_screenshot_manifest,
 )
@@ -121,16 +122,7 @@ class ProjectConfig:
         raw_req_jobs = data.get("required_ci_jobs")
         if raw_req_jobs is None:
             raw_req_jobs = data.get("required_ci_jobs_json")
-        if raw_req_jobs is None or raw_req_jobs == "":
-            req_jobs = list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)
-        elif isinstance(raw_req_jobs, str):
-            try:
-                parsed_jobs = json.loads(raw_req_jobs)
-                req_jobs = [str(j) for j in parsed_jobs] if isinstance(parsed_jobs, list) else list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)
-            except Exception:
-                req_jobs = list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)
-        else:
-            req_jobs = [str(j) for j in raw_req_jobs]
+        req_jobs, _req_source = resolve_required_ci_jobs(raw_req_jobs)
 
         raw_req_arts = data.get("required_artifacts_by_job")
         if raw_req_arts is None:
@@ -1458,6 +1450,22 @@ class EngineStateMachine:
         def on_ci_status(s: str) -> None:
             self.store.update_phase(phase.id, status=s)
 
+        def on_ci_observation(observations: list[Any]) -> None:
+            # Display-only readings for the app, kept apart from the evidence the merge gate reads.
+            for obs in observations:
+                self.store.record_ci_observation(
+                    task_id=task_id,
+                    repo=project.repo,
+                    head_sha=obs.head_sha,
+                    job=obs.job,
+                    status=obs.status,
+                    observed_sha=obs.observed_sha,
+                    provider=obs.provider,
+                    details_url=obs.details_url,
+                    build_id=obs.build_id,
+                    note=obs.note,
+                )
+
         cur_task_before_ci = self.store.get_task(task_id) or pipeline_task
         existing_contrib_providers = {
             provider_for_engine(p)
@@ -1484,6 +1492,7 @@ class EngineStateMachine:
             critical_paths=project.critical_paths,
             require_independent_reviewer=self.merge_gate.require_independent_reviewer,
             require_codex_review=bool(phase.require_codex_review),
+            on_ci_observation=on_ci_observation,
         )
 
         for fixer_engine in ci_res.contributing_engines:

@@ -20,7 +20,14 @@ import {
   Tabs,
 } from "../../design";
 import { useAppStore } from "../../app/store";
-import type { CouncilSessionData, NeedAttentionItem, PipelineTaskItem, PipelineLedgerOverview } from "../../bridge/types";
+import type { CouncilSessionData, NeedAttentionItem, PipelineLedgerOverview } from "../../bridge/types";
+
+/** The pipeline overview and whether the last refresh failed, tagged with the project it belongs to. */
+interface LedgerState {
+  projectId: string | null;
+  data: PipelineLedgerOverview | null;
+  offline: boolean;
+}
 import { TokenSavingsCard } from "../token-optimizer/TokenSavingsCard";
 import { CouncilStrip } from "./CouncilStrip";
 import { DeliveryCard, DownloadsCard } from "./DeliveryCard";
@@ -141,24 +148,43 @@ export default function MissionControlPage() {
   const [attentionShowAll, setAttentionShowAll] = useState(false);
   // Owner overrides for which Active Pipeline rows are open (default: only running ones).
   const [pipelineOpen, setPipelineOpen] = useState<Record<string, boolean>>({});
-  const [pipelineTasks, setPipelineTasks] = useState<PipelineTaskItem[]>([]);
-  const [ledger, setLedger] = useState<PipelineLedgerOverview | null>(null);
+  // The overview is tagged with the project it was loaded for, so it can never be shown against another
+  // project's repository.
+  const [ledgerState, setLedgerState] = useState<LedgerState>({ projectId: null, data: null, offline: false });
   const [council, setCouncil] = useState<CouncilSessionData | null>(null);
   const [clock, setClock] = useState(() => Date.now());
+  const activeProjectId = snapshot.activeProjectId ?? null;
+  const ledgerForProject = ledgerState.projectId === activeProjectId ? ledgerState : null;
+  const ledger = ledgerForProject?.data ?? null;
+  const ledgerOffline = ledgerForProject?.offline ?? false;
+  const pipelineTasks = useMemo(() => ledger?.activeTasks ?? [], [ledger]);
   useEffect(() => {
     let active = true;
+    let latest = 0;
+    // A new project starts empty: nothing from the previous project is kept while this one loads.
+    setLedgerState({ projectId: activeProjectId, data: null, offline: false });
+    setCouncil(null);
     const load = () => {
-      void bridge.call<PipelineLedgerOverview>("pipeline_ledger.getOverview", { projectId: snapshot.activeProjectId ?? undefined })
-        .then((data) => { if (active) { setPipelineTasks(data.activeTasks ?? []); setLedger(data); } })
-        .catch(() => { if (active) { setPipelineTasks([]); setLedger(null); } });
-      void bridge.call<CouncilSessionData | null>("council.session", { projectId: snapshot.activeProjectId ?? undefined })
+      const request = ++latest;
+      void bridge.call<PipelineLedgerOverview>("pipeline_ledger.getOverview", { projectId: activeProjectId ?? undefined })
+        .then((data) => {
+          // Ignore an answer for a project that is no longer selected, or one that a newer request has overtaken.
+          if (active && request === latest) setLedgerState({ projectId: activeProjectId, data, offline: false });
+        })
+        // Keep this project's last known data on screen but flag it, so checks read "unavailable", not "passed".
+        .catch(() => {
+          if (active && request === latest) {
+            setLedgerState((prev) => (prev.projectId === activeProjectId ? { ...prev, offline: true } : prev));
+          }
+        });
+      void bridge.call<CouncilSessionData | null>("council.session", { projectId: activeProjectId ?? undefined })
         .then((data) => { if (active) setCouncil(data && data.roles ? data : null); })
         .catch(() => { if (active) setCouncil(null); });
     };
     load();
     const poll = window.setInterval(load, 5000);
     return () => { active = false; window.clearInterval(poll); };
-  }, [bridge, snapshot.activeProjectId]);
+  }, [bridge, activeProjectId]);
   const currentPhaseId = snapshot.deck?.now?.phase_id ?? null;
   const liveTask = useMemo(() => pickLiveTask(pipelineTasks, currentPhaseId), [pipelineTasks, currentPhaseId]);
   const activeRepo = snapshot.projects?.find((p) => p.id === snapshot.activeProjectId)?.repo || null;
@@ -1211,10 +1237,10 @@ export default function MissionControlPage() {
           {ledger && (
             <>
               <div className="lg:col-span-7">
-                <DeliveryCard task={liveTask} repo={activeRepo} />
+                <DeliveryCard task={liveTask} repo={activeRepo} offline={ledgerOffline} />
               </div>
               <div className="lg:col-span-5">
-                <DownloadsCard releases={ledger.releaseVerifications ?? []} task={liveTask} repo={activeRepo} />
+                <DownloadsCard releases={ledger.releaseVerifications ?? []} task={liveTask} repo={activeRepo} offline={ledgerOffline} />
               </div>
             </>
           )}

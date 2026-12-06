@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 
 import logging
 import json
@@ -80,6 +81,61 @@ class CiWatchResult:
     block_reason: str = ""
     review_result: ValidatedReviewResult | None = None
     next_step: str = ""
+
+
+@dataclass(frozen=True)
+class CiObservation:
+    """One live, display-only CI reading for an exact repo and PR head. It is never merge-gate evidence.
+
+    ``job`` is blank for a whole-watch state. ``status`` is the provider's job status, or "unavailable"
+    (the provider could not be read) or "head_changed" (the PR head moved while watching).
+    """
+
+    head_sha: str
+    status: str
+    job: str = ""
+    observed_sha: str = ""
+    provider: str = ""
+    details_url: str = ""
+    build_id: str = ""
+    note: str = ""
+
+
+def _accepts_on_poll(fn: Callable[..., Any]) -> bool:
+    """True when a watcher can take ``on_poll`` (older or test watchers with fixed signatures are left alone)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_poll" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def observe_ci_checks(vcs: Any, repo: str, branch: str, head_sha: str) -> list[CiObservation]:
+    """Read the checks for ``head_sha`` once, through the watcher's own VCS adapter, for display only.
+
+    Uses the cheap status lookup (no artifact listing or per-job provider calls), because this runs on every
+    watch poll. ``get_commit_ci_checks`` stays the authoritative read, used once after the checks go green.
+    """
+    reader = getattr(vcs, "get_commit_ci_status", None) or vcs.get_commit_ci_checks
+    try:
+        checks = reader(repo, head_sha, branch=branch)
+    except Exception as exc:  # noqa: BLE001 - an unreadable provider is an observation, not a CI failure
+        return [CiObservation(head_sha=head_sha, status="unavailable", note=f"Could not read CI results: {type(exc).__name__}")]
+    if not checks:
+        return [CiObservation(head_sha=head_sha, status="unavailable", note="No CI results reported for this commit yet.")]
+    return [
+        CiObservation(
+            head_sha=head_sha,
+            job=str(c.name),
+            status=str(c.status or "unknown").lower(),
+            # A result for any other commit is kept as such so the card can flag it, never merged in.
+            observed_sha=str(c.commit_sha or ""),
+            provider=str(getattr(c, "provider", "") or ""),
+            details_url=str(getattr(c, "details_url", "") or ""),
+            build_id=str(c.build_id or ""),
+        )
+        for c in checks
+    ]
 
 
 def _first_error(log: str) -> str:
@@ -410,12 +466,60 @@ class CiPipelineManager:
         require_independent_reviewer: bool = True,
         require_codex_review: bool | None = None,
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
+        on_ci_observation: Callable[[list[CiObservation]], None] | None = None,
     ) -> CiWatchResult:
         """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
+
+        ``on_ci_observation`` receives display-only readings of the exact PR head from inside the one CI
+        wait (every poll, through ``watch_pr_checks(on_poll=...)``), so queued, running and failed checks reach
+        the app while the watch is live and even when the phase later parks. A moved head ends the wait.
 
         Fix rounds that end on the same failure ``no_progress_rounds`` times in a row switch to another
         engine once; if that engine stalls the same way, the phase parks with a saved lesson.
         """
+        def publish(head: str, observations: list[CiObservation] | None = None) -> None:
+            # Display-only: a failure here must never change the CI result or the merge gates.
+            if on_ci_observation is None or not head:
+                return
+            try:
+                on_ci_observation(observations if observations is not None else observe_ci_checks(self.vcs, repo, branch, head))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def watch_checks(head: str) -> tuple[bool, str, str]:
+            """The one CI wait. Readings are published from inside it, so there is no second polling loop.
+
+            Returns (passed, message, moved_to) where ``moved_to`` is the new head when the pull request head
+            moved during the wait (the wait then ends early), or "".
+            """
+            moved = {"sha": ""}
+
+            def on_poll() -> bool:
+                try:
+                    snap = self.vcs.find_open_pr(repo, branch)
+                    current = str((snap or {}).get("headRefOid") or "")
+                except Exception:  # noqa: BLE001 - an unreadable head is retried on the next reading
+                    current = ""
+                if current and current != head:
+                    moved["sha"] = current
+                    publish(head, [CiObservation(
+                        head_sha=head, status="head_changed", observed_sha=current,
+                        note="The pull request head changed while CI was running.",
+                    )])
+                    return False
+                publish(head)
+                return True
+
+            watch = self.vcs.watch_pr_checks
+            if on_ci_observation is not None and _accepts_on_poll(watch):
+                ok, msg = watch(repo, pr_number, worktree_dir, on_poll=on_poll)
+            else:
+                # This watcher reports no readings while it waits, so publish what it left behind.
+                publish(head)
+                ok, msg = watch(repo, pr_number, worktree_dir)
+                publish(head)
+            return ok, msg, moved["sha"]
+
         active_engine = initial_engine
         engine_failure_count = 0
         flaky_detected = False
@@ -449,19 +553,27 @@ class CiPipelineManager:
                 snapshot = self.vcs.find_open_pr(repo, branch)
                 checked_sha = str(snapshot.get("headRefOid") or "") if snapshot else ""
                 if not checked_sha or self.vcs.local_head_sha(worktree_dir) != checked_sha:
+                    publish(checked_sha, [CiObservation(
+                        head_sha=checked_sha, status="head_changed", observed_sha=self.vcs.local_head_sha(worktree_dir) or "",
+                        note="The local checkout does not match the pull request head.",
+                    )])
                     return CiWatchResult(passed=False, detail="Local checkout does not match the PR head.", last_engine=active_engine)
                 wake_clock = SleepClock()
                 with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
-                    passed, ci_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+                    passed, ci_msg, moved_to = watch_checks(checked_sha)
                 await asyncio.sleep(0)
+                if moved_to:
+                    return CiWatchResult(passed=False, detail="PR head changed while CI was running.", last_engine=active_engine)
                 if wake_clock.jumped() and self.scheduler.login_checker is not None:
                     self.scheduler.login_checker.check_all(repo=repo, force=True)
 
                 # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
                 if not passed and round_num == 0 and not evidence_attempts:
                     with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
-                        rerun_passed, rerun_msg = self.vcs.watch_pr_checks(repo, pr_number, worktree_dir)
+                        rerun_passed, rerun_msg, rerun_moved = watch_checks(checked_sha)
                     await asyncio.sleep(0)
+                    if rerun_moved:
+                        return CiWatchResult(passed=False, detail="PR head changed while CI was running.", last_engine=active_engine)
                     if rerun_passed:
                         flaky_detected = True
                         passed = True
@@ -945,8 +1057,30 @@ class CiPipelineManager:
 
                 pr_snap = self.vcs.find_open_pr(repo, branch)
                 if not checked_sha or not pr_snap or str(pr_snap.get("headRefOid") or "") != checked_sha:
+                    publish(checked_sha, [CiObservation(
+                        head_sha=checked_sha, status="head_changed",
+                        observed_sha=str((pr_snap or {}).get("headRefOid") or ""),
+                        note="The pull request head changed while CI and review were running.",
+                    )])
                     return CiWatchResult(passed=False, detail="PR head changed or could not be verified during CI and review.", last_engine=active_engine, contributing_engines=list(contributing_engines))
-                ci_jobs = self.vcs.get_commit_ci_checks(repo, checked_sha, branch=branch)
+                try:
+                    ci_jobs = self.vcs.get_commit_ci_checks(repo, checked_sha, branch=branch)
+                except Exception as exc:  # noqa: BLE001
+                    # The checks went green but their results cannot be read back, so the exact-commit evidence
+                    # cannot be verified. Fail closed: nothing is merged on a result NightShift could not read.
+                    publish(checked_sha, [CiObservation(
+                        head_sha=checked_sha, status="unavailable",
+                        note=f"Could not read CI results: {type(exc).__name__}",
+                    )])
+                    return CiWatchResult(
+                        passed=False,
+                        detail=f"CI reported green but NightShift could not read the check results to verify them ({type(exc).__name__}).",
+                        last_engine=active_engine,
+                        checked_sha=checked_sha,
+                        contributing_engines=list(contributing_engines),
+                        block_reason="ci_results_unreadable",
+                        next_step="Check the CI provider is reachable, then run the phase again",
+                    )
                 return CiWatchResult(
                     passed=True,
                     flaky=flaky_detected,

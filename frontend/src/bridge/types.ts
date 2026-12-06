@@ -409,6 +409,59 @@ export interface PipelineEvidenceItem {
   durationSeconds: number;
   verified: boolean;
   rejectionReason: string;
+  /** The provider's own build id for the job (empty when none was recorded). */
+  buildId?: string;
+  /** The provider's raw job status such as success, failed, running, skipped. */
+  jobStatus?: string;
+  /** Which CI service reported the job; empty when it could not be established. */
+  provider?: "circleci" | "github_actions" | "";
+  /** The provider's page for the job; empty when none was recorded. */
+  detailsUrl?: string;
+  /** The provider's workflow run id for this job (GitHub Actions); empty when not recorded. */
+  workflowRunId?: string;
+  /** How many jobs shared that workflow run; artifacts of a shared run cannot be tied to one job. */
+  workflowRunJobCount?: number;
+  /** Artifacts the provider listed for this job's run. */
+  artifacts?: PipelineEvidenceArtifact[];
+}
+
+export interface PipelineEvidenceArtifact {
+  path: string;
+  sizeBytes: number;
+  buildId: string;
+  url: string;
+  /** "job" artifacts belong to one job's build; "workflow_run" artifacts belong to a whole workflow run. */
+  scope?: "job" | "workflow_run";
+}
+
+export interface PipelineCiRequirements {
+  jobs: string[];
+  /**
+   * "project" a configured list, "default" the gate's built-in list, "empty" an explicitly empty list (the
+   * gate fails closed on it), "unknown" could not be resolved.
+   */
+  source: "project" | "default" | "empty" | "unknown";
+}
+
+/**
+ * A live reading of one CI job (or, with a blank job, the whole watch) for an exact repository and pull
+ * request head. Display only: it is kept apart from the verified evidence the merge gate reads.
+ */
+export interface PipelineCiObservation {
+  repo: string;
+  /** The head commit that was being watched. */
+  headSha: string;
+  /** The commit the provider's result belongs to; differs from headSha when the result is for another commit. */
+  observedSha: string;
+  provider: "circleci" | "github_actions" | "";
+  /** Blank for a whole-watch state. */
+  job: string;
+  /** The provider's job status, or "unavailable" or "head_changed" for a whole-watch state. */
+  status: string;
+  detailsUrl: string;
+  buildId: string;
+  note: string;
+  observedAt: string;
 }
 
 export interface PipelineAttemptItem {
@@ -441,7 +494,10 @@ export interface PipelineTaskItem {
   worktreeLastChangeAt?: string | null;
   /** Running task only: how long without activity before the runner's watchdog stops it. */
   idleLimitSeconds?: number;
+  /** Full 40-character commit id of the pull request head. */
   headSha: string;
+  /** Full 40-character merge commit id recorded for this task; empty before the merge. */
+  mergeSha?: string;
   contractSha256: string;
   contributingProviders: string[];
   reviewerProvider?: string | null;
@@ -449,6 +505,12 @@ export interface PipelineTaskItem {
   stages: PipelineStageSegmentItem[];
   stageStartedAt?: string | null;
   evidence: PipelineEvidenceItem[];
+  ciRequirements?: PipelineCiRequirements;
+  /** Live CI readings recorded while the engine watched this task's pull request. Not merge evidence. */
+  ciObservations?: PipelineCiObservation[];
+  /** The head the CI watcher read most recently (moves past headSha after a fix push). Display only. */
+  ciWatchHeadSha?: string;
+  ciProvider?: "circleci" | "github_actions" | "unknown";
   tokensEstimate: number;
   ciMinutesEstimate: number;
   costUsdEstimate: number;
@@ -490,7 +552,12 @@ export interface PipelineReleaseVerification {
   tag: string;
   repo: string;
   taskId?: string | null;
+  /** Full 40-character merge commit id the release was built from. */
   mergeSha: string;
+  /** SHA-256 of the released asset recorded at verification; empty when none was recorded. */
+  artifactSha256?: string;
+  /** Asset file names recorded by a passed smoke test on this exact merge commit. */
+  assetNames?: string[];
   previousGoodTag?: string | null;
   smokeStatus: "pending" | "passed" | "failed" | "rolled_back";
   smokeDetail: string;

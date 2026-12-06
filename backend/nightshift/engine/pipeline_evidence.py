@@ -34,6 +34,29 @@ DEFAULT_NIGHTSHIFT_REQUIRED_JOBS: tuple[str, ...] = (
     "desktop-package",
 )
 
+def resolve_required_ci_jobs(raw: Any) -> tuple[list[str], str]:
+    """Resolve a project's required CI jobs; the single resolution shared by the merge gate and the ledger.
+
+    Returns ``(jobs, source)``. ``source`` is "default" when nothing usable is configured (absent, blank or
+    unreadable: the built-in list applies), "project" for a configured non-empty list, and "empty" for an
+    explicitly configured empty list. An empty list is kept empty: the gate then fails closed with
+    ``no_required_jobs_configured`` instead of falling back to the defaults.
+    """
+    default = list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)
+    if raw is None or raw == "":
+        return default, "default"
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return default, "default"
+        if not isinstance(parsed, list):
+            return default, "default"
+    jobs = [str(j) for j in parsed]
+    return jobs, ("project" if jobs else "empty")
+
+
 ALLOWED_SCREENSHOT_RENDERERS: frozenset[str] = frozenset(
     {
         "playwright-mockbridge",
@@ -80,6 +103,10 @@ class CiJobCheck:
     branch: str = ""
     workflow_run_id: str = ""
     workflow_run_job_count: int = 1
+    # Display-only provenance (never read by validate_ci_evidence): which CI service reported the job,
+    # and the provider's own page for it. Empty when the provider could not be established.
+    provider: str = ""  # "circleci" | "github_actions" | ""
+    details_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -629,6 +656,21 @@ def persist_ci_evidence(
                 "compat_mode": job.compat_mode,
                 "branch": job.branch,
                 "expected_commit_sha": commit_sha,
+                "provider": job.provider,
+                "details_url": job.details_url,
+                "workflow_run_id": job.workflow_run_id,
+                "workflow_run_job_count": int(job.workflow_run_job_count or 1),
+                "artifacts": [
+                    {
+                        "path": a.path,
+                        "size_bytes": int(a.size_bytes),
+                        "build_id": a.build_id,
+                        "url": a.url,
+                        "scope": a.scope,
+                    }
+                    for a in job.artifacts
+                    if isinstance(a, CiArtifact)
+                ],
             },
             verified=effective_verified,
             rejection_reason=effective_reason,

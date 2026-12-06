@@ -178,7 +178,7 @@ export interface CiCheck {
 }
 
 /** True when two commit ids name the same commit; the backend stores short (7 character) ids in evidence. */
-function sameCommit(a: string, b: string): boolean {
+export function sameCommit(a: string, b: string): boolean {
   if (!a || !b) return false;
   const x = a.toLowerCase();
   const y = b.toLowerCase();
