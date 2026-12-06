@@ -7,7 +7,7 @@ from pathlib import Path, PureWindowsPath
 
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.quota.usage import record_cli_usage
-from nightshift.runners.base import IDLE_HANG_MARKER, RunnerResult, command_line_safe, resolve_bin, run_subprocess_with_timeout
+from nightshift.runners.base import IDLE_HANG_MARKER, LAUNCH_FAILED_MARKER, RunnerResult, command_line_safe, resolve_bin, run_subprocess_with_timeout
 
 
 def _is_within(parent: PureWindowsPath, child: PureWindowsPath) -> bool:
@@ -117,7 +117,10 @@ class TemplateRunner:
         if self._quota_ledger is not None:
             quota_text = "" if idle_hang else self._quota_ledger.quota_error_text(rc, out, err, custom_patterns=self._quota_patterns)
             is_quota = not idle_hang and (rc == 127 or bool(quota_text))
-            if idle_hang:
+            if err.startswith(LAUNCH_FAILED_MARKER):
+                is_quota = False
+                self._quota_ledger.record_usage(self.name, model or "default", event="launch_failed")
+            elif idle_hang:
                 self._quota_ledger.record_usage(self.name, model or "default", event="idle_hang")
             elif is_quota:
                 reset_at = self._quota_ledger.record_quota_error(self.name, model or "default", quota_text)

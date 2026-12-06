@@ -118,6 +118,10 @@ def _pattern_in(pattern: str, line: str) -> bool:
     return pattern in line
 
 
+# Ledger rows that are not real AI calls, so they never count toward a daily call limit.
+UNCOUNTED_LEDGER_EVENTS = frozenset({"launch_failed"})
+
+
 class QuotaLedger:
     """Manages AI engine cooldowns, rate-limit error detection, and budget tracking."""
 
@@ -296,7 +300,7 @@ class QuotaLedger:
         today_start = _utc_now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         used = sum(
             1 for e in self._store.get_ledger_entries(runner=runner, limit=500)
-            if str(e.get("created_at", "")) >= today_start
+            if str(e.get("created_at", "")) >= today_start and e.get("event") not in UNCOUNTED_LEDGER_EVENTS
         )
         percent = max(0.0, min(100.0, float(b_data.get("weekly_percent", 100)))) / 100.0
         if percent == 0:
@@ -327,7 +331,10 @@ class QuotaLedger:
 
         today_start = _utc_now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         entries = self._store.get_ledger_entries(runner=runner, limit=500)
-        today_entries = [e for e in entries if str(e.get("created_at", "")) >= today_start]
+        today_entries = [
+            e for e in entries
+            if str(e.get("created_at", "")) >= today_start and e.get("event") not in UNCOUNTED_LEDGER_EVENTS
+        ]
 
         if max_runs_today is not None and len(today_entries) >= float(max_runs_today) * percent:
             return False

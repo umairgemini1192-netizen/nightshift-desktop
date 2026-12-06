@@ -31,7 +31,7 @@ from nightshift.engine.pipeline_economics import (
 )
 from nightshift.engine.pipeline_review import STRONG_TIERS, tier_for_engine
 from nightshift.events import Event, EventBus
-from nightshift.quota.ledger import QuotaLedger
+from nightshift.quota.ledger import UNCOUNTED_LEDGER_EVENTS, QuotaLedger
 from nightshift.runners.base import run_subprocess_with_timeout
 from nightshift.runners.claude import CLAUDE_ALLOWED_TOOLS
 from nightshift.store import Store
@@ -453,7 +453,10 @@ class Router:
             return 0.0
         entries = self.store.get_ledger_entries(runner=runner, limit=200)
         today = datetime.now(timezone.utc).date().isoformat()
-        used = len([e for e in entries if str(e.get("created_at", "")).startswith(today)])
+        used = len([
+            e for e in entries
+            if str(e.get("created_at", "")).startswith(today) and e.get("event") not in UNCOUNTED_LEDGER_EVENTS
+        ])
         return min(1.0, used / float(max_runs))
 
     def is_auto_promoted(self, size: str) -> tuple[bool, str]:
