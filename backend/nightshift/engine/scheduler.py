@@ -8,13 +8,13 @@ from __future__ import annotations
 import logging
 import json
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from nightshift.engine.logins import LoginHealthChecker
-from nightshift.engine.router import Router
+from nightshift.engine.router import PipelineRouteDecision, Router, required_review_providers
 from nightshift.engine.vcs import GitGhClient
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.store import Store
@@ -119,6 +119,9 @@ class CircuitBreaker:
 
 class Scheduler:
     """Coordinates implementer selection, handoffs, fast switch-back, and duration ETAs."""
+
+    # The last pipeline route (role, engine, provider, reason), so callers can show why it was chosen or blocked.
+    last_route_decision: PipelineRouteDecision | None = None
 
     def __init__(
         self,
@@ -296,10 +299,11 @@ class Scheduler:
                 "coder" if step_kind == "implement" else ("fixer" if step_kind == "fix_ci" else step_kind)
             )
             resolved_risk = risk_class
-            if not resolved_risk and task_id:
-                task_row = self.store.get_task(task_id)
-                if task_row:
-                    resolved_risk = str(task_row.get("risk_class") or "business_logic")
+            task_row = self.store.get_task(task_id) if task_id else None
+            if not resolved_risk and task_row:
+                resolved_risk = str(task_row.get("risk_class") or "business_logic")
+            # Keep the required reviewer's provider out of coding and fixing (issue #96).
+            reserved = required_review_providers(task_row)
             resolved_risk = resolved_risk or "business_logic"
             effective_excluded = set(excluded)
             # An unavailable catalogue row (disabled, over its budget cap, cooling down) excludes only
@@ -333,7 +337,28 @@ class Scheduler:
                 task_id=task_id,
                 allowed_engines=allowed_engines,
                 exclude_engines=effective_excluded,
+                # An owner pin is honoured as is; automatic routing keeps the preferred reviewer free.
+                reserved_providers=set() if owner_override else reserved,
             )
+            if (dec.blocked or not dec.chosen_id) and reserved and not owner_override:
+                # Work must not stop (owner rule, 6 Dec 2026): when only the reserved provider can do this
+                # step, it does it, and another independent AI reviews instead.
+                fallback = self.router.route_pipeline_task(
+                    role=resolved_role,
+                    risk_class=resolved_risk,
+                    contributing_providers=contributing_providers,
+                    task_id=task_id,
+                    allowed_engines=allowed_engines,
+                    exclude_engines=effective_excluded,
+                )
+                if not fallback.blocked and fallback.chosen_id:
+                    fallback = replace(
+                        fallback,
+                        reason=f"{fallback.reason}; no other engine could act as {resolved_role}, "
+                        "so another independent AI will review",
+                    )
+                    dec = fallback
+            self.last_route_decision = dec
             if dec.blocked or not dec.chosen_id:
                 return None
             effective_engine = dec.runner if dec.runner in ("agy", "gemini", "codex", "claude", "qwen") else dec.chosen_id
