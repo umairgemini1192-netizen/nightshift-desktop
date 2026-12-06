@@ -497,3 +497,25 @@ async def test_ci_fixer_loaded_on_demand_when_resuming_at_ci_watch(tmp_path: Pat
         assert agy.calls
         # Loaded once, then reused from the runner map.
         assert len(asked) == 1
+
+
+def test_reviewer_loaded_on_demand_when_resuming_at_ci_watch(tmp_path: Path) -> None:
+    """Resuming an open PR starts no runner, so the independent (look) reviewer must load on demand."""
+    with Store(tmp_path / "reviewer_resume.db") as store:
+        store.migrate()
+        sched = Scheduler(store, QuotaLedger(store))
+        sched.is_engine_available = lambda engine, model="": engine in ("codex", "agy-gemini-4-hydrogen")
+        codex = FakeRunner.success("codex")
+        sched.router.register_runners({"codex": codex})
+        asked: list[str] = []
+
+        def resolver(engine: str):
+            asked.append(engine)
+            return codex if engine == "codex" else None
+
+        ci_mgr = CiPipelineManager(FakeGitGh(), store, sched, {}, runner_resolver=resolver)
+        engine, runner = ci_mgr.select_reviewer("agy-gemini-4-hydrogen", risk_class="ui_only")
+        assert engine and engine.startswith("codex")
+        assert runner is codex
+        # The implementer's own provider is never loaded as its reviewer.
+        assert not any(a.startswith("agy") for a in asked)

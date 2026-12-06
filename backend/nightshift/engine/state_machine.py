@@ -1002,6 +1002,17 @@ class EngineStateMachine:
                     updates={"pr_number": pr_number, "head_sha": existing_pr.get("headRefOid")},
                     lease_token=lease_token,
                 )
+            elif cur_task and cur_task["status"] == "BLOCKED":
+                # A task parked earlier stays BLOCKED. Resuming at CI watch re-runs every check, so move
+                # it back to VERIFYING; otherwise the live steps keep showing the old step as Failed.
+                self._safe_task_transition(
+                    task_id,
+                    "VERIFYING",
+                    idempotency_key=f"adopt-open-pr-unblock:{task_id}:{pr_number}:{int(t0)}",
+                    reason=f"Resumed parked PR #{pr_number} at CI watch",
+                    updates={"pr_number": pr_number, "head_sha": existing_pr.get("headRefOid")},
+                    lease_token=lease_token,
+                )
             self.store.update_phase(phase.id, status="watching_ci", pr_number=pr_number)
             self.events.emit(Event(
                 kind="phase.resumed",

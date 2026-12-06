@@ -1223,3 +1223,39 @@ async def test_e2e_release_reconciliation_rejects_checksum_only_partial_multi_ar
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_resuming_parked_open_pr_moves_blocked_task_back_to_verifying(tmp_path: Path) -> None:
+    """A phase parked after CI (task BLOCKED) resumes at CI watch: the task leaves BLOCKED, so steps stop showing Failed."""
+    with Store(tmp_path / "resume_parked.db") as store:
+        store.migrate()
+        quota = QuotaLedger(store)
+        vcs = FakeGitGh()
+        store.create_project("p", "P", "o/r", str(tmp_path))
+        store.create_plan("plan_default", "p", "Plan")
+        store.upsert_phase("p1", "plan_default", "P1", "feat/parked", status="parked", pr_number=130)
+        task, _ = store.create_task_with_contract(
+            task_id="task-p1", phase_id="p1", plan_id="plan_default", title="P1", branch="feat/parked",
+        )
+        orch = TaskOrchestrator(store)
+        orch.transition(task["id"], "RUNNING", idempotency_key="rp1", reason="start")
+        orch.transition(task["id"], "VERIFYING", idempotency_key="rp2", reason="ci", updates={"pr_number": 130, "head_sha": "sha_130"})
+        orch.transition(task["id"], "BLOCKED", idempotency_key="rp3", reason="evidence_publish_failed")
+        store.park_phase("p1", reason="Could not publish screenshot evidence", next_step="Check GitHub access, then resume")
+        vcs.add_pr("feat/parked", number=130, head_sha="sha_130")
+
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store, EventBus(store), quota, vcs=vcs, runners={}, login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=False),
+        )
+        project = ProjectConfig(id="p", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            await engine.execute_plan(
+                project, [PhaseDefinition(id="p1", title="P1", branch="feat/parked", release_after_merge=False)],
+            )
+
+        moves = [(t["from_status"], t["to_status"]) for t in store.list_task_transitions("task-p1")]
+        assert ("BLOCKED", "VERIFYING") in moves
+        assert moves.index(("BLOCKED", "VERIFYING")) > moves.index(("VERIFYING", "BLOCKED"))

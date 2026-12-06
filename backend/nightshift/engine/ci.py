@@ -154,6 +154,33 @@ class CiPipelineManager:
                 self.runners[engine] = runner
         return runner
 
+    def _load_reviewer_candidates(self, excluded_providers: set[str]) -> None:
+        """Load runners for usable independent engines this run never started.
+
+        A run that resumes an open PR skips coding, so the runner map can be empty when the review or
+        look review needs another provider. Only engines that are enabled and available are loaded.
+        """
+        if self.runner_resolver is None:
+            return
+        try:
+            engines = self.store.list_engines()
+        except Exception:
+            return
+        for row in engines:
+            engine_id = str(row.get("id") or "")
+            if not engine_id or not row.get("enabled", 1):
+                continue
+            if provider_for_engine(engine_id) in excluded_providers:
+                continue
+            if self.runners.get(engine_id) is not None:
+                continue
+            try:
+                available = self.scheduler.is_engine_available(engine_id)
+            except Exception:
+                available = False
+            if available:
+                self._runner_for(engine_id)
+
     def sync_pr_body(self, repo: str, pr_number: int, worktree_dir: Path) -> None:
         """Use the agent's ``.nightshift/pr_body.md`` as the PR description, keeping any ui-review block."""
         if self.evidence_ops is None:
@@ -278,6 +305,8 @@ class CiPipelineManager:
             imp_prov = provider_for_engine(implementer_engine)
             if imp_prov:
                 excluded.add(imp_prov)
+
+        self._load_reviewer_candidates(excluded)
 
         if self.scheduler.router is not None and self.runners:
             route = self.scheduler.router.route_pipeline_task(
