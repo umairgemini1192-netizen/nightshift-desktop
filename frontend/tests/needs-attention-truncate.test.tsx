@@ -156,13 +156,14 @@ describe("Parked card that says 'then resume'", () => {
       detail: "Could not publish screenshot evidence.",
       action: "Check GitHub access, then resume",
       action_kind: "resume_run" as const,
+      plan_id: "plan-new",
     };
     useAppStore.setState({ snapshot: { ...snap, logins: {}, deck: { ...snap.deck!, needs_you: [item] } } });
     const bridge = useAppStore.getState().bridge;
-    const calls: string[] = [];
+    const calls: Array<[string, unknown]> = [];
     const original = bridge.call.bind(bridge);
     bridge.call = (async (method: string, params?: unknown) => {
-      calls.push(method);
+      calls.push([method, params]);
       return original(method as never, params as never);
     }) as typeof bridge.call;
     render(
@@ -175,7 +176,7 @@ describe("Parked card that says 'then resume'", () => {
     );
     await user.click(screen.getByTestId("attention-indicator"));
     await user.click(screen.getByRole("button", { name: "Check GitHub access, then resume" }));
-    expect(calls).toContain("engine.start");
+    expect(calls).toContainEqual(["engine.start", { projectId: "proj-x", planId: "plan-new" }]);
     expect(screen.queryByText("Runs page")).toBeNull();
   });
 });

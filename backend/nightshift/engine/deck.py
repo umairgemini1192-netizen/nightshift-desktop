@@ -205,8 +205,11 @@ def generate_deck_data(
         if pid in seen_ids:
             continue
         next_step = str(p.get("next_step") or DEFAULT_PARK_ACTION)
+        phase_row = store.get_phase(pid) or {}
         needs_you.append({
             "phase_id": pid,
+            # The plan that owns the phase, so "resume" restarts that plan, not the project's oldest one.
+            "plan_id": phase_row.get("plan_id"),
             "headline": f"Phase {p['phase_id']} is parked",
             "detail": str(p.get("reason", "Needs attention")),
             "parked_at": p.get("parked_at"),

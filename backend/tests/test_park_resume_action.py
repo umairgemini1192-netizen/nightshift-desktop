@@ -19,3 +19,4 @@ def test_parked_evidence_card_offers_resume(tmp_path):
         card = next(item for item in deck["needs_you"] if item.get("phase_id") == "p18")
         assert card["action"] == "Check GitHub access, then resume"
         assert card["action_kind"] == "resume_run"
+        assert card["plan_id"] == "plan"
