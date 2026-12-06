@@ -68,6 +68,9 @@ SENSITIVE_ENV_PREFIXES: tuple[str, ...] = (
 
 MAX_RUNNER_OUTPUT_BYTES: int = 10 * 1024 * 1024  # 10 MB per attempt (AGENT_PIPELINE §8.1)
 IDLE_HANG_MARKER = "Runner idle hang:"
+# The OS refused to start the CLI (e.g. command line too long): the AI never ran, so the
+# call is logged as "launch_failed" and does not use up the engine's daily allowance.
+LAUNCH_FAILED_MARKER = "Runner could not start:"
 DEFAULT_IDLE_LIMIT_SECONDS = 20 * 60
 # A runner counts as busy on CPU only while it uses at least this share of one core. Background ticks
 # (an MCP heartbeat, a process waiting on a hung child) stay far below it, so they cannot keep a stalled
@@ -389,7 +392,7 @@ def run_subprocess_with_timeout(
                 try:
                     proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
                 except Exception as e:
-                    return 1, "", str(e), False
+                    return 1, "", f"{LAUNCH_FAILED_MARKER} {e}", False
                 job_handle = _attach_windows_kill_on_close_job(proc.pid)
                 _active_processes[threading.get_ident()] = (proc, job_handle)
 
