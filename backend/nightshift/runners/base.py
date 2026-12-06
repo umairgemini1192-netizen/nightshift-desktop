@@ -259,6 +259,12 @@ def reset_runner_stop(thread_id: int) -> None:
         _stopped_threads.discard(thread_id)
 
 
+def runner_stopped(thread_id: int | None = None) -> bool:
+    """True when a bridge request has stopped the engine running on this thread."""
+    with _process_lock:
+        return (threading.get_ident() if thread_id is None else thread_id) in _stopped_threads
+
+
 def _kill_process_tree(proc: subprocess.Popen, job: int | None) -> None:
     if sys.platform == "win32":
         if job is not None:

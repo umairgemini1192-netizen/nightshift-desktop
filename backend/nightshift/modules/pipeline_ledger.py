@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from nightshift.engine.pipeline_evidence import DEFAULT_NIGHTSHIFT_REQUIRED_JOBS
+from nightshift.engine.pipeline_evidence import resolve_required_ci_jobs
 from nightshift.engine.pipeline_economics import (
     GRADUATION_MIN_SAMPLES,
     PIPELINE_STAGES,
@@ -76,6 +76,22 @@ def _evidence_item(ev: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _observation_item(o: dict[str, Any]) -> dict[str, Any]:
+    """A live CI reading for the UI. Display-only: it is read from its own table, apart from gate evidence."""
+    return {
+        "repo": str(o.get("repo") or ""),
+        "headSha": str(o.get("head_sha") or ""),
+        "observedSha": str(o.get("observed_sha") or ""),
+        "provider": str(o.get("provider") or ""),
+        "job": str(o.get("job") or ""),
+        "status": str(o.get("status") or ""),
+        "detailsUrl": str(o.get("details_url") or ""),
+        "buildId": str(o.get("build_id") or ""),
+        "note": str(o.get("note") or ""),
+        "observedAt": str(o.get("observed_at") or ""),
+    }
+
+
 def _verified_release_assets(store: Any, release: dict[str, Any]) -> list[str]:
     """Asset file names recorded by a passed smoke test for this release tag on its exact merge commit.
 
@@ -105,18 +121,14 @@ def _verified_release_assets(store: Any, release: dict[str, Any]) -> list[str]:
 def _ci_requirements(project: dict[str, Any] | None) -> dict[str, Any]:
     """The CI jobs the merge gate requires for this project, resolved exactly as the gate resolves them.
 
-    ``source`` is "project" for an explicit list, "default" when the gate falls back to NightShift's built-in
-    list, and "unknown" when the project cannot be read (so the UI must not claim anything is complete).
+    Uses the gate's own resolution. ``source`` is "project" for a configured list, "default" when the gate
+    falls back to NightShift's built-in list, "empty" for an explicitly empty list (the gate fails closed, so
+    nothing may be shown as complete), and "unknown" when the project cannot be read.
     """
     if not project:
         return {"jobs": [], "source": "unknown"}
-    try:
-        raw = json.loads(str(project.get("required_ci_jobs_json") or "null"))
-    except Exception:
-        raw = None
-    if isinstance(raw, list) and raw:
-        return {"jobs": [str(j) for j in raw], "source": "project"}
-    return {"jobs": list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS), "source": "default"}
+    jobs, source = resolve_required_ci_jobs(project.get("required_ci_jobs_json"))
+    return {"jobs": jobs, "source": source}
 
 
 def _ci_provider(project: dict[str, Any] | None) -> str:
@@ -451,6 +463,7 @@ class PipelineLedgerService:
                     clock_start=stage_start,
                 ),
                 "evidence": ev_items,
+                "ciObservations": [_observation_item(o) for o in self._store.list_ci_observations(tid)],
                 "ciRequirements": _ci_requirements(project_row),
                 "ciProvider": _ci_provider(project_row),
                 "tokensEstimate": tokens_total,

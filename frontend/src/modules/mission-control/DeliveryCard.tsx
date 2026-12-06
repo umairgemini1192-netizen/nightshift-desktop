@@ -4,10 +4,13 @@ import type { PipelineReleaseVerification, PipelineStageSegmentItem, PipelineTas
 import {
   CHECK_WORD,
   CI_STATUS_WORD,
+  LIVE_WORD,
   type CheckState,
   type CheckView,
   type CiGroup,
   type CiStatus,
+  type LiveReading,
+  type LiveState,
   buildCiSummary,
   ciStatusDetail,
   providersLabel,
@@ -52,7 +55,18 @@ const CHECK_TONE: Record<CheckState, BadgeTone> = {
   unavailable: "neutral",
 };
 
+const LIVE_TONE: Record<LiveState, BadgeTone> = {
+  passed: "success",
+  running: "info",
+  failed: "danger",
+  other: "neutral",
+  wrong_commit: "warning",
+  unavailable: "neutral",
+  head_changed: "warning",
+};
+
 const CI_FLOW: Record<CiStatus, FlowStatus> = {
+  none_configured: "blocked",
   complete: "done",
   failed: "failed",
   running: "running",
@@ -73,7 +87,7 @@ const shortSha = (sha: string) => sha.slice(0, 7);
 /** How the change travels: branch, pull request, CI checks, review, gates, merge and release. */
 function buildDeliveryFlow(task: PipelineTaskItem, repo: string | null, offline: boolean): FlowNode[] {
   const base = repo ? githubBase(repo) : null;
-  const ci = buildCiSummary(task, offline);
+  const ci = buildCiSummary(task, offline, repo);
   const codeDone = stageStatus(task, "CODE") === "done";
   const prUrl = base && task.prNumber ? `${base}/pull/${task.prNumber}` : undefined;
   // A configured branch name does not prove the branch exists on GitHub. A pull request or a recorded head
@@ -267,7 +281,9 @@ function CheckList({ title, group, testId }: { title: string; group: CiGroup; te
         <p className="text-xs text-text-secondary">
           {group.status === "unknown_requirements"
             ? "NightShift could not work out which checks this project requires, so it will not call CI complete."
-            : "No required checks listed."}
+            : group.status === "none_configured"
+              ? "This project lists no required checks. The merge check stops until some are set."
+              : "No required checks listed."}
         </p>
       )}
       {group.extras.length > 0 && (
@@ -280,6 +296,61 @@ function CheckList({ title, group, testId }: { title: string; group: CiGroup; te
           </ul>
         </>
       )}
+    </div>
+  );
+}
+
+/**
+ * What the CI watcher last read from the provider for this exact repository and head. It is information only:
+ * it never makes CI complete, and merging relies on the verified checks above it.
+ */
+function LiveReadingPanel({ live }: { live: LiveReading }) {
+  const hintId = useId();
+  if (live.status === "none") return null;
+  const notice =
+    live.status === "older_head"
+      ? "The latest readings are for an earlier commit, so none are shown for this one."
+      : live.status === "other_repo"
+        ? "Readings from a different repository were ignored."
+        : null;
+  return (
+    <div className="mt-3 border-t border-border-subtle pt-3" data-testid="ci-live" data-status={live.status}>
+      <p className="text-xs uppercase tracking-wider text-text-muted">Latest CI reading</p>
+      <p className="mb-2 mt-1 text-xs text-text-muted">Read from the provider while NightShift watched. For information only: merging relies on the verified checks.</p>
+      {notice && <p className="text-xs text-text-secondary">{notice}</p>}
+      {live.rows.length > 0 && (
+        <ul className="flex flex-col gap-2" aria-label="Latest CI reading">
+          {live.rows.map((r) => (
+            <li
+              key={r.job || "watch"}
+              className="flex flex-col gap-1 rounded-md border border-border-subtle px-3 py-2"
+              data-testid="ci-live-row"
+              data-state={r.state}
+            >
+              <div className="flex items-center justify-between gap-2">
+                {r.url ? (
+                  <a
+                    href={r.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="min-w-0 truncate rounded-sm font-mono text-xs text-text-primary underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus-ring"
+                    aria-describedby={hintId}
+                  >
+                    {r.job || "CI watch"}
+                  </a>
+                ) : (
+                  <span className="min-w-0 truncate font-mono text-xs text-text-primary">{r.job || "CI watch"}</span>
+                )}
+                <Badge tone={LIVE_TONE[r.state]}>{LIVE_WORD[r.state]}</Badge>
+              </div>
+              {r.note && <p className="text-xs text-text-muted">{r.note}</p>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <span id={hintId} className="sr-only">
+        Job page. Opens in your browser.
+      </span>
     </div>
   );
 }
@@ -306,14 +377,16 @@ export function DeliveryCard({
     );
   }
   const nodes = buildDeliveryFlow(task, repo, offline);
-  const ci = buildCiSummary(task, offline);
+  const ci = buildCiSummary(task, offline, repo);
   const repoLabel = repo ?? "Repository not set";
   const sourceNote =
     ci.requirementsSource === "default"
       ? "Required checks come from NightShift's built-in list, not a project setting."
-      : ci.requirementsSource === "unknown"
-        ? "Required checks are unknown for this project."
-        : null;
+      : ci.requirementsSource === "empty"
+        ? "This project's list of required checks is empty."
+        : ci.requirementsSource === "unknown"
+          ? "Required checks are unknown for this project."
+          : null;
   return (
     <GlassCard title="Delivery" icon="FolderGit2">
       <p className="mb-2 truncate text-xs text-text-muted" data-testid="delivery-repo">
@@ -332,6 +405,7 @@ export function DeliveryCard({
       </ol>
       <CheckList title={`Required checks on commit ${ci.sha ? shortSha(ci.sha) : "(none yet)"}`} group={ci} testId="ci-pre-merge" />
       {sourceNote && <p className="mt-2 text-xs text-text-muted">{sourceNote}</p>}
+      <LiveReadingPanel live={ci.live} />
       {ci.postMerge && (
         <CheckList
           title={ci.postMerge.sha ? `After merge, on commit ${shortSha(ci.postMerge.sha)}` : "After merge (merge commit not recorded)"}
@@ -374,7 +448,7 @@ export function DownloadsCard({
 }) {
   const latest = releases[0] ?? null;
   const recordedFiles = latest ? recordedReleaseFiles(latest, task) : [];
-  const ci = task ? buildCiSummary(task, offline) : null;
+  const ci = task ? buildCiSummary(task, offline, repo) : null;
   const checksUrl = repo && task?.prNumber ? `${githubBase(repo)}/pull/${task.prNumber}/checks` : null;
   const withArtifacts = (ci?.required ?? []).filter((c) => c.artifact.kind === "verified" || c.artifact.kind === "listed");
   const missingArtifacts = (ci?.required ?? []).filter((c) => c.state === "passed" && c.artifact.kind === "none");

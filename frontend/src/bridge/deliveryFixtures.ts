@@ -1,4 +1,4 @@
-import type { PipelineEvidenceItem, PipelineLedgerOverview, PipelineReleaseVerification, PipelineTaskItem } from "./types";
+import type { PipelineCiObservation, PipelineEvidenceItem, PipelineLedgerOverview, PipelineReleaseVerification, PipelineTaskItem } from "./types";
 
 /**
  * Delivery states for the Mission Control delivery card, selected with ?delivery=<kind> in the MockBridge.
@@ -14,6 +14,12 @@ export const DELIVERY_KINDS = [
   "github-actions",
   "release-verified",
   "release-unverified",
+  "empty-requirements",
+  "live-failed",
+  "live-unavailable",
+  "live-wrong-commit",
+  "live-new-head",
+  "live-other-repo",
 ] as const;
 export type DeliveryKind = (typeof DELIVERY_KINDS)[number];
 
@@ -23,6 +29,25 @@ export const MERGE_SHA = "2c9d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d";
 const JOBS = ["desktop-gates", "desktop-backend", "desktop-frontend"];
 const CIRCLE_JOB_URL = "https://app.circleci.com/pipelines/github/owner/app/12/workflows/w1/jobs/301";
 const GHA_JOB_URL = "https://github.com/owner/app/actions/runs/777/job/9001";
+
+/** The repository the MockBridge's active project reports; live readings must name it exactly. */
+export const LIVE_REPO = "owner/nightshift-desktop";
+
+function live(job: string, status: string, over: Partial<PipelineCiObservation> = {}): PipelineCiObservation {
+  return {
+    repo: LIVE_REPO,
+    headSha: HEAD_SHA,
+    observedSha: HEAD_SHA,
+    provider: "circleci",
+    job,
+    status,
+    detailsUrl: CIRCLE_JOB_URL,
+    buildId: "301",
+    note: "",
+    observedAt: "2026-12-05T04:00:00Z",
+    ...over,
+  };
+}
 
 let nextId = 100;
 
@@ -71,6 +96,7 @@ export function applyDeliveryFixture(overview: PipelineLedgerOverview, kind: str
   task.ciProvider = "circleci";
   task.ciRequirements = { jobs: JOBS, source: "project" };
   task.evidence = [];
+  task.ciObservations = [];
   const k = kind as DeliveryKind;
 
   if (k === "partial") {
@@ -121,6 +147,29 @@ export function applyDeliveryFixture(overview: PipelineLedgerOverview, kind: str
     task.mergeSha = MERGE_SHA;
     task.evidence = JOBS.map((job) => row(job));
     overview.releaseVerifications = [release({ artifactSha256: "a".repeat(64), assetNames: ["NightShift-Setup.exe"] })];
+  } else if (k === "empty-requirements") {
+    // An explicitly empty list: the gate fails closed, so nothing may read as complete.
+    task.ciRequirements = { jobs: [], source: "empty" };
+    task.evidence = [row("desktop-gates")];
+  } else if (k === "live-failed") {
+    // Failed CI: the engine records no gate evidence yet, but the watcher's readings reach the card.
+    task.ciObservations = [
+      live("desktop-gates", "success"),
+      live("desktop-backend", "failed"),
+      live("desktop-frontend", "queued"),
+    ];
+  } else if (k === "live-unavailable") {
+    task.ciObservations = [live("", "unavailable", { provider: "", detailsUrl: "", note: "Could not read CI results: RuntimeError" })];
+  } else if (k === "live-wrong-commit") {
+    task.ciObservations = [live("desktop-gates", "success", { observedSha: OLD_SHA }), live("desktop-backend", "running")];
+  } else if (k === "live-new-head") {
+    // Readings exist only for an earlier head, and the watch noted the head moving.
+    task.ciObservations = [
+      live("desktop-gates", "success", { headSha: OLD_SHA, observedSha: OLD_SHA }),
+      live("", "head_changed", { headSha: OLD_SHA, observedSha: HEAD_SHA, provider: "", detailsUrl: "", note: "The pull request head changed while CI and review were running." }),
+    ];
+  } else if (k === "live-other-repo") {
+    task.ciObservations = [live("desktop-gates", "success", { repo: "owner/other-repo" })];
   } else if (k === "release-unverified") {
     task.status = "MERGED";
     task.mergeSha = MERGE_SHA;

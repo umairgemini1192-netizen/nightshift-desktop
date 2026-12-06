@@ -1,4 +1,4 @@
-import type { PipelineEvidenceItem, PipelineReleaseVerification, PipelineTaskItem } from "../../bridge/types";
+import type { PipelineCiObservation, PipelineEvidenceItem, PipelineReleaseVerification, PipelineTaskItem } from "../../bridge/types";
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
@@ -39,7 +39,7 @@ export interface CheckView {
 
 export type ProviderId = "circleci" | "github_actions" | "unknown";
 
-export type CiStatus = "unknown_requirements" | "no_head" | "complete" | "failed" | "running" | "unavailable" | "incomplete";
+export type CiStatus = "none_configured" | "unknown_requirements" | "no_head" | "complete" | "failed" | "running" | "unavailable" | "incomplete";
 
 export interface CiGroup {
   /** The exact commit these checks belong to (short id), or "" when none is known. */
@@ -51,7 +51,9 @@ export interface CiGroup {
 
 export interface CiSummary extends CiGroup {
   providers: ProviderId[];
-  requirementsSource: "project" | "default" | "unknown";
+  requirementsSource: "project" | "default" | "empty" | "unknown";
+  /** Live readings for this head, apart from the verified checks. */
+  live: LiveReading;
   /** Checks run after the merge, on the merge commit. Null until any were recorded. */
   postMerge: CiGroup | null;
 }
@@ -131,6 +133,7 @@ function buildGroup(
   fallback: ProviderId,
   offline: boolean,
   requirementsKnown: boolean,
+  unresolved: CiStatus = "unknown_requirements",
 ): CiGroup {
   const atSha = rows.filter((r) => sameFullSha(r.commitSha, sha));
   const named = (list: PipelineEvidenceItem[]) => list.filter((r) => jobName(r) !== "summary");
@@ -179,7 +182,7 @@ function buildGroup(
   const extras = extraNames.map(view);
 
   let status: CiStatus;
-  if (!requirementsKnown) status = "unknown_requirements";
+  if (!requirementsKnown) status = unresolved;
   else if (!isFullSha(sha)) status = "no_head";
   else if (required.some((c) => c.state === "failed" || c.state === "ineligible")) status = "failed";
   else if (required.some((c) => c.state === "running")) status = "running";
@@ -189,17 +192,19 @@ function buildGroup(
   return { sha, required, extras, status };
 }
 
-export function buildCiSummary(task: PipelineTaskItem, offline = false): CiSummary {
+export function buildCiSummary(task: PipelineTaskItem, offline = false, repo: string | null = null): CiSummary {
   const fallback: ProviderId = task.ciProvider ?? "unknown";
   const req = task.ciRequirements;
   const requirementsSource = req?.source ?? "unknown";
   const jobs = req?.jobs ?? [];
-  const requirementsKnown = requirementsSource !== "unknown" && jobs.length > 0;
+  const requirementsKnown = (requirementsSource === "project" || requirementsSource === "default") && jobs.length > 0;
+  // An explicitly empty list is not "unknown": the gate reads it and fails closed, so say exactly that.
+  const unresolved: CiStatus = requirementsSource === "empty" ? "none_configured" : "unknown_requirements";
   const evidence = task.evidence ?? [];
   const preMerge = evidence.filter((e) => e.kind === "ci_check");
   const head = task.headSha ?? "";
 
-  const group = buildGroup(preMerge, head, jobs, fallback, offline, requirementsKnown);
+  const group = buildGroup(preMerge, head, jobs, fallback, offline, requirementsKnown, unresolved);
 
   // Post-merge checks are scoped to the task's recorded merge commit, never to whichever evidence row is
   // newest. Without a merge commit nothing is claimed for them.
@@ -207,7 +212,7 @@ export function buildCiSummary(task: PipelineTaskItem, offline = false): CiSumma
   const mergeSha = task.mergeSha ?? "";
   let postMerge: CiGroup | null = null;
   if (post.length > 0 || (mergeSha !== "" && fallback === "circleci")) {
-    postMerge = buildGroup(post, mergeSha, jobs, fallback, offline, requirementsKnown);
+    postMerge = buildGroup(post, mergeSha, jobs, fallback, offline, requirementsKnown, unresolved);
   }
 
   // Providers come only from evidence recorded for the head or merge commit. A check with no evidence carries
@@ -219,7 +224,7 @@ export function buildCiSummary(task: PipelineTaskItem, offline = false): CiSumma
     if (sameFullSha(e.commitSha, head) || sameFullSha(e.commitSha, mergeSha)) seen.add(e.provider);
   }
   const providers: ProviderId[] = seen.size > 0 ? [...seen] : [fallback];
-  return { ...group, providers, requirementsSource, postMerge };
+  return { ...group, providers, requirementsSource, live: buildLiveReading(task, repo, offline), postMerge };
 }
 
 /**
@@ -234,6 +239,74 @@ export function recordedReleaseFiles(release: PipelineReleaseVerification, task:
   if (release.taskId && task && release.taskId === task.id && !sameFullSha(task.mergeSha, release.mergeSha)) return [];
   return (release.assetNames ?? []).filter((n) => n && !n.includes("/") && !n.includes("\\"));
 }
+
+export type LiveState = "passed" | "running" | "failed" | "other" | "wrong_commit" | "unavailable" | "head_changed";
+
+export interface LiveRow {
+  /** Blank for a whole-watch note. */
+  job: string;
+  state: LiveState;
+  provider: ProviderId;
+  url: string | null;
+  note: string;
+}
+
+export interface LiveReading {
+  /**
+   * "current": readings for this repository and head. "older_head": readings exist but only for an earlier
+   * head. "other_repo": readings exist but none for this repository. "none": nothing recorded.
+   */
+  status: "current" | "older_head" | "other_repo" | "none";
+  rows: LiveRow[];
+}
+
+function liveStateOf(o: PipelineCiObservation, head: string): LiveState {
+  const status = o.status.toLowerCase();
+  if (status === "head_changed") return "head_changed";
+  if (o.job === "" || status === "unavailable") return "unavailable";
+  // A result for another commit never stands in for this head.
+  if (!sameFullSha(o.observedSha, head)) return "wrong_commit";
+  if (status === "success") return "passed";
+  if (RUNNING_WORDS.has(status)) return "running";
+  if (FAILED_WORDS.has(status)) return "failed";
+  return "other";
+}
+
+/**
+ * Live CI readings for the exact repository and head on screen. They come from the engine's CI watcher,
+ * never count toward "complete", and are ignored when they belong to another repository or an older head.
+ */
+export function buildLiveReading(task: PipelineTaskItem, repo: string | null, offline: boolean): LiveReading {
+  const all = task.ciObservations ?? [];
+  if (offline || all.length === 0) return { status: "none", rows: [] };
+  const inRepo = repo ? all.filter((o) => o.repo.toLowerCase() === repo.toLowerCase()) : [];
+  if (inRepo.length === 0) return { status: "other_repo", rows: [] };
+  const head = task.headSha ?? "";
+  const current = inRepo.filter((o) => sameFullSha(o.headSha, head));
+  if (current.length === 0) return { status: "older_head", rows: [] };
+  const rows = [...current]
+    .sort((a, b) => a.job.localeCompare(b.job))
+    .map(
+      (o): LiveRow => ({
+        job: o.job,
+        state: liveStateOf(o, head),
+        provider: o.provider === "circleci" || o.provider === "github_actions" ? o.provider : "unknown",
+        url: safeProviderUrl(o.detailsUrl),
+        note: o.note,
+      }),
+    );
+  return { status: "current", rows };
+}
+
+export const LIVE_WORD: Record<LiveState, string> = {
+  passed: "Reported passing",
+  running: "Queued or running",
+  failed: "Reported failing",
+  other: "Status not recognised",
+  wrong_commit: "Different commit",
+  unavailable: "Unavailable",
+  head_changed: "Commit changed",
+};
 
 export const PROVIDER_LABEL: Record<ProviderId, string> = {
   circleci: "CircleCI",
@@ -256,6 +329,7 @@ export const CHECK_WORD: Record<CheckState, string> = {
 };
 
 export const CI_STATUS_WORD: Record<CiStatus, string> = {
+  none_configured: "No required checks set",
   unknown_requirements: "Required checks unknown",
   no_head: "No commit to check yet",
   complete: "All required checks passed",
@@ -269,6 +343,8 @@ export function ciStatusDetail(s: CiGroup): string {
   const n = s.required.length;
   const passed = s.required.filter((c) => c.state === "passed").length;
   switch (s.status) {
+    case "none_configured":
+      return "This project lists no required checks, so the merge check stops";
     case "unknown_requirements":
       return "NightShift could not work out which checks are required";
     case "no_head":

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { PipelineEvidenceItem, PipelineTaskItem } from "../src/bridge/types";
-import { buildCiSummary, safeProviderUrl, recordedReleaseFiles, sameFullSha } from "../src/modules/mission-control/deliveryModel";
+import type { PipelineCiObservation, PipelineEvidenceItem, PipelineTaskItem } from "../src/bridge/types";
+import { buildCiSummary, buildLiveReading, safeProviderUrl, recordedReleaseFiles, sameFullSha } from "../src/modules/mission-control/deliveryModel";
 
 const HEAD = "a".repeat(7) + "1".repeat(33);
 const OTHER = "b".repeat(40);
@@ -200,6 +200,86 @@ describe("buildCiSummary", () => {
       task({ evidence: [ev("gates", { verified: false, jobStatus: "failed", rejectionReason: "ci_job_failed", artifacts: [art] })] }),
     );
     expect(failed.required[0].artifact.kind).toBe("unverified");
+  });
+
+  it("keeps an explicitly empty requirement list apart from unknown and never calls it complete", () => {
+    const s = buildCiSummary(task({ ciRequirements: { jobs: [], source: "empty" }, evidence: [ev("gates")] }));
+    expect(s.status).toBe("none_configured");
+    expect(s.requirementsSource).toBe("empty");
+    // Even with every default-looking job passed, an empty list is not complete.
+    const all = buildCiSummary(
+      task({ ciRequirements: { jobs: [], source: "empty" }, evidence: [ev("gates"), ev("backend"), ev("frontend")] }),
+    );
+    expect(all.status).toBe("none_configured");
+    // Absent configuration resolves to the default list and is judged normally.
+    const dflt = buildCiSummary(task({ ciRequirements: { jobs: ["gates"], source: "default" }, evidence: [ev("gates")] }));
+    expect(dflt.status).toBe("complete");
+  });
+
+  describe("live readings", () => {
+    const REPO = "owner/repo";
+    const obs = (over: Partial<PipelineCiObservation> = {}): PipelineCiObservation => ({
+      repo: REPO,
+      headSha: HEAD,
+      observedSha: HEAD,
+      provider: "circleci",
+      job: "gates",
+      status: "running",
+      detailsUrl: "https://app.circleci.com/pipelines/github/o/r/1/workflows/w/jobs/101",
+      buildId: "101",
+      note: "",
+      observedAt: "2026-12-05T04:00:00Z",
+      ...over,
+    });
+    const live = (observations: PipelineCiObservation[], repo: string | null = REPO, offline = false) =>
+      buildLiveReading(task({ ciObservations: observations }), repo, offline);
+
+    it("separates queued, running, failed and passing readings for the exact repo and head", () => {
+      const r = live([
+        obs({ job: "a", status: "queued" }),
+        obs({ job: "b", status: "running" }),
+        obs({ job: "c", status: "failed" }),
+        obs({ job: "d", status: "success" }),
+      ]);
+      expect(r.status).toBe("current");
+      expect(r.rows.map((x) => x.state)).toEqual(["running", "running", "failed", "passed"]);
+      expect(r.rows[0].provider).toBe("circleci");
+      expect(r.rows[0].url).not.toBeNull();
+    });
+
+    it("never lets a reading make CI complete or change the verified status", () => {
+      const s = buildCiSummary(task({ ciObservations: [obs({ status: "success" })] }), false, REPO);
+      expect(s.status).toBe("incomplete");
+      expect(s.required.every((c) => c.state === "missing")).toBe(true);
+      expect(s.live.rows[0].state).toBe("passed");
+    });
+
+    it("flags a result for another commit instead of counting it", () => {
+      const r = live([obs({ status: "success", observedSha: OTHER }), obs({ job: "x", status: "success", observedSha: HEAD.slice(0, 7) })]);
+      expect(r.rows.map((x) => x.state)).toEqual(["wrong_commit", "wrong_commit"]);
+    });
+
+    it("shows unavailable and a moved head as notes, not as results", () => {
+      const r = live([obs({ job: "", status: "unavailable", provider: "", detailsUrl: "", note: "Could not read CI results" })]);
+      expect(r.rows).toHaveLength(1);
+      expect(r.rows[0]).toMatchObject({ job: "", state: "unavailable", provider: "unknown", url: null });
+      const moved = live([obs({ job: "", status: "head_changed", observedSha: OTHER })]);
+      expect(moved.rows[0].state).toBe("head_changed");
+    });
+
+    it("ignores readings for an earlier head or another repository", () => {
+      expect(live([obs({ headSha: OTHER, observedSha: OTHER })]).status).toBe("older_head");
+      expect(live([obs({ headSha: HEAD.slice(0, 7) })]).status).toBe("older_head");
+      expect(live([obs({ repo: "owner/other" })]).status).toBe("other_repo");
+      expect(live([obs()], null).status).toBe("other_repo");
+      expect(live([obs({ repo: "OWNER/Repo" })]).status).toBe("current");
+      expect(live([]).status).toBe("none");
+      expect(live([obs()], REPO, true).status).toBe("none");
+    });
+
+    it("drops provider links on foreign hosts", () => {
+      expect(live([obs({ detailsUrl: "https://evil.example/x" })]).rows[0].url).toBeNull();
+    });
   });
 
   it("rejects non-https and foreign links", () => {

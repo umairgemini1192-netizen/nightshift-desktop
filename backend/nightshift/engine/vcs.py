@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,7 +16,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from nightshift.runners.base import run_subprocess_with_timeout
+from nightshift.clock import SleepClock
+from nightshift.runners.base import run_subprocess_with_timeout, runner_stopped
+
+# The message the runner returns when a bridge request has stopped the engine.
+RUNNER_STOPPED_MESSAGE = "Runner stopped"
+
+# How often the structured watch reads the pull request's checks while it waits.
+CI_WATCH_POLL_SECONDS: float = 20.0
+
+
+def _parse_check_buckets(text: str) -> list[tuple[str, str]] | None:
+    """``(name, bucket)`` pairs from ``gh pr checks --json name,bucket`` output, or None when unreadable."""
+    try:
+        data = json.loads(text or "")
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    return [(str(c.get("name") or ""), str(c.get("bucket") or "").lower()) for c in data if isinstance(c, dict)]
 
 if TYPE_CHECKING:
     from nightshift.engine.pipeline_contracts import DiffPathEntry
@@ -271,7 +290,15 @@ class GitGhClient(Protocol):
         pr_number: int,
         worktree_dir: Path,
         timeout_seconds: int = 3600,
+        on_poll: Callable[[], bool | None] | None = None,
     ) -> tuple[bool, str]: ...
+
+    def get_commit_ci_status(
+        self,
+        repo: str,
+        commit_sha: str,
+        branch: str = "",
+    ) -> list[CiJobCheck]: ...
 
     def get_commit_ci_checks(
         self,
@@ -390,6 +417,7 @@ class SubprocessGitGh:
         self._http_artifact_size = http_artifact_size or _default_http_artifact_size
         self._http_bytes_get = http_bytes_get or _default_http_bytes_get
         self._circle_token = circle_token
+        self.poll_interval_seconds: float = CI_WATCH_POLL_SECONDS
 
     def _circleci_headers(self) -> dict[str, str]:
         headers = {
@@ -1039,13 +1067,143 @@ class SubprocessGitGh:
         pr_number: int,
         worktree_dir: Path,
         timeout_seconds: int = 3600,
+        on_poll: Callable[[], bool | None] | None = None,
     ) -> tuple[bool, str]:
-        rc, out, err, _ = run_subprocess_with_timeout(
-            ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--watch"],
-            cwd=worktree_dir,
-            timeout_seconds=timeout_seconds,
+        """Wait for the pull request's checks. Without ``on_poll`` this is ``gh pr checks --watch``.
+
+        With ``on_poll`` the same wait reads the checks as structured data every ``poll_interval_seconds``
+        and calls ``on_poll`` after each reading; ``on_poll`` returning False ends the wait early. This is the
+        one wait (there is no second loop beside it) and it keeps the same deadline: after ``timeout_seconds``
+        it gives up and reports failure. The pass rule matches ``--watch``: every check passed or was
+        skipped by the provider's own choice, none failed, none pending.
+        """
+        if on_poll is None:
+            rc, out, err, _ = run_subprocess_with_timeout(
+                ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--watch"],
+                cwd=worktree_dir,
+                timeout_seconds=timeout_seconds,
+            )
+            return (rc == 0, out or err)
+
+        # The deadline runs on the sleep-aware clock, like the subprocess wait it replaces, so a suspended
+        # machine does not use up the watch's time.
+        clock = SleepClock()
+        unreadable = 0
+        while True:
+            if runner_stopped():
+                return False, RUNNER_STOPPED_MESSAGE
+            remaining = timeout_seconds - clock.elapsed()
+            if remaining <= 0:
+                return False, "Timed out waiting for CI checks."
+            rc, out, err, timed_out = run_subprocess_with_timeout(
+                ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,bucket"],
+                cwd=worktree_dir,
+                timeout_seconds=max(1, int(min(60, remaining))),
+            )
+            if err == RUNNER_STOPPED_MESSAGE:
+                # Stopped from the bridge: end now, with no further reading, publish or sleep.
+                return False, RUNNER_STOPPED_MESSAGE
+            buckets = _parse_check_buckets(out)
+            # gh exits non-zero while checks fail or are pending, so the JSON on stdout decides, not the code.
+            if on_poll() is False:
+                return False, "Stopped watching: the pull request head changed."
+            if not buckets:
+                unreadable += 1
+                if unreadable >= 3:
+                    return False, (err or out or "No CI checks were reported for this pull request.")
+            else:
+                unreadable = 0
+                # Like --watch, decide only once nothing is still pending, so a fix never races a running job.
+                if not any(b == "pending" for _, b in buckets):
+                    failing = sorted(n for n, b in buckets if b not in ("pass", "skipping"))
+                    if failing:
+                        return False, "Checks failed: " + ", ".join(failing)
+                    return True, f"All {len(buckets)} checks passed"
+            # Sleep in short slices so a stop request is honoured within a second, not a whole interval.
+            wake_at = clock.elapsed() + min(self.poll_interval_seconds, max(0.0, timeout_seconds - clock.elapsed()))
+            while (left := wake_at - clock.elapsed()) > 0:
+                if runner_stopped():
+                    return False, RUNNER_STOPPED_MESSAGE
+                time.sleep(min(1.0, left))
+
+    def get_commit_ci_status(
+        self,
+        repo: str,
+        commit_sha: str,
+        branch: str = "",
+    ) -> list[CiJobCheck]:
+        """A cheap, display-only reading of the checks on ``commit_sha`` for use on every watch poll.
+
+        Two GitHub reads (check runs and commit statuses) and nothing else: no CircleCI API calls and no
+        artifact listing. Statuses are GitHub's own words, not verified results, and these readings are never
+        evidence. Merge gates use ``get_commit_ci_checks`` after the checks go green. Raises when GitHub
+        cannot be read at all, so the caller can report the reading as unavailable.
+        """
+        from nightshift.engine.pipeline_evidence import CiJobCheck
+
+        if not commit_sha:
+            return []
+
+        def provider_of(url: str) -> str:
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            if host == "circleci.com" or host.endswith(".circleci.com"):
+                return "circleci"
+            return "github_actions" if _parse_gh_actions_target(url, repo) is not None else ""
+
+        reads_ok = 0
+        results: list[CiJobCheck] = []
+        seen: set[str] = set()
+        rc, out, _, _ = run_subprocess_with_timeout(
+            ["gh", "api", f"repos/{repo}/commits/{commit_sha}/check-runs?per_page=100"], timeout_seconds=30
         )
-        return (rc == 0, out or err)
+        if rc == 0 and out:
+            try:
+                for run in json.loads(out).get("check_runs") or []:
+                    name = str(run.get("name") or "").strip()
+                    if not name:
+                        continue
+                    name = name.split(":", 1)[-1].strip() if name.lower().startswith("ci/circleci:") else name
+                    status = str(run.get("status") or "").lower()
+                    conclusion = str(run.get("conclusion") or "").lower()
+                    url = str(run.get("details_url") or run.get("html_url") or "")
+                    provider = provider_of(url)
+                    results.append(CiJobCheck(
+                        name=name, status=(conclusion or "failed") if status == "completed" else (status or "running"),
+                        commit_sha=str(run.get("head_sha") or ""), build_id=str(run.get("id") or ""),
+                        duration_seconds=0.0, branch=branch, provider=provider, details_url=url if provider else "",
+                    ))
+                    seen.add(name)
+                reads_ok += 1
+            except Exception:
+                pass
+        rc_s, out_s, _, _ = run_subprocess_with_timeout(
+            ["gh", "api", f"repos/{repo}/commits/{commit_sha}/status?per_page=100"], timeout_seconds=30
+        )
+        if rc_s == 0 and out_s:
+            try:
+                payload = json.loads(out_s)
+                for st in payload.get("statuses") or []:
+                    ctx = str(st.get("context") or "").strip()
+                    if not ctx:
+                        continue
+                    name = ctx.split(":", 1)[-1].strip() if ctx.lower().startswith("ci/circleci:") else ctx
+                    if name in seen:
+                        continue
+                    state = str(st.get("state") or "").lower()
+                    url = str(st.get("target_url") or "")
+                    provider = provider_of(url)
+                    results.append(CiJobCheck(
+                        name=name, status="success" if state == "success" else ("running" if state == "pending" else "failed"),
+                        commit_sha=str(payload.get("sha") or ""), build_id=str(st.get("id") or ""),
+                        duration_seconds=0.0, branch=branch, provider=provider, details_url=url if provider else "",
+                    ))
+                    seen.add(name)
+                reads_ok += 1
+            except Exception:
+                pass
+        if reads_ok == 0:
+            raise RuntimeError("GitHub did not return the check results")
+        return results
 
     def get_commit_ci_checks(
         self,
@@ -1934,6 +2092,10 @@ class FakeGitGh:
         self.ci_flaky: dict[int, bool] = {}
         self.failed_ci_logs: dict[str, str] = {}
         self.worktrees: dict[str, Path] = {}
+        self.ci_poll_steps: dict[int, list[Callable[[], None]]] = {}
+        self.ci_checks_calls = 0
+        self.ci_status_calls = 0
+        self.ci_status_error: Exception | None = None
         self.checkpoints: list[dict[str, Any]] = []
         self.reverts: list[dict[str, Any]] = []
         self.releases: list[dict[str, Any]] = []
@@ -2077,7 +2239,17 @@ class FakeGitGh:
         pr_number: int,
         worktree_dir: Path,
         timeout_seconds: int = 3600,
+        on_poll: Callable[[], bool | None] | None = None,
     ) -> tuple[bool, str]:
+        if on_poll is not None:
+            # Scripted readings while the watch is live: each step changes what the provider reports, then
+            # the watcher's poll runs, exactly as the real watch does between readings.
+            steps = self.ci_poll_steps.get(pr_number) or [lambda: None]
+            for step in list(steps):
+                step()
+                if on_poll() is False:
+                    return False, "Stopped watching: the pull request head changed."
+            self.ci_poll_steps.pop(pr_number, None)
         if pr_number in self.ci_flaky and self.ci_flaky[pr_number]:
             # Flaky check: passes on re-run
             self.ci_flaky[pr_number] = False
@@ -2095,6 +2267,22 @@ class FakeGitGh:
         commit_sha: str,
         branch: str = "",
     ) -> list[CiJobCheck]:
+        self.ci_checks_calls += 1  # the authoritative, expensive read
+        return self._scripted_ci_checks(commit_sha, branch)
+
+    def get_commit_ci_status(
+        self,
+        repo: str,
+        commit_sha: str,
+        branch: str = "",
+    ) -> list[CiJobCheck]:
+        """The cheap per-poll reading: the same scripted jobs without artifacts, and its own call counter."""
+        self.ci_status_calls += 1
+        if self.ci_status_error is not None:
+            raise self.ci_status_error
+        return [replace(c, artifacts=[]) for c in self._scripted_ci_checks(commit_sha, branch)]
+
+    def _scripted_ci_checks(self, commit_sha: str, branch: str = "") -> list[CiJobCheck]:
         from nightshift.engine.pipeline_evidence import CiArtifact, CiJobCheck, DEFAULT_GATE_JOB_NAMES
 
         if commit_sha in self.commit_ci_checks:

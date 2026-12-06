@@ -34,6 +34,29 @@ DEFAULT_NIGHTSHIFT_REQUIRED_JOBS: tuple[str, ...] = (
     "desktop-package",
 )
 
+def resolve_required_ci_jobs(raw: Any) -> tuple[list[str], str]:
+    """Resolve a project's required CI jobs; the single resolution shared by the merge gate and the ledger.
+
+    Returns ``(jobs, source)``. ``source`` is "default" when nothing usable is configured (absent, blank or
+    unreadable: the built-in list applies), "project" for a configured non-empty list, and "empty" for an
+    explicitly configured empty list. An empty list is kept empty: the gate then fails closed with
+    ``no_required_jobs_configured`` instead of falling back to the defaults.
+    """
+    default = list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)
+    if raw is None or raw == "":
+        return default, "default"
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return default, "default"
+        if not isinstance(parsed, list):
+            return default, "default"
+    jobs = [str(j) for j in parsed]
+    return jobs, ("project" if jobs else "empty")
+
+
 ALLOWED_SCREENSHOT_RENDERERS: frozenset[str] = frozenset(
     {
         "playwright-mockbridge",

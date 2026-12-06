@@ -47,8 +47,8 @@ def test_store_migrations_create_full_schema_and_are_idempotent(tmp_path: Path) 
     with Store(db_file) as store:
         assert store.current_schema_version() == 0
         applied_first = store.migrate()
-        assert applied_first == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-        assert store.current_schema_version() == 14
+        assert applied_first == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        assert store.current_schema_version() == 15
         assert EXPECTED_TABLES.issubset(store.list_tables())
 
         # Re-running migrate must be a safe no-op.
@@ -145,7 +145,7 @@ def test_upgrade_existing_project_columns(tmp_path: Path) -> None:
             CREATE TABLE projects (id TEXT PRIMARY KEY, output_folder TEXT NOT NULL DEFAULT '');
             INSERT INTO projects VALUES ('old', 'saved');
         """)
-        assert store.migrate() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        assert store.migrate() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         row = store.connection.execute("SELECT * FROM projects").fetchone()
         assert row["output_dir"] == "saved"
         assert row["release_workflow"] == "Android build"
@@ -248,8 +248,8 @@ def test_migration_008_upgrades_v7_release_verifications_to_repo_tag_pk(tmp_path
 
         # Now run migrate() to apply migration 8
         applied = store.migrate()
-        assert applied == [8, 9, 10, 11, 12, 13, 14]
-        assert store.current_schema_version() == 14
+        assert applied == [8, 9, 10, 11, 12, 13, 14, 15]
+        assert store.current_schema_version() == 15
 
         # Existing row is preserved
         row_a = store.get_release_verification("owner/repo-a", "v1.0.0-preview.1")
@@ -290,7 +290,38 @@ def test_archive_reason_migration_preserves_old_requests(tmp_path: Path) -> None
         store.connection.execute("INSERT INTO lessons VALUES ('lesson', 'lesson', 'text', '{}', '{}', 'now', NULL)")
         store.connection.execute("INSERT INTO archive_requests VALUES ('request', 'lesson', 'requester', 'now', NULL, NULL)")
         store.connection.commit()
-        assert store.migrate() == [13, 14]
+        assert store.migrate() == [13, 14, 15]
         row = store.connection.execute("SELECT * FROM archive_requests WHERE id = 'request'").fetchone()
         assert row['lesson_id'] == 'lesson'
         assert row['reason'] == ''
+
+
+def test_schema_14_upgrades_to_15_without_touching_existing_evidence(tmp_path: Path) -> None:
+    from nightshift.store import MIGRATIONS
+    with Store(tmp_path / 'v14.db') as store:
+        store.connection.execute('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)')
+        for version, name, migrate in MIGRATIONS:
+            if version > 14:
+                break
+            migrate(store.connection)
+            store.connection.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (version, name, 'now'))
+        store.connection.execute(
+            "INSERT INTO projects (id,name,repo,local_path,created_at,updated_at) VALUES ('p','P','o/r','x','now','now')"
+        )
+        store.connection.execute("INSERT INTO plans (id,project_id,title,created_at,updated_at) VALUES ('plan','p','Plan','now','now')")
+        store.connection.execute("INSERT INTO phases (id,plan_id,title,branch) VALUES ('phase','plan','Phase','b')")
+        store.connection.commit()
+        store.create_task_with_contract(task_id="task", phase_id="phase", plan_id="plan", title="T", branch="b")
+        store.record_evidence(task_id="task", contract_sha256="c", commit_sha="a" * 40, kind="ci_check", source="circleci:j")
+        assert store.current_schema_version() == 14
+        assert "ci_observations" not in store.list_tables()
+
+        assert store.migrate() == [15]
+        assert store.current_schema_version() == 15
+        assert "ci_observations" in store.list_tables()
+        # Existing evidence is untouched and the new table starts empty and usable.
+        assert len(store.list_evidence_for_task("task")) == 1
+        assert store.list_ci_observations("task") == []
+        store.record_ci_observation(task_id="task", repo="o/r", head_sha="a" * 40, job="j", status="running")
+        assert [o["status"] for o in store.list_ci_observations("task")] == ["running"]
+        assert store.migrate() == []

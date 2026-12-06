@@ -723,6 +723,29 @@ def _migration_014_retire_and_dismiss(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
 
+def _migration_015_ci_observations(conn: sqlite3.Connection) -> None:
+    """Live CI observations: display-only, never read by the merge gate (that reads evidence_records).
+
+    One row per task, head commit and job; a blank job is the whole-watch state (unavailable, moved head).
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS ci_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        observed_sha TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL DEFAULT '',
+        job TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        details_url TEXT NOT NULL DEFAULT '',
+        build_id TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        observed_at TEXT NOT NULL,
+        UNIQUE (task_id, head_sha, job),
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    )""")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -738,6 +761,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (12, "012_lesson_archive_insert_guard", _migration_012_lesson_archive_insert_guard),
     (13, "013_archive_request_reason", _migration_013_archive_request_reason),
     (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
+    (15, "015_ci_observations", _migration_015_ci_observations),
 ]
 
 
@@ -2384,6 +2408,48 @@ class Store:
         rows = self._conn.execute(
             "SELECT * FROM evidence_records WHERE task_id = ? ORDER BY id ASC",
             (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_ci_observation(
+        self,
+        *,
+        task_id: str,
+        repo: str,
+        head_sha: str,
+        job: str = "",
+        status: str,
+        observed_sha: str = "",
+        provider: str = "",
+        details_url: str = "",
+        build_id: str = "",
+        note: str = "",
+    ) -> None:
+        """Keep the latest observation for this task, head commit and job. Never counts toward a merge gate."""
+        with self._conn:
+            if job:
+                # A real job reading supersedes an earlier whole-watch note (unavailable) for this head.
+                self._conn.execute(
+                    "DELETE FROM ci_observations WHERE task_id = ? AND head_sha = ? AND job = '' AND status = 'unavailable'",
+                    (task_id, head_sha),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO ci_observations (
+                    task_id, repo, head_sha, observed_sha, provider, job, status,
+                    details_url, build_id, note, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (task_id, head_sha, job) DO UPDATE SET
+                    repo = excluded.repo, observed_sha = excluded.observed_sha, provider = excluded.provider,
+                    status = excluded.status, details_url = excluded.details_url, build_id = excluded.build_id,
+                    note = excluded.note, observed_at = excluded.observed_at
+                """,
+                (task_id, repo, head_sha, observed_sha, provider, job, status, details_url, build_id, note, _utc_now()),
+            )
+
+    def list_ci_observations(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM ci_observations WHERE task_id = ? ORDER BY id ASC", (task_id,)
         ).fetchall()
         return [dict(r) for r in rows]
 

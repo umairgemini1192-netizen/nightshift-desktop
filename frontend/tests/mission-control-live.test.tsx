@@ -399,6 +399,14 @@ describe("Mission Control live dashboard", () => {
       evidence: [
         { id: 1, kind: "ci_check", source: "circleci:desktop-backend", commitSha: "d".repeat(40), durationSeconds: 1, verified: true, rejectionReason: "" },
       ],
+      // What the engine's CI watcher recorded for this exact repository and head while CI was failing.
+      ciObservations: [
+        {
+          repo: "owner/app", headSha: "d".repeat(40), observedSha: "d".repeat(40), provider: "circleci",
+          job: "desktop-frontend", status: "failed", detailsUrl: "https://app.circleci.com/pipelines/github/owner/app/9/workflows/w/jobs/5",
+          buildId: "5", note: "", observedAt: "2026-12-05T04:00:00Z",
+        },
+      ],
     });
     const overview: Partial<PipelineLedgerOverview> = {
       summary: {
@@ -462,6 +470,12 @@ describe("Mission Control live dashboard", () => {
     );
     expect(screen.getByTestId("ci-pre-merge")).toHaveAttribute("data-status", "unknown_requirements");
     expect(screen.getAllByTestId("ci-check-row")[0]).toHaveTextContent("desktop-backend");
+    // The watcher's reading of the failing job reaches the card, apart from the verified checks.
+    const liveRow = within(screen.getByTestId("ci-live")).getByTestId("ci-live-row");
+    expect(liveRow).toHaveAttribute("data-state", "failed");
+    expect(liveRow).toHaveTextContent("desktop-frontend");
+    expect(liveRow).toHaveTextContent("Reported failing");
+    expect(screen.getByTestId("ci-pre-merge")).toHaveAttribute("data-status", "unknown_requirements");
 
     const release = screen.getByTestId("latest-release");
     expect(within(release).getByText("v1.2.0")).toBeInTheDocument();

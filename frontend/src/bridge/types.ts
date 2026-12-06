@@ -436,8 +436,32 @@ export interface PipelineEvidenceArtifact {
 
 export interface PipelineCiRequirements {
   jobs: string[];
-  /** "project" explicit list, "default" the gate's built-in list, "unknown" could not be resolved. */
-  source: "project" | "default" | "unknown";
+  /**
+   * "project" a configured list, "default" the gate's built-in list, "empty" an explicitly empty list (the
+   * gate fails closed on it), "unknown" could not be resolved.
+   */
+  source: "project" | "default" | "empty" | "unknown";
+}
+
+/**
+ * A live reading of one CI job (or, with a blank job, the whole watch) for an exact repository and pull
+ * request head. Display only: it is kept apart from the verified evidence the merge gate reads.
+ */
+export interface PipelineCiObservation {
+  repo: string;
+  /** The head commit that was being watched. */
+  headSha: string;
+  /** The commit the provider's result belongs to; differs from headSha when the result is for another commit. */
+  observedSha: string;
+  provider: "circleci" | "github_actions" | "";
+  /** Blank for a whole-watch state. */
+  job: string;
+  /** The provider's job status, or "unavailable" or "head_changed" for a whole-watch state. */
+  status: string;
+  detailsUrl: string;
+  buildId: string;
+  note: string;
+  observedAt: string;
 }
 
 export interface PipelineAttemptItem {
@@ -482,6 +506,8 @@ export interface PipelineTaskItem {
   stageStartedAt?: string | null;
   evidence: PipelineEvidenceItem[];
   ciRequirements?: PipelineCiRequirements;
+  /** Live CI readings recorded while the engine watched this task's pull request. Not merge evidence. */
+  ciObservations?: PipelineCiObservation[];
   ciProvider?: "circleci" | "github_actions" | "unknown";
   tokensEstimate: number;
   ciMinutesEstimate: number;

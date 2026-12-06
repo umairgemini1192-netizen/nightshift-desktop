@@ -82,6 +82,55 @@ const STATES: { kind: string; check: Check }[] = [
     },
   },
   {
+    kind: "empty-requirements",
+    check: async (page) => {
+      await expect(page.getByTestId("ci-pre-merge")).toHaveAttribute("data-status", "none_configured");
+      await expect(page.locator('[data-step="ci"]')).not.toHaveAttribute("data-status", "done");
+      await expect(page.getByText("The merge check stops until some are set.")).toBeVisible();
+    },
+  },
+  {
+    kind: "live-failed",
+    check: async (page) => {
+      const live = page.getByTestId("ci-live");
+      await expect(live).toHaveAttribute("data-status", "current");
+      await expect(live.locator('[data-testid="ci-live-row"][data-state="failed"]')).toHaveCount(1);
+      await expect(live.locator('[data-testid="ci-live-row"][data-state="running"]')).toHaveCount(1);
+      await expect(live.locator('[data-testid="ci-live-row"][data-state="passed"]')).toHaveCount(1);
+      // A reading is information only: the verified checks still show nothing as passed.
+      await expect(page.locator('[data-testid="ci-check-row"][data-state="passed"]')).toHaveCount(0);
+      await expect(page.locator('[data-step="ci"]')).not.toHaveAttribute("data-status", "done");
+    },
+  },
+  {
+    kind: "live-unavailable",
+    check: async (page) => {
+      await expect(page.locator('[data-testid="ci-live-row"][data-state="unavailable"]')).toHaveCount(1);
+      await expect(page.getByText("Could not read CI results")).toBeVisible();
+    },
+  },
+  {
+    kind: "live-wrong-commit",
+    check: async (page) => {
+      await expect(page.locator('[data-testid="ci-live-row"][data-state="wrong_commit"]')).toHaveCount(1);
+      await expect(page.locator('[data-testid="ci-live-row"][data-state="passed"]')).toHaveCount(0);
+    },
+  },
+  {
+    kind: "live-new-head",
+    check: async (page) => {
+      await expect(page.getByTestId("ci-live")).toHaveAttribute("data-status", "older_head");
+      await expect(page.getByTestId("ci-live-row")).toHaveCount(0);
+    },
+  },
+  {
+    kind: "live-other-repo",
+    check: async (page) => {
+      await expect(page.getByTestId("ci-live")).toHaveAttribute("data-status", "other_repo");
+      await expect(page.getByTestId("ci-live-row")).toHaveCount(0);
+    },
+  },
+  {
     kind: "release-unverified",
     check: async (page) => {
       await expect(page.getByTestId("release-file-recorded")).toHaveCount(0);
