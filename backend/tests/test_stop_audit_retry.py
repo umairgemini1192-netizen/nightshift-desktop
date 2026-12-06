@@ -195,3 +195,32 @@ async def test_a_phase_retired_during_the_wait_is_not_retried(tmp_path: Path) ->
             await engine.execute_plan(project, [PhaseDefinition(id="pt", title="Retired phase", branch="feat/retired")])
         assert calls["n"] == 1, "a phase retired during the wait gets no further attempt"
         assert "phase.retrying" not in [e["kind"] for e in store.list_events(limit=-1)]
+
+
+@pytest.mark.asyncio
+async def test_pause_during_conflict_fix_never_checkpoints_markers(tmp_path: Path) -> None:
+    import asyncio
+
+    with Store(tmp_path / "pause.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/pause", number=41)
+        vcs.merge_conflict = True
+        engine = _engine(store, vcs, FakeRunner(name="agy"))
+        project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        phase = PhaseDefinition(id="pp", title="Pause phase", branch="feat/pause")
+
+        async def fixer_paused_midway(*args, **kwargs) -> None:
+            vcs.unresolved_merge = True  # the fixer started merging main, then Pause was pressed
+            engine._pause_requested = True
+            raise asyncio.CancelledError
+
+        engine._resolve_main_conflict = fixer_paused_midway  # type: ignore[method-assign]
+        store.create_project("p-stop-audit", "P", "o/r", str(tmp_path))
+        store.create_plan("plan_default", "p-stop-audit", "Run")
+        store.upsert_phase("pp", "plan_default", "Pause phase", "feat/pause")
+        engine._refresh_from_main.add("pp")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            row = await engine._execute_phase(project, phase, "plan_default", "main")
+        assert row["status"] == "PAUSED"
+        assert vcs.aborted_merges, "the unfinished merge is undone before the pause checkpoint"

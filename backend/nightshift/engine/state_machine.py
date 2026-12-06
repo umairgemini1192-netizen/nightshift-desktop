@@ -1258,6 +1258,12 @@ class EngineStateMachine:
                 raise
             reset_runner_stop(threading.get_ident())
             try:
+                # Pause can land mid conflict fix: undo an unfinished merge so no conflict markers are saved.
+                if self.vcs.has_unresolved_merge(wt_dir):
+                    self.vcs.abort_merge(wt_dir)
+            except Exception:
+                logger.exception("Could not undo an unfinished merge before the pause checkpoint for %s", phase.id)
+            try:
                 self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: checkpoint {phase.id} owner pause")
             except Exception:
                 logger.exception("Pause checkpoint failed for %s", phase.id)
