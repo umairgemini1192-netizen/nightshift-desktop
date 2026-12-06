@@ -387,6 +387,13 @@ export default function MissionControlPage() {
     const kind = item.action_kind;
     const actionLower = item.action.toLowerCase();
 
+    // "Check GitHub access, then resume": the fix is in place, so the button resumes the run
+    // (Start picks up the parked phase) instead of opening Runs & History, which has no resume.
+    if (kind === "resume_run") {
+      handleStartRun();
+      return;
+    }
+
     if (kind === "approve_task" || kind === "approve_combined_governance" || (item.task_id && item.head_sha && actionLower.includes("approve"))) {
       if (!item.task_id || !item.head_sha) {
         pushToast({

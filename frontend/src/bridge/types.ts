@@ -39,6 +39,7 @@ export type NeedAttentionActionKind =
   | "configure_smoke_test"
   | "open_settings"
   | "open_runs"
+  | "resume_run"
   | "fix_login";
 
 export interface NeedAttentionItem {
