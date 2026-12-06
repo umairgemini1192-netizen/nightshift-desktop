@@ -441,6 +441,8 @@ class CiPipelineManager:
         )
         if chosen and runner:
             return chosen, runner
+        # No runner loaded (for example after a restart that resumed an open PR): still name the blocker.
+        self.last_reviewer_block = self._reviewer_blockers("", excluded)
         return None, None
 
     def select_required_codex_reviewer(

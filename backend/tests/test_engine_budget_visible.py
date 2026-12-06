@@ -101,3 +101,20 @@ def test_token_budget_and_zero_percent_are_named_correctly(tmp_path: Path) -> No
         zero = '{"weekly_percent": 0}'
         assert quota.check_budget_cap("claude", zero) is False
         assert quota.daily_run_allowance("claude", zero)["allowed"] == 0, "0% allows no calls, even with no run cap"
+
+
+def test_blocker_is_named_with_no_runner_loaded(tmp_path: Path) -> None:
+    """After a restart that resumes an open PR, no runner is loaded; the card still names Claude's cap."""
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.scheduler import Scheduler
+    from nightshift.engine.vcs import FakeGitGh
+
+    with Store(tmp_path / "empty.db") as store:
+        store.migrate()
+        store.upsert_engine("claude", "claude", "sonnet", budget_json='{"weekly_percent": 20, "max_runs_today": 5}')
+        quota = QuotaLedger(store)
+        quota.record_usage("claude", "sonnet")
+        ci = CiPipelineManager(FakeGitGh(), store, Scheduler(store, quota), {})
+        name, runner = ci.select_reviewer("codex", contributing_providers={"openai", "google"}, risk_class="high_risk")
+        assert name is None and runner is None
+        assert "claude: claude used its daily limit (1 call, 1 used today)" in ci.last_reviewer_block
