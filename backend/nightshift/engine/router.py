@@ -26,6 +26,7 @@ from nightshift.engine.pipeline_contracts import provider_for_engine
 from nightshift.engine.pipeline_economics import (
     PipelineEconomics,
     is_free_only_engine,
+    is_subscription_reviewer,
     min_threshold_for_risk,
 )
 from nightshift.engine.pipeline_review import STRONG_TIERS, tier_for_engine
@@ -289,9 +290,14 @@ class RouterDecision:
 BRANCH_WRITING_ROLES = frozenset({"coder", "fixer", "review_fixer"})
 
 
-def required_review_providers(task: dict[str, Any] | None) -> set[str]:
-    """Providers a task must keep free for its required independent review."""
-    if task and int(task.get("require_codex_review") or 0):
+def required_review_providers(task: dict[str, Any] | None, phase: dict[str, Any] | None = None) -> set[str]:
+    """Providers a task should keep free for its preferred independent review.
+
+    The phase's current setting wins: Plan Builder updates the phase, and an existing task keeps the
+    flag it was created with.
+    """
+    source = phase if phase is not None and "require_codex_review" in phase else task
+    if source and int(source.get("require_codex_review") or 0):
         return {"openai"}
     return set()
 
@@ -816,7 +822,8 @@ class Router:
                 continue
 
             # Free-only mode (strict; NEVER relax)
-            if free_only and not is_free_only_engine(eng_id, runner=runner, cost_tier=tier):
+            subscription_reviewer = is_subscription_reviewer(norm_role, runner)
+            if free_only and not subscription_reviewer and not is_free_only_engine(eng_id, runner=runner, cost_tier=tier):
                 excluded_reasons[eng_id] = "blocked by free_only_mode (paid API engine)"
                 continue
 

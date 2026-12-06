@@ -793,14 +793,14 @@ class EngineStateMachine:
         if existing is not None and existing.get("plan_id") == plan_id and existing.get("phase_id") == phase.id:
             contract = self.store.get_task_contract(str(existing["contract_id"]))
             if contract is not None:
-                return existing, contract
+                return self._sync_review_requirement(existing, phase), contract
         task_id = f"task-{phase.id}"
         if self.store.get_task(task_id) is not None:
             existing = self.store.get_task(task_id)
             assert existing is not None
             contract = self.store.get_task_contract(str(existing["contract_id"]))
             if contract is not None:
-                return existing, contract
+                return self._sync_review_requirement(existing, phase), contract
         return self.store.create_task_with_contract(
             task_id=task_id,
             phase_id=phase.id,
@@ -813,6 +813,17 @@ class EngineStateMachine:
             owner_approval_required=phase.owner_approval_required,
             require_codex_review=bool(phase.require_codex_review),
         )
+
+    def _sync_review_requirement(self, task: dict[str, Any], phase: PhaseDefinition) -> dict[str, Any]:
+        """Carry the phase's current Codex-review setting (Plan Builder) onto an existing task.
+
+        Routing, the conflict check, CI review and the merge gate then all read the same value.
+        """
+        wanted = 1 if phase.require_codex_review else 0
+        if int(task.get("require_codex_review") or 0) == wanted:
+            return task
+        self.store.update_task_fields(str(task["id"]), require_codex_review=wanted)
+        return self.store.get_task(str(task["id"])) or task
 
     def _required_reviewer_conflict(self, task_id: str) -> str:
         """Plain-English reason when the task's required reviewer already contributed to it, else ""."""
@@ -828,8 +839,8 @@ class EngineStateMachine:
         if not clash:
             return ""
         return (
-            "This phase needs an independent Codex review, but Codex (openai) already wrote part of this branch, "
-            f"so it cannot review it. Contributors recorded: {', '.join(sorted(contributed))}."
+            "Codex (openai) already wrote part of this branch, so it cannot review it; another AI that did not "
+            f"write it will review instead. Contributors recorded: {', '.join(sorted(contributed))}."
         )
 
     def _safe_task_transition(
@@ -1467,16 +1478,11 @@ class EngineStateMachine:
         if guard_failure:
             return guard_failure
 
-        # A required independent reviewer that already wrote to the branch can never review it. Stop
-        # here, before CI fix rounds are spent, and keep the recorded contributors as they are (issue #96).
+        # The preferred reviewer already wrote to this branch: say so, keep the recorded contributors,
+        # and carry on; another independent AI reviews instead (owner rule, 6 Dec 2026; issue #96).
         conflict = self._required_reviewer_conflict(task_id)
         if conflict:
             self.events.emit(Event(kind="routing.conflict", plain_text=conflict, phase_id=phase.id, level="warn"))
-            self._park_phase(
-                project.id, phase, reason=conflict,
-                next_step="Redo this phase on a new branch, or turn off the Codex review for it",
-            )
-            return {"phase_id": phase.id, "title": phase.title, "runner": active_runner_name, "status": "PARKED", "detail": conflict}
 
         # Step 3: CI Watch and Self-Healing Fix Loop
         self.store.update_phase(phase.id, status="watching_ci")

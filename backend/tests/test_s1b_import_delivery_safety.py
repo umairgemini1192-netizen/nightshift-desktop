@@ -353,7 +353,7 @@ def test_import_seeds_priority_list_and_marks_unavailable_engines(tmp_path: Path
 # 6. Owner merge rule: require_codex_review (default ON) blocks even cosmetic
 # ---------------------------------------------------------------------------
 
-def test_require_codex_review_blocks_cosmetic_when_not_codex_or_missing(tmp_path: Path) -> None:
+def test_require_codex_review_needs_an_independent_review_codex_preferred(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     _, task, contract = _seed_project_and_task(
         store, tmp_path, risk_class="docs_format", require_codex_review=1
@@ -376,7 +376,26 @@ def test_require_codex_review_blocks_cosmetic_when_not_codex_or_missing(tmp_path
     )
     gate = MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True)
 
-    # Gemini review is NOT enough when require_codex_review=True
+    # Owner rule (6 Dec 2026): Codex is preferred, but any independent reviewer counts. No review never does.
+    auth_none = gate.authorize_merge(
+        task=task,
+        contract=contract,
+        head_sha=head_sha,
+        expected_base_sha="base0",
+        current_base_sha="base0",
+        diff_entries=[],
+        diff_content="",
+        evidence_records=store.list_evidence_records(task["id"], commit_sha=head_sha),
+        required_ci_jobs=["desktop-backend"],
+        require_screenshot_evidence=False,
+        require_review_evidence=False,
+        reviewer_provider=None,
+        reviewer_engine=None,
+        reviewer_tier="standard",
+    )
+    assert auth_none.allowed is False
+    assert auth_none.block_reason == "codex_review_required"
+
     auth_gem = gate.authorize_merge(
         task=task,
         contract=contract,
@@ -393,8 +412,7 @@ def test_require_codex_review_blocks_cosmetic_when_not_codex_or_missing(tmp_path
         reviewer_engine="gemini",
         reviewer_tier="standard",
     )
-    assert auth_gem.allowed is False
-    assert auth_gem.block_reason == "codex_review_required"
+    assert auth_gem.allowed is True
 
     # Codex review with 0 P1 on exact head -> allowed
     auth_codex = gate.authorize_merge(

@@ -592,20 +592,31 @@ class CiPipelineManager:
                                 task_id=task_id_val,
                             )
                             if codex_runner is None or codex_name is None:
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail=(
-                                        "Owner merge rule requires an independent Codex review on this exact head; "
-                                        f"{codex_why}."
-                                    ),
-                                    last_engine=active_engine,
-                                    checked_sha=checked_sha,
-                                    expected_base_sha=expected_base_sha,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="codex_review_required",
+                                # Owner rule (6 Dec 2026): Codex is preferred; when it cannot review
+                                # (it wrote code, or it is unavailable), another independent AI reviews.
+                                fb_name, fb_runner = self.select_reviewer(
+                                    active_engine,
+                                    contributing_providers=all_contributing_providers,
+                                    risk_class=effective_risk_class,
+                                    task_id=task_id_val,
                                 )
+                                if fb_runner is None or fb_name is None:
+                                    return CiWatchResult(
+                                        passed=False,
+                                        rounds_used=round_num,
+                                        detail=(
+                                            "No independent reviewer is available for this exact head: "
+                                            f"{codex_why}, and no other provider that did not write this branch can review it."
+                                        ),
+                                        last_engine=active_engine,
+                                        checked_sha=checked_sha,
+                                        expected_base_sha=expected_base_sha,
+                                        contributing_engines=list(contributing_engines),
+                                        effective_risk_class=effective_risk_class,
+                                        block_reason="codex_review_required",
+                                    )
+                                logger.info("Codex cannot review (%s); %s reviews instead", codex_why, fb_name)
+                                codex_name, codex_runner = fb_name, fb_runner
                             rev_engine_name, reviewer = codex_name, codex_runner
                         else:
                             rev_engine_name, reviewer = self.select_reviewer(

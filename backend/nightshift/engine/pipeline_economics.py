@@ -85,6 +85,15 @@ def min_threshold_for_risk(risk_class: str) -> float:
     return RISK_RELIABILITY_THRESHOLDS.get(str(risk_class or "").strip().lower(), 0.85)
 
 
+def is_subscription_reviewer(role: str, runner: str) -> bool:
+    """Claude Code reviewing: it runs on the owner's subscription, with no per-call API spend.
+
+    Free-only mode still lets it review, so an independent reviewer exists when Codex wrote the code
+    (owner rule, 6 Dec 2026). It is not allowed to code or fix under free-only mode.
+    """
+    return (role or "").strip().lower() == "reviewer" and (runner or "").strip().lower() == "claude"
+
+
 def is_free_only_engine(engine_id: str, runner: str = "", cost_tier: str = "") -> bool:
     """Return True if the engine incurs zero paid API spend (allowed under ``free_only_mode``)."""
     tier = (cost_tier or tier_for_engine(engine_id)).strip().lower()
@@ -593,7 +602,9 @@ class PipelineEconomics:
         """Check all three nested hard budget caps (task, night, month) before launching an AI process."""
         free_only = self.is_free_only_mode()
         caps = self.get_budget_caps()
-        is_free_engine = bool(engine_id) and is_free_only_engine(engine_id, runner=runner, cost_tier=cost_tier)
+        is_free_engine = bool(engine_id) and (
+            is_free_only_engine(engine_id, runner=runner, cost_tier=cost_tier) or is_subscription_reviewer(role, runner)
+        )
         effective_projected_paid_usd = 0.0 if is_free_engine else max(0.0, float(projected_usd_est))
 
         if free_only and engine_id and not is_free_engine:

@@ -93,14 +93,39 @@ def test_scheduler_reserves_codex_for_coders_and_fixers_when_review_is_required(
                 enforce_pipeline_safeguards=True,
             )
             assert choice is not None and not choice.engine.startswith("codex"), role
-            # Quota failover away from Antigravity cannot land on Codex either.
+            # When Antigravity is out (quota failover), Codex steps in rather than stopping the work,
+            # and the reason says another independent AI will review.
             failover = sched.select_engine(
                 "p1", kind, current_engine="agy", exclude_engines={"agy", AGY}, task_id="t1", role=role,
                 allowed_engines={"codex", AGY}, enforce_pipeline_safeguards=True,
             )
-            assert failover is None, role
-            assert sched.last_route_decision is not None
-            assert "reserved for the required independent review" in sched.last_route_decision.excluded_reasons["codex"]
+            assert failover is not None and failover.engine.startswith("codex"), role
+            assert "another independent AI will review" in failover.reason
+
+
+def test_owner_pin_to_codex_is_honoured_even_when_codex_review_is_preferred(tmp_path: Path) -> None:
+    with _store(tmp_path) as store:
+        sched = _scheduler(store)
+        store.upsert_phase_assignment("p1", override_engine="codex")
+        choice = sched.select_engine(
+            "p1", "implement", task_id="t1", role="coder", allowed_engines={"codex", AGY},
+            enforce_pipeline_safeguards=True,
+        )
+        assert choice is not None and choice.engine == "codex"
+
+
+def test_claude_code_may_review_under_free_only_mode_but_not_code(tmp_path: Path) -> None:
+    with _store(tmp_path) as store:
+        router = _router(store)
+        review = router.route_pipeline_task(
+            role="reviewer", risk_class="business_logic", contributing_providers={"openai", "google"},
+            free_only_mode=True,
+        )
+        assert not review.blocked and review.chosen_id == "claude"
+        code = router.route_pipeline_task(
+            role="coder", risk_class="business_logic", owner_override="claude", free_only_mode=True,
+        )
+        assert code.blocked and "free_only_mode" in code.reason
 
 
 def test_scheduler_allows_codex_to_code_when_no_codex_review_is_required(tmp_path: Path) -> None:
@@ -111,3 +136,12 @@ def test_scheduler_allows_codex_to_code_when_no_codex_review_is_required(tmp_pat
             enforce_pipeline_safeguards=True,
         )
         assert choice is not None and choice.engine == "codex"
+
+
+def test_phase_setting_wins_over_the_task_flag(tmp_path: Path) -> None:
+    """Turning the Codex review off in Plan Builder (phase) takes effect for an existing task."""
+    with _store(tmp_path) as store:
+        task = store.get_task("t1")
+        assert required_review_providers(task, {"require_codex_review": 0}) == set()
+        assert required_review_providers({"require_codex_review": 0}, {"require_codex_review": 1}) == {"openai"}
+        assert required_review_providers(task, {}) == {"openai"}
