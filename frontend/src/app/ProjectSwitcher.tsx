@@ -80,7 +80,7 @@ export function ProjectSwitcher({ projects, activeProjectId, onSelect }: Project
         <ul
           role="listbox"
           aria-label="Projects"
-          className="absolute left-0 top-full z-40 mt-1 flex min-w-full flex-col gap-1 rounded-md border border-border-strong bg-surface-raised p-1"
+          className="absolute left-0 top-full z-40 mt-1 flex max-h-96 min-w-full flex-col gap-1 overflow-y-auto rounded-md border border-border-strong bg-surface-raised p-1"
         >
           {projects.map((project) => {
             const selected = project.id === activeProjectId;

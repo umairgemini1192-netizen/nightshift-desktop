@@ -26,6 +26,17 @@ describe("ProjectSwitcher", () => {
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
+  it("caps the list height and scrolls so every project stays reachable", async () => {
+    const user = userEvent.setup();
+    const many = Array.from({ length: 20 }, (_, i) => ({ id: `me/repo-${i}`, name: `me/repo-${i}`, repo: `me/repo-${i}` }));
+    render(<ProjectSwitcher projects={many} activeProjectId="me/repo-0" onSelect={vi.fn()} />);
+    await user.click(screen.getByTestId("project-switcher"));
+    const list = screen.getByRole("listbox");
+    expect(list.className).toContain("max-h-96");
+    expect(list.className).toContain("overflow-y-auto");
+    expect(screen.getAllByRole("option")).toHaveLength(20);
+  });
+
   it("closes on outside click or Escape without changing project", async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();
