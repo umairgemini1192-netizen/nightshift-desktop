@@ -143,6 +143,9 @@ def compute_entry_paid_api_cost_usd_est(entry: dict[str, Any], store: Store | No
     cost_tier = str(eng_row.get("cost_tier") or "") if eng_row else ""
     if is_free_only_engine(engine_id, runner=runner, cost_tier=cost_tier):
         return 0.0
+    # Claude Code reviews run on the subscription: no paid API spend (the economic estimate stays separate).
+    if is_subscription_reviewer(role, runner or engine_id):
+        return 0.0
     return round(max(0.0, float(entry.get("est_token_cost_usd") or 0.0)), 6)
 
 

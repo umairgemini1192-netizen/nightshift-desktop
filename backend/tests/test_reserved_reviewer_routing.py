@@ -145,3 +145,13 @@ def test_phase_setting_wins_over_the_task_flag(tmp_path: Path) -> None:
         assert required_review_providers(task, {"require_codex_review": 0}) == set()
         assert required_review_providers({"require_codex_review": 0}, {"require_codex_review": 1}) == {"openai"}
         assert required_review_providers(task, {}) == {"openai"}
+
+
+def test_claude_code_review_counts_no_paid_spend(tmp_path: Path) -> None:
+    from nightshift.engine.pipeline_economics import compute_entry_paid_api_cost_usd_est
+
+    with _store(tmp_path) as store:
+        review = {"role": "reviewer", "engine_id": "claude", "est_token_cost_usd": 0.23}
+        assert compute_entry_paid_api_cost_usd_est(review, store) == 0.0
+        code = {"role": "coder", "engine_id": "claude", "est_token_cost_usd": 0.23}
+        assert compute_entry_paid_api_cost_usd_est(code, store) == 0.23
