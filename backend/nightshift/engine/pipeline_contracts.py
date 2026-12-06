@@ -817,17 +817,20 @@ class MergeGate:
             else bool(task.get("require_codex_review", contract.get("require_codex_review", False)))
         )
         if effective_require_codex:
-            if not norm_reviewer or norm_reviewer != "openai":
+            # Owner rule (6 Dec 2026): an independent review is required, Codex preferred. Another
+            # provider that did not write the branch may review when Codex cannot. Self-review never counts.
+            if not norm_reviewer:
                 return MergeAuthorization(
                     False,
-                    "Owner merge rule requires an independent Codex (OpenAI) review with zero P1 on this exact head.",
+                    "Owner merge rule requires an independent review (Codex preferred) with zero P1 on this exact head.",
                     block_reason="codex_review_required",
                     effective_risk_class=effective_risk,
                 )
             if norm_reviewer in contributing:
                 return MergeAuthorization(
                     False,
-                    f"Codex (openai) is in contributing_providers {sorted(contributing)}; independent Codex review required.",
+                    f"Reviewer provider '{norm_reviewer}' is in contributing_providers {sorted(contributing)}; "
+                    "an independent review is required.",
                     block_reason="codex_review_required",
                     effective_risk_class=effective_risk,
                 )

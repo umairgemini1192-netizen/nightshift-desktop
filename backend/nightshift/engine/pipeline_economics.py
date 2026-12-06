@@ -85,6 +85,15 @@ def min_threshold_for_risk(risk_class: str) -> float:
     return RISK_RELIABILITY_THRESHOLDS.get(str(risk_class or "").strip().lower(), 0.85)
 
 
+def is_subscription_reviewer(role: str, runner: str) -> bool:
+    """Claude Code reviewing: it runs on the owner's subscription, with no per-call API spend.
+
+    Free-only mode still lets it review, so an independent reviewer exists when Codex wrote the code
+    (owner rule, 6 Dec 2026). It is not allowed to code or fix under free-only mode.
+    """
+    return (role or "").strip().lower() == "reviewer" and (runner or "").strip().lower() == "claude"
+
+
 def is_free_only_engine(engine_id: str, runner: str = "", cost_tier: str = "") -> bool:
     """Return True if the engine incurs zero paid API spend (allowed under ``free_only_mode``)."""
     tier = (cost_tier or tier_for_engine(engine_id)).strip().lower()
@@ -133,6 +142,9 @@ def compute_entry_paid_api_cost_usd_est(entry: dict[str, Any], store: Store | No
     runner = str(eng_row.get("runner") or "") if eng_row else ""
     cost_tier = str(eng_row.get("cost_tier") or "") if eng_row else ""
     if is_free_only_engine(engine_id, runner=runner, cost_tier=cost_tier):
+        return 0.0
+    # Claude Code reviews run on the subscription: no paid API spend (the economic estimate stays separate).
+    if is_subscription_reviewer(role, runner or engine_id):
         return 0.0
     return round(max(0.0, float(entry.get("est_token_cost_usd") or 0.0)), 6)
 
@@ -593,7 +605,9 @@ class PipelineEconomics:
         """Check all three nested hard budget caps (task, night, month) before launching an AI process."""
         free_only = self.is_free_only_mode()
         caps = self.get_budget_caps()
-        is_free_engine = bool(engine_id) and is_free_only_engine(engine_id, runner=runner, cost_tier=cost_tier)
+        is_free_engine = bool(engine_id) and (
+            is_free_only_engine(engine_id, runner=runner, cost_tier=cost_tier) or is_subscription_reviewer(role, runner)
+        )
         effective_projected_paid_usd = 0.0 if is_free_engine else max(0.0, float(projected_usd_est))
 
         if free_only and engine_id and not is_free_engine:

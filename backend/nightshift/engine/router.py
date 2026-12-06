@@ -26,6 +26,7 @@ from nightshift.engine.pipeline_contracts import provider_for_engine
 from nightshift.engine.pipeline_economics import (
     PipelineEconomics,
     is_free_only_engine,
+    is_subscription_reviewer,
     min_threshold_for_risk,
 )
 from nightshift.engine.pipeline_review import STRONG_TIERS, tier_for_engine
@@ -283,6 +284,22 @@ class RouterDecision:
     is_fallback: bool = False
     is_switchback: bool = False
     exhausted: bool = False
+
+
+# Roles whose work lands on the branch and so makes their provider a contributor.
+BRANCH_WRITING_ROLES = frozenset({"coder", "fixer", "review_fixer"})
+
+
+def required_review_providers(task: dict[str, Any] | None, phase: dict[str, Any] | None = None) -> set[str]:
+    """Providers a task should keep free for its preferred independent review.
+
+    The phase's current setting wins: Plan Builder updates the phase, and an existing task keeps the
+    flag it was created with.
+    """
+    source = phase if phase is not None and "require_codex_review" in phase else task
+    if source and int(source.get("require_codex_review") or 0):
+        return {"openai"}
+    return set()
 
 
 @dataclass(frozen=True)
@@ -737,8 +754,13 @@ class Router:
         allowed_engines: set[str] | None = None,
         exclude_engines: set[str] | None = None,
         step_id: int | None = None,
+        reserved_providers: set[str] | None = None,
     ) -> PipelineRouteDecision:
         """Risk-based, safeguard-first, deadlock-free router (AGENT_PIPELINE §6.2).
+
+        ``reserved_providers`` are held back for a required independent review (for example
+        ``{"openai"}`` when the task needs a Codex review). Roles that write to the branch never
+        get them, so the required review stays possible.
 
         Hard eligibility checks ALWAYS run before owner overrides so an override can
         never bypass provider independence, high_risk/governance strong-model rules,
@@ -747,6 +769,11 @@ class Router:
         norm_role = (role or "coder").strip().lower()
         norm_risk = (risk_class or "business_logic").strip().lower()
         contrib_set = {str(p).strip().lower() for p in (contributing_providers or []) if str(p).strip()}
+        reserved_set = (
+            {str(p).strip().lower() for p in (reserved_providers or []) if str(p).strip()}
+            if norm_role in BRANCH_WRITING_ROLES
+            else set()
+        )
         free_only = self.economics.is_free_only_mode() if free_only_mode is None else bool(free_only_mode)
         thresh = min_threshold_for_risk(norm_risk)
 
@@ -795,7 +822,8 @@ class Router:
                 continue
 
             # Free-only mode (strict; NEVER relax)
-            if free_only and not is_free_only_engine(eng_id, runner=runner, cost_tier=tier):
+            subscription_reviewer = is_subscription_reviewer(norm_role, runner)
+            if free_only and not subscription_reviewer and not is_free_only_engine(eng_id, runner=runner, cost_tier=tier):
                 excluded_reasons[eng_id] = "blocked by free_only_mode (paid API engine)"
                 continue
 
@@ -809,6 +837,14 @@ class Router:
             )
             if not bcheck.allowed:
                 excluded_reasons[eng_id] = f"hard budget exceeded ({bcheck.scope}): {bcheck.reason}"
+                continue
+
+            # Reserved for the required independent review (strict; checked before owner overrides)
+            if provider in reserved_set:
+                excluded_reasons[eng_id] = (
+                    f"provider '{provider}' is reserved for the required independent review, "
+                    f"so it cannot act as {norm_role}"
+                )
                 continue
 
             # Provider independence for reviewers (strict; NEVER relax)

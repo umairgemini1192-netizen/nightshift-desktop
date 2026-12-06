@@ -1259,3 +1259,62 @@ async def test_resuming_parked_open_pr_moves_blocked_task_back_to_verifying(tmp_
         moves = [(t["from_status"], t["to_status"]) for t in store.list_task_transitions("task-p1")]
         assert ("BLOCKED", "VERIFYING") in moves
         assert moves.index(("BLOCKED", "VERIFYING")) > moves.index(("VERIFYING", "BLOCKED"))
+
+
+@pytest.mark.asyncio
+async def test_open_pr_already_written_by_codex_continues_with_another_reviewer(tmp_path: Path) -> None:
+    """Issue #96 + owner rule (6 Dec 2026): an existing PR Codex wrote is not parked; another AI reviews it."""
+    with Store(tmp_path / "codex_conflict.db") as store:
+        store.migrate()
+        quota = QuotaLedger(store)
+        vcs = FakeGitGh()
+        store.create_project("p", "P", "o/r", str(tmp_path))
+        store.create_plan("plan_default", "p", "Plan")
+        store.upsert_phase("p1", "plan_default", "P1", "feat/codex-wrote", status="watching_ci", pr_number=140)
+        store.create_task_with_contract(
+            task_id="task-p1", phase_id="p1", plan_id="plan_default", title="P1", branch="feat/codex-wrote",
+        )
+        store.update_task_fields("task-p1", require_codex_review=1)
+        store.record_task_contributing_provider("task-p1", "openai")
+        store.record_task_contributing_provider("task-p1", "google")
+        vcs.add_pr("feat/codex-wrote", number=140, head_sha="sha_140")
+        vcs.ci_results[140] = [False, False, True]
+
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store, EventBus(store), quota, vcs=vcs, runners={}, login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=False),
+        )
+        project = ProjectConfig(id="p", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(
+                project, [PhaseDefinition(id="p1", title="P1", branch="feat/codex-wrote", release_after_merge=False, require_codex_review=True)],
+            )
+
+        conflicts = [e for e in store.list_events(limit=-1) if e["kind"] == "routing.conflict"]
+        assert conflicts and "another AI that did not write it will review instead" in conflicts[0]["plain_text"]
+        # It went on to CI instead of stopping on the conflict, and the provenance is kept.
+        assert "already wrote part of this branch" not in str(rows[0].get("detail") or "")
+        assert vcs.ci_results[140] != [False, False, True]
+        assert {"google", "openai"} <= set(json.loads(store.get_task("task-p1")["contributing_providers_json"]))
+
+
+def test_existing_task_takes_the_phase_codex_review_setting(tmp_path: Path) -> None:
+    """Turning the Codex review off in Plan Builder reaches a task that already exists (issue #96, Codex P2)."""
+    with Store(tmp_path / "sync_flag.db") as store:
+        store.migrate()
+        quota = QuotaLedger(store)
+        store.create_project("p", "P", "o/r", str(tmp_path))
+        store.create_plan("plan_default", "p", "Plan")
+        store.upsert_phase("p1", "plan_default", "P1", "feat/sync")
+        store.create_task_with_contract(task_id="task-p1", phase_id="p1", plan_id="plan_default", title="P1", branch="feat/sync")
+        store.update_task_fields("task-p1", require_codex_review=1)
+        engine = EngineStateMachine(store, EventBus(store), quota, vcs=FakeGitGh(), runners={})
+        project = ProjectConfig(id="p", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        off = PhaseDefinition(id="p1", title="P1", branch="feat/sync", require_codex_review=False)
+        task, _ = engine._ensure_pipeline_task(project, off, "plan_default")
+        assert int(task["require_codex_review"]) == 0
+        assert int(store.get_task("task-p1")["require_codex_review"]) == 0
+        on = PhaseDefinition(id="p1", title="P1", branch="feat/sync", require_codex_review=True)
+        task, _ = engine._ensure_pipeline_task(project, on, "plan_default")
+        assert int(task["require_codex_review"]) == 1
