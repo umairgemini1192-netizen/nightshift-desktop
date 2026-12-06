@@ -8,10 +8,15 @@ export function dailyLimitText(eng: EngineItem, weeklyPercent: number): string {
   const maxRuns = eng.budget?.max_runs_today;
   const used = eng.runsUsedToday ?? 0;
   const usedText = `${used} used today`;
+  const runnerCap = eng.runnerCapAllowedToday;
+  const plural = (n: number) => (n === 1 ? "call" : "calls");
+  const runnerCapText = (n: number) => `Allows ${n} ${plural(n)} a day (set by the ${eng.runner} runner-wide limit). ${usedText}.`;
   if (maxRuns === undefined || maxRuns === null) {
-    return `No daily call limit. ${usedText}.`;
+    return runnerCap !== undefined && runnerCap !== null ? runnerCapText(runnerCap) : `No daily call limit. ${usedText}.`;
   }
   const allowed = weeklyPercent > 0 ? Math.ceil((maxRuns * weeklyPercent) / 100 - 1e-9) : 0;
-  const calls = allowed === 1 ? "call" : "calls";
-  return `Allows ${allowed} ${calls} a day (${maxRuns} runs x ${weeklyPercent}%). ${usedText}.`;
+  if (runnerCap !== undefined && runnerCap !== null && runnerCap < allowed) {
+    return runnerCapText(runnerCap);
+  }
+  return `Allows ${allowed} ${plural(allowed)} a day (${maxRuns} runs x ${weeklyPercent}%). ${usedText}.`;
 }

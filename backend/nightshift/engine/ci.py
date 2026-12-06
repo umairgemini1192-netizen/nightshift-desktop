@@ -227,6 +227,29 @@ class CiPipelineManager:
                 self.runners[engine] = runner
         return runner
 
+    def _reviewer_blockers(self, route_reason: str, excluded_providers: set[str]) -> str:
+        """Why no independent reviewer was found, naming blockers the owner can act on.
+
+        Engines that are unavailable (a budget, a login, a cooldown) are never loaded as runners, so the route
+        only says "not in allowed ladder" for them. Their own availability reasons are collected here too.
+        """
+        found = [r for r in _actionable_route_reasons(route_reason).split("; ") if r]
+        router = self.scheduler.router
+        for eng in self.store.list_engines():
+            eng_id = str(eng.get("id") or "")
+            if not eng_id or not int(eng.get("enabled") or 0):
+                continue
+            if provider_for_engine(eng_id) in excluded_providers:
+                continue
+            try:
+                ok, why = router.check_availability(eng) if router is not None else (True, "")
+            except Exception:
+                continue
+            entry = f"{eng_id}: {why}"
+            if not ok and why and not any(r in why for r in _ROUTINE_ROUTE_REJECTIONS) and entry not in found:
+                found.append(entry)
+        return "; ".join(found)
+
     def _load_reviewer_candidates(self, excluded_providers: set[str]) -> None:
         """Load runners for usable independent engines this run never started.
 
@@ -391,7 +414,7 @@ class CiPipelineManager:
                 allowed_engines=set(self.runners.keys()),
             )
             if route.blocked or not route.chosen_id:
-                self.last_reviewer_block = _actionable_route_reasons(route.reason)
+                self.last_reviewer_block = self._reviewer_blockers(route.reason, excluded)
                 return None, None
             runner = (
                 self.runners.get(route.chosen_id)

@@ -29,6 +29,14 @@ describe("dailyLimitText", () => {
     expect(dailyLimitText(engine({ max_runs_today: 5 }), 30)).toBe("Allows 2 calls a day (5 runs x 30%). 0 used today.");
   });
 
+  it("shows a stricter runner-wide cap, which the router also enforces", () => {
+    const eng = { ...engine({ max_runs_today: 5 }, 1), runnerCapAllowedToday: 1 };
+    expect(dailyLimitText(eng, 100)).toBe("Allows 1 call a day (set by the claude runner-wide limit). 1 used today.");
+    expect(dailyLimitText({ ...eng, runnerCapAllowedToday: 9 }, 100)).toBe(
+      "Allows 5 calls a day (5 runs x 100%). 1 used today.",
+    );
+  });
+
   it("says when there is no daily cap", () => {
     expect(dailyLimitText(engine({ weekly_percent: 100 }, 3), 100)).toBe("No daily call limit. 3 used today.");
   });

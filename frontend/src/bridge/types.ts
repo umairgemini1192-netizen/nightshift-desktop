@@ -256,6 +256,8 @@ export interface EngineItem {
   runsAllowedToday?: number | null;
   /** Calls this engine's runner has made today. */
   runsUsedToday?: number;
+  /** A stricter cap from the runner-wide (model-less) row, which the router also enforces; null when none. */
+  runnerCapAllowedToday?: number | null;
 }
 
 export interface RouterDecision {
