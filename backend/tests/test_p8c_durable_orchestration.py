@@ -1259,3 +1259,45 @@ async def test_resuming_parked_open_pr_moves_blocked_task_back_to_verifying(tmp_
         moves = [(t["from_status"], t["to_status"]) for t in store.list_task_transitions("task-p1")]
         assert ("BLOCKED", "VERIFYING") in moves
         assert moves.index(("BLOCKED", "VERIFYING")) > moves.index(("VERIFYING", "BLOCKED"))
+
+
+@pytest.mark.asyncio
+async def test_open_pr_already_written_by_codex_parks_before_ci_when_codex_review_is_required(tmp_path: Path) -> None:
+    """Issue #96: an existing PR with OpenAI contributions stops before CI fix rounds, keeping its provenance."""
+    with Store(tmp_path / "codex_conflict.db") as store:
+        store.migrate()
+        quota = QuotaLedger(store)
+        vcs = FakeGitGh()
+        store.create_project("p", "P", "o/r", str(tmp_path))
+        store.create_plan("plan_default", "p", "Plan")
+        store.upsert_phase("p1", "plan_default", "P1", "feat/codex-wrote", status="watching_ci", pr_number=140)
+        store.create_task_with_contract(
+            task_id="task-p1", phase_id="p1", plan_id="plan_default", title="P1", branch="feat/codex-wrote",
+        )
+        store.update_task_fields("task-p1", require_codex_review=1)
+        store.record_task_contributing_provider("task-p1", "openai")
+        store.record_task_contributing_provider("task-p1", "google")
+        vcs.add_pr("feat/codex-wrote", number=140, head_sha="sha_140")
+        vcs.ci_results[140] = [False, False, True]
+
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store, EventBus(store), quota, vcs=vcs, runners={}, login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=False),
+        )
+        project = ProjectConfig(id="p", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(
+                project, [PhaseDefinition(id="p1", title="P1", branch="feat/codex-wrote", release_after_merge=False)],
+            )
+
+        assert rows[0]["status"] == "PARKED"
+        assert "Codex (openai) already wrote part of this branch" in rows[0]["detail"]
+        parked = store.get_parked("p1")
+        assert parked and "new branch" in parked["next_step"]
+        # Provenance is kept and no CI fix round was spent.
+        assert sorted(json.loads(store.get_task("task-p1")["contributing_providers_json"])) == ["google", "openai"]
+        assert vcs.ci_results[140] == [False, False, True]
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert "routing.conflict" in kinds
+        assert "feat/codex-wrote" not in vcs.merged_prs

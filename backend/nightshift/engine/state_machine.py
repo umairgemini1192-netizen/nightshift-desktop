@@ -47,7 +47,7 @@ from nightshift.engine.pipeline_orchestrator import (
     TaskOrchestrator,
     is_process_alive,
 )
-from nightshift.engine.router import effective_model
+from nightshift.engine.router import effective_model, required_review_providers
 from nightshift.engine.planner import PhaseDefinition, drop_retired, get_runnable_phases, resolve_base_branch, validate_plan_dag
 from nightshift.engine.release import ReleaseManager, SmokeRunnerFn
 from nightshift.engine.scheduler import Scheduler
@@ -814,6 +814,24 @@ class EngineStateMachine:
             require_codex_review=bool(phase.require_codex_review),
         )
 
+    def _required_reviewer_conflict(self, task_id: str) -> str:
+        """Plain-English reason when the task's required reviewer already contributed to it, else ""."""
+        task = self.store.get_task(task_id) or {}
+        reserved = required_review_providers(task)
+        try:
+            contributed = {
+                provider_for_engine(p) for p in json.loads(str(task.get("contributing_providers_json") or "[]")) if p
+            }
+        except (TypeError, ValueError):
+            contributed = set()
+        clash = sorted(reserved & contributed)
+        if not clash:
+            return ""
+        return (
+            "This phase needs an independent Codex review, but Codex (openai) already wrote part of this branch, "
+            f"so it cannot review it. Contributors recorded: {', '.join(sorted(contributed))}."
+        )
+
     def _safe_task_transition(
         self,
         task_id: str,
@@ -1448,6 +1466,17 @@ class EngineStateMachine:
         guard_failure = park_on_diff_guard()
         if guard_failure:
             return guard_failure
+
+        # A required independent reviewer that already wrote to the branch can never review it. Stop
+        # here, before CI fix rounds are spent, and keep the recorded contributors as they are (issue #96).
+        conflict = self._required_reviewer_conflict(task_id)
+        if conflict:
+            self.events.emit(Event(kind="routing.conflict", plain_text=conflict, phase_id=phase.id, level="warn"))
+            self._park_phase(
+                project.id, phase, reason=conflict,
+                next_step="Redo this phase on a new branch, or turn off the Codex review for it",
+            )
+            return {"phase_id": phase.id, "title": phase.title, "runner": active_runner_name, "status": "PARKED", "detail": conflict}
 
         # Step 3: CI Watch and Self-Healing Fix Loop
         self.store.update_phase(phase.id, status="watching_ci")

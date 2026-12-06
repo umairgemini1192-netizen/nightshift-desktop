@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from nightshift.engine.logins import LoginHealthChecker
-from nightshift.engine.router import Router
+from nightshift.engine.router import PipelineRouteDecision, Router, required_review_providers
 from nightshift.engine.vcs import GitGhClient
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.store import Store
@@ -119,6 +119,9 @@ class CircuitBreaker:
 
 class Scheduler:
     """Coordinates implementer selection, handoffs, fast switch-back, and duration ETAs."""
+
+    # The last pipeline route (role, engine, provider, reason), so callers can show why it was chosen or blocked.
+    last_route_decision: PipelineRouteDecision | None = None
 
     def __init__(
         self,
@@ -296,10 +299,11 @@ class Scheduler:
                 "coder" if step_kind == "implement" else ("fixer" if step_kind == "fix_ci" else step_kind)
             )
             resolved_risk = risk_class
-            if not resolved_risk and task_id:
-                task_row = self.store.get_task(task_id)
-                if task_row:
-                    resolved_risk = str(task_row.get("risk_class") or "business_logic")
+            task_row = self.store.get_task(task_id) if task_id else None
+            if not resolved_risk and task_row:
+                resolved_risk = str(task_row.get("risk_class") or "business_logic")
+            # Keep the required reviewer's provider out of coding and fixing (issue #96).
+            reserved = required_review_providers(task_row)
             resolved_risk = resolved_risk or "business_logic"
             effective_excluded = set(excluded)
             # An unavailable catalogue row (disabled, over its budget cap, cooling down) excludes only
@@ -333,7 +337,9 @@ class Scheduler:
                 task_id=task_id,
                 allowed_engines=allowed_engines,
                 exclude_engines=effective_excluded,
+                reserved_providers=reserved,
             )
+            self.last_route_decision = dec
             if dec.blocked or not dec.chosen_id:
                 return None
             effective_engine = dec.runner if dec.runner in ("agy", "gemini", "codex", "claude", "qwen") else dec.chosen_id

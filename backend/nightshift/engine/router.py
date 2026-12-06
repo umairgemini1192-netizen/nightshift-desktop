@@ -285,6 +285,17 @@ class RouterDecision:
     exhausted: bool = False
 
 
+# Roles whose work lands on the branch and so makes their provider a contributor.
+BRANCH_WRITING_ROLES = frozenset({"coder", "fixer", "review_fixer"})
+
+
+def required_review_providers(task: dict[str, Any] | None) -> set[str]:
+    """Providers a task must keep free for its required independent review."""
+    if task and int(task.get("require_codex_review") or 0):
+        return {"openai"}
+    return set()
+
+
 @dataclass(frozen=True)
 class PipelineRouteDecision:
     """Deterministic risk-based pipeline routing result (AGENT_PIPELINE §6.2)."""
@@ -737,8 +748,13 @@ class Router:
         allowed_engines: set[str] | None = None,
         exclude_engines: set[str] | None = None,
         step_id: int | None = None,
+        reserved_providers: set[str] | None = None,
     ) -> PipelineRouteDecision:
         """Risk-based, safeguard-first, deadlock-free router (AGENT_PIPELINE §6.2).
+
+        ``reserved_providers`` are held back for a required independent review (for example
+        ``{"openai"}`` when the task needs a Codex review). Roles that write to the branch never
+        get them, so the required review stays possible.
 
         Hard eligibility checks ALWAYS run before owner overrides so an override can
         never bypass provider independence, high_risk/governance strong-model rules,
@@ -747,6 +763,11 @@ class Router:
         norm_role = (role or "coder").strip().lower()
         norm_risk = (risk_class or "business_logic").strip().lower()
         contrib_set = {str(p).strip().lower() for p in (contributing_providers or []) if str(p).strip()}
+        reserved_set = (
+            {str(p).strip().lower() for p in (reserved_providers or []) if str(p).strip()}
+            if norm_role in BRANCH_WRITING_ROLES
+            else set()
+        )
         free_only = self.economics.is_free_only_mode() if free_only_mode is None else bool(free_only_mode)
         thresh = min_threshold_for_risk(norm_risk)
 
@@ -809,6 +830,14 @@ class Router:
             )
             if not bcheck.allowed:
                 excluded_reasons[eng_id] = f"hard budget exceeded ({bcheck.scope}): {bcheck.reason}"
+                continue
+
+            # Reserved for the required independent review (strict; checked before owner overrides)
+            if provider in reserved_set:
+                excluded_reasons[eng_id] = (
+                    f"provider '{provider}' is reserved for the required independent review, "
+                    f"so it cannot act as {norm_role}"
+                )
                 continue
 
             # Provider independence for reviewers (strict; NEVER relax)
