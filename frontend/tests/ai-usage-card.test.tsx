@@ -28,7 +28,7 @@ describe("AI usage tonight card", () => {
     );
 
     const agy = await screen.findByTestId("usage-row-agy");
-    expect(within(agy).getByText("12 calls · 340k tokens")).toBeInTheDocument();
+    expect(within(agy).getByText("12 calls · ~340k tokens (estimate)")).toBeInTheDocument();
     expect(within(screen.getByTestId("usage-row-codex")).getByText("1 call")).toBeInTheDocument();
     expect(within(screen.getByTestId("usage-row-gemini")).getByText("No calls tonight")).toBeInTheDocument();
     expect(screen.queryByText(/budget used/)).not.toBeInTheDocument();

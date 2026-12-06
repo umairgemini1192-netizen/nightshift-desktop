@@ -1083,7 +1083,7 @@ export default function MissionControlPage() {
           icon="Cpu"
           className="lg:col-span-4 flex flex-col"
           action={
-            <span className="text-xs text-text-muted">from local ledger</span>
+            <span className="text-xs text-text-muted">estimate from local ledger</span>
           }
         >
           {(() => {
@@ -1127,7 +1127,7 @@ export default function MissionControlPage() {
                           <span className="font-mono text-text-muted ns-tabular">
                             {calls === 0
                               ? "No calls tonight"
-                              : `${calls} ${calls === 1 ? "call" : "calls"}${tokens > 0 ? ` · ${formatTokens(tokens)} tokens` : ""}`}
+                              : `${calls} ${calls === 1 ? "call" : "calls"}${tokens > 0 ? ` · ~${formatTokens(tokens)} tokens (estimate)` : ""}`}
                           </span>
                         </div>
                       </div>

@@ -753,7 +753,7 @@ test("AI usage tonight card: real calls and tokens per engine", async ({ page })
     await page.locator("main h1").waitFor({ state: "visible" });
     const card = page.locator("section", { has: page.getByRole("heading", { name: "AI usage tonight" }) });
     await card.scrollIntoViewIfNeeded();
-    await expect(page.getByTestId("usage-row-agy")).toContainText("4 calls · 32k tokens");
+    await expect(page.getByTestId("usage-row-agy")).toContainText("4 calls · ~32k tokens (estimate)");
     await expect(page.getByTestId("usage-row-claude")).toContainText("No calls tonight");
     await expect(card).not.toContainText("budget used");
     await card.screenshot({ path: path.join(SCREENSHOTS_DIR, `ai-usage-card-${width}.png`) });
