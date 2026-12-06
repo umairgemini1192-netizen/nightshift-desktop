@@ -56,6 +56,9 @@ def test_usage_and_handoffs_count_tonight_only(tmp_path):
         )
         store.record_ledger_entry("agy", "neon", "run", tokens_in=7, tokens_out=3)
         store.record_ledger_entry("codex", "o3", "run")
+        store.record_ledger_entry("codex", "o3", "quota_error")  # a rate limit is not a call
+        store.record_ledger_entry("codex", "o3", "dispatch")  # nor is the marker written before a run
+        store.record_ledger_entry("codex", "o3", "council_draft", tokens_in=500)  # nor council bookkeeping
         store.record_handoff("phase", "agy", "codex", "old", "sha", ts="2020-01-01T00:00:00+00:00")
         store.record_handoff("phase", "agy", "codex", "tonight", "sha")
 

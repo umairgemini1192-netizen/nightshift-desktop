@@ -39,6 +39,9 @@ def later_ts(a: Any, b: Any) -> Any:
 NEEDS_YOU_SHOWN = 3
 
 
+CALL_EVENTS = ("run", "idle_hang")
+
+
 def tonight_start(now: datetime | None = None) -> str:
     """ISO start of "tonight" for usage counts: today's midnight UTC, the boundary the spend line uses."""
     ref = now or datetime.now(timezone.utc)
@@ -262,7 +265,12 @@ def generate_deck_data(
 
     # 3. Usage tonight per engine. "Tonight" starts at the same boundary the spend line uses.
     since = tonight_start()
-    ledger = [e for e in store.get_ledger_entries(limit=5000) if str(e.get("created_at") or "") >= since]
+    # Only real CLI runs count: runners write one "run" (or "idle_hang") row per call. Rate-limit errors,
+    # pre-dispatch markers, council bookkeeping and ccusage token imports are other rows for the same call.
+    ledger = [
+        e for e in store.get_ledger_entries(limit=5000)
+        if str(e.get("created_at") or "") >= since and e.get("event") in CALL_EVENTS
+    ]
     engine_usage: dict[str, dict[str, int]] = {}
     for entry in ledger:
         eng = entry.get("runner", "unknown")
