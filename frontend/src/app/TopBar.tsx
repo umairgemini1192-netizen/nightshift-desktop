@@ -1,4 +1,5 @@
 import { Icon, Kbd, StatusPill } from "../design";
+import { ProjectSwitcher } from "./ProjectSwitcher";
 import { useAppStore } from "./store";
 
 export function TopBar() {
@@ -26,42 +27,11 @@ export function TopBar() {
         </div>
 
         <div className="pywebview-no-drag flex items-center gap-2 min-w-0">
-          <label htmlFor="project-switcher" className="sr-only">
-            Active project
-          </label>
-          <div className="relative flex items-center">
-            <Icon
-              name="FolderGit2"
-              size={16}
-              className="pointer-events-none absolute left-3 text-text-muted"
-            />
-            <select
-              id="project-switcher"
-              value={snapshot.activeProjectId ?? ""}
-              onChange={(e) => {
-                if (e.target.value) {
-                  void selectProject(e.target.value);
-                }
-              }}
-              disabled={snapshot.projects.length === 0}
-              className="h-btn-sm appearance-none rounded-md border border-border-subtle bg-surface-raised pl-8 pr-8 text-sm text-text-primary transition-colors duration-fast hover:border-border-strong disabled:opacity-60"
-            >
-              {snapshot.projects.length === 0 ? (
-                <option value="">No project connected</option>
-              ) : (
-                snapshot.projects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))
-              )}
-            </select>
-            <Icon
-              name="ChevronDown"
-              size={16}
-              className="pointer-events-none absolute right-2 text-text-muted"
-            />
-          </div>
+          <ProjectSwitcher
+            projects={snapshot.projects}
+            activeProjectId={snapshot.activeProjectId}
+            onSelect={(projectId) => void selectProject(projectId)}
+          />
           {snapshot.runningNow && (
             <span
               data-testid="topbar-running"
