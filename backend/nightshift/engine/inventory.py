@@ -13,6 +13,7 @@ from typing import Any, Callable
 from nightshift.engine.pipeline_contracts import provider_for_engine
 from nightshift.engine.pipeline_economics import BudgetCheckResult
 from nightshift.engine.pipeline_review import tier_for_engine
+from nightshift.engine.router import effective_model
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.store import Store
 
@@ -60,8 +61,14 @@ def build_engine_inventory(
 
         installed = is_installed(runner)
         if runner == "claude-compatible":
-            signed_in_ok = has_api_key(eng)
-            signed_in = "API key saved" if signed_in_ok else "No API key"
+            # Routing checks the Claude login first for these engines, then the API key.
+            claude_login = latest_logins.get("claude")
+            claude_state = str(claude_login.get("state") or "") if claude_login else ""
+            if claude_state in ("Logged out", "Not installed") or claude_state.startswith("Limit reached"):
+                signed_in_ok, signed_in = False, f"Claude login: {claude_state}"
+            else:
+                signed_in_ok = has_api_key(eng)
+                signed_in = "API key saved" if signed_in_ok else "No API key"
         else:
             login = latest_logins.get(eng_id) or latest_logins.get(runner)
             state = str(login.get("state") or "") if login else ""
@@ -135,7 +142,8 @@ def build_engine_inventory(
                 "runner": runner,
                 "provider": provider,
                 "tier": tier,
-                "model": model,
+                # The model that really runs; empty when the command lets the CLI choose its own.
+                "model": effective_model(eng),
                 "enabled": enabled,
                 "installed": installed,
                 "signedIn": signed_in,

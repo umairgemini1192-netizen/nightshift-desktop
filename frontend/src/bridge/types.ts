@@ -280,6 +280,7 @@ export interface EngineInventoryRow {
   runner: string;
   provider: string;
   tier: string;
+  /** Model that really runs; empty when the command lets the CLI choose. */
   model: string;
   enabled: boolean;
   installed: boolean;

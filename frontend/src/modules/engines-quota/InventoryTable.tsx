@@ -67,8 +67,7 @@ export function InventoryTable({ rows, names }: InventoryTableProps) {
                   <th scope="row" className="py-2.5 pr-3 align-top font-normal">
                     <div className="font-semibold text-text-primary">{names[row.engineId] ?? row.engineId}</div>
                     <div className="font-mono text-text-muted">
-                      {row.provider}
-                      {row.model ? ` · ${row.model}` : ""}
+                      {row.provider} · {row.model || "Chosen by the CLI"}
                     </div>
                     {!row.enabled && <div className="text-text-muted">Turned off by you</div>}
                   </th>

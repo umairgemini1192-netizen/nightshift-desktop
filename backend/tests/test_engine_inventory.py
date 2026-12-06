@@ -148,3 +148,22 @@ def test_bridge_serves_inventory_and_decision_roles(tmp_path):
         assert set(row["roles"]) == {"planner", "coder", "triage", "fixer", "reviewer"}
         decision = bridge.call("engines.getLedger")["data"]["routerDecisions"][0]
         assert (decision["role"], decision["provider"], decision["model"]) == ("coder", "openai", "gpt-5")
+
+
+def test_compatible_engine_follows_the_claude_login_guard(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_engine("deepseek", "claude-compatible", "deepseek-v4", cost_tier="economy")
+    store.record_login_check("claude", "Logged out")
+    row = _inventory(store, creds=lambda e: True)["deepseek"]
+    assert not row["signedInOk"] and row["blocker"] == "Claude login: Logged out"
+    store.record_login_check("claude", "Ready")
+    assert _inventory(store, creds=lambda e: True)["deepseek"]["signedIn"] == "API key saved"
+
+
+def test_shows_the_model_that_really_runs(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_engine("codex", "codex", "o3-mini", command_template=json.dumps(["codex", "exec", "{instruction}"]))
+    store.upsert_engine("claude", "claude", "sonnet", command_template=json.dumps(["claude", "-p", "{instruction}", "--model", "{model}"]))
+    rows = _inventory(store)
+    assert rows["codex"]["model"] == ""
+    assert rows["claude"]["model"] == "sonnet"

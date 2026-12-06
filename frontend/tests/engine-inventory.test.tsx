@@ -52,6 +52,11 @@ describe("Who can do what", () => {
     expect(within(deepseek).getAllByText("Still on trial (3 of 10 practice tasks)")).toHaveLength(4);
   });
 
+  it("says when the CLI picks its own model", () => {
+    render(<InventoryTable rows={[{ ...rows[0], model: "" }]} names={{ codex: "Codex CLI" }} />);
+    expect(screen.getByText("openai · Chosen by the CLI")).toBeInTheDocument();
+  });
+
   it("says so when there are no engines", () => {
     render(<InventoryTable rows={[]} names={{}} />);
     expect(screen.getByText("No engines configured yet.")).toBeInTheDocument();
