@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,16 @@ from nightshift.events import EventBus
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.runners.fake import FakeRunner
 from nightshift.store import Store
+
+
+@pytest.fixture(autouse=True)
+def isolate_host_preflight() -> Iterator[None]:
+    """Use the fake command runner regardless of installed tools or disk space (as the e2e tests do)."""
+    with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"), patch(
+        "nightshift.engine.state_machine.shutil.disk_usage",
+        return_value=(20 * 1024**3, 10 * 1024**3, 10 * 1024**3),
+    ):
+        yield
 
 
 def _ok_login_runner(cmd: list[str], timeout: int) -> tuple[int, str, str, bool]:
@@ -116,12 +127,16 @@ async def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None
         assert vcs.checkpoints and vcs.checkpoints[-1]["branch"] == "feat/moved"
         assert not fixer.calls
 
+        recorded: list[tuple[str, str]] = []
+        store.get_task_by_branch = lambda _b: {"id": "task-pm", "risk_class": "business_logic"}  # type: ignore[method-assign]
+        store.record_task_contributing_provider = lambda tid, prov: recorded.append((tid, prov)) or {}  # type: ignore[method-assign]
         vcs.merge_conflict = True
         before = len(vcs.checkpoints)
         await engine._refresh_branch_from_main(project, phase, tmp_path)
         assert vcs.aborted_merges == [str(tmp_path)], "a conflicted merge is undone"
         assert len(vcs.checkpoints) == before, "conflict markers are never committed by Night-Shift"
         assert len(fixer.calls) == 1, "an AI gets an explicit round to resolve the conflict"
+        assert recorded == [("task-pm", "google")], "the fixer is recorded as a contributor before it runs"
         kinds = [e["kind"] for e in store.list_events(limit=-1)]
         assert "branch.refreshed" in kinds and "branch.refresh_conflict" in kinds and "branch.conflict_fix" in kinds
 

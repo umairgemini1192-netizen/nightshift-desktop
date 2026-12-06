@@ -895,6 +895,10 @@ class EngineStateMachine:
         route = getattr(self.scheduler, "last_route_decision", None)
         reason = str(getattr(route, "reason", "") or "")
         cooling_named = set(re.findall(r"([\w.-]+) is cooling down until", reason))
+        # The scheduler leaves cooling engines out before routing, so the route reports them as excluded;
+        # its own record of why says which of those exclusions were cooldowns.
+        cooled = set(getattr(self.scheduler, "last_cooldown_excluded", frozenset()) or ())
+        cooling_named |= {name for name in re.findall(r"([\w.-]+)(?::| is) excluded for this step", reason) if name in cooled}
         if reason and not cooling_named:
             return None
         resets: list[datetime] = []
@@ -987,6 +991,9 @@ class EngineStateMachine:
             f"push `{phase.branch}`. Change nothing unrelated to the conflict. Never push to main.\n\n"
             f"Conflict report:\n{conflict[:4000]}"
         )
+        # The fixer contributes code, so it can never review its own conflict resolution.
+        if task.get("id"):
+            self.store.record_task_contributing_provider(str(task["id"]), provider_for_engine(choice.engine))
         self.events.emit(Event(
             kind="branch.conflict_fix",
             level="info",
@@ -1390,6 +1397,7 @@ class EngineStateMachine:
 
                 if pending_choice is None:
                     self.scheduler.last_route_decision = None
+                    self.scheduler.last_cooldown_excluded = frozenset()
                 choice = pending_choice or self.scheduler.select_engine(
                     phase_id=phase.id,
                     step_kind="implement",

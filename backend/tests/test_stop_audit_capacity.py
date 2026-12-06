@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,16 @@ from nightshift.events import EventBus
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.runners.fake import FakeRunner
 from nightshift.store import Store
+
+
+@pytest.fixture(autouse=True)
+def isolate_host_preflight() -> Iterator[None]:
+    """Use the fake command runner regardless of installed tools or disk space (as the e2e tests do)."""
+    with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"), patch(
+        "nightshift.engine.state_machine.shutil.disk_usage",
+        return_value=(20 * 1024**3, 10 * 1024**3, 10 * 1024**3),
+    ):
+        yield
 
 
 def _ok_login_runner(cmd: list[str], timeout: int) -> tuple[int, str, str, bool]:
@@ -86,3 +97,20 @@ async def test_blocking_setting_parks_with_the_exact_reason(tmp_path: Path) -> N
         reason = (store.get_parked("pb") or {}).get("reason") or ""
         assert "free_only_mode" in reason
         assert "quota.waiting" not in [e["kind"] for e in store.list_events(limit=-1)]
+
+
+def test_real_scheduler_cooldown_is_recognised_for_the_wait(tmp_path: Path) -> None:
+    """The scheduler leaves a cooling engine out before routing; the wait still finds its reset."""
+    with Store(tmp_path / "real.db") as store:
+        store.migrate()
+        engine = _engine(tmp_path, store, FakeGitGh(), FakeRunner(name="agy"))
+        for row in store.list_engines():
+            engine.quota.record_quota_error(str(row["runner"]), str(row.get("model") or ""), "rate limited", cooldown_seconds=7200)
+        engine.quota.record_quota_error("agy", "", "rate limited", cooldown_seconds=7200)
+        choice = engine.scheduler.select_engine(
+            phase_id="pr", step_kind="implement", role="coder", allowed_engines={"agy"}, enforce_pipeline_safeguards=True,
+        )
+        assert choice is None
+        reset = engine._eligible_cooldown_reset({"agy"})
+        assert reset is not None, f"route said: {getattr(engine.scheduler.last_route_decision, 'reason', '')}"
+        assert reset > datetime.now(timezone.utc) + timedelta(minutes=100)
