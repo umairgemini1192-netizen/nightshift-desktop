@@ -924,7 +924,9 @@ class EngineStateMachine:
         task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
         return str(task.get("block_reason") or "") in REFRESH_FROM_MAIN_BLOCK_REASONS
 
-    async def _refresh_branch_from_main(self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path) -> None:
+    async def _refresh_branch_from_main(
+        self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path, *, task_id: str | None = None,
+    ) -> None:
         """Merge the latest main into the phase branch and push it, so CI re-checks the up-to-date head.
 
         A conflict is undone (never committed) and handed to a fixer AI in its own round, with the conflict in
@@ -940,7 +942,7 @@ class EngineStateMachine:
                 phase_id=phase.id,
                 payload={"project_id": project.id, "detail": str(msg)[:300]},
             ))
-            await self._resolve_main_conflict(project, phase, wt_dir, str(msg))
+            await self._resolve_main_conflict(project, phase, wt_dir, str(msg), task_id=task_id)
             return
         try:
             self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: update {phase.branch} from main")
@@ -963,9 +965,24 @@ class EngineStateMachine:
         if task and task.get("status") not in ("BLOCKED", "MERGED", "RELEASED"):
             self.store.update_task_fields(str(task["id"]), status="BLOCKED", blocked_from_status=str(task.get("status") or ""))
 
-    async def _resolve_main_conflict(self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path, conflict: str) -> None:
-        """Explicit fix round for a conflict with main: a fixer merges main, resolves it, tests, commits and pushes."""
-        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+    async def _resolve_main_conflict(
+        self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path, conflict: str, *, task_id: str | None = None,
+    ) -> None:
+        """Explicit fix round for a conflict with main: a fixer merges main, resolves it, tests, commits and pushes.
+
+        It is an AI invocation like any CI fix: it respects the run's invocation cap and is counted in usage and
+        the economics ledger, and the fixer's provider is recorded as a contributor before it runs.
+        """
+        task = (self.store.get_task(task_id) if task_id else None) or self.store.get_task_by_branch(phase.branch)             or self.store.get_task(f"task-{phase.id}") or {}
+        if not self.scheduler.has_run_budget_remaining():
+            self.events.emit(Event(
+                kind="branch.refresh_conflict",
+                level="warn",
+                plain_text=f"{phase.title}: the run's AI call limit is reached, so the conflict with main is not fixed in this run.",
+                phase_id=phase.id,
+                payload={"project_id": project.id},
+            ))
+            return
         choice = self.scheduler.select_engine(
             phase_id=phase.id,
             step_kind="ci_fix",
@@ -1001,10 +1018,32 @@ class EngineStateMachine:
             phase_id=phase.id,
             payload={"project_id": project.id, "engine": choice.engine},
         ))
+        self.scheduler.record_invocation()
+        self.quota.record_usage(choice.engine, choice.model or "", event="dispatch")
+        t_fix = active_time()
+        res = None
         try:
-            await runner.run(instruction, wt_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=45 * 60)
+            res = await runner.run(instruction, wt_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=45 * 60)
         except Exception as exc:
             logger.warning("Conflict fix by %s failed for %s: %s", choice.engine, phase.id, exc)
+        if task.get("id"):
+            raw = ((res.stdout if res.rc == 0 else res.stderr) if res is not None else "") or ""
+            tin, tout = parse_cli_usage(raw)
+            try:
+                self.economics.record_ledger_event(
+                    task_id=str(task["id"]),
+                    role="fixer",
+                    engine_id=choice.engine,
+                    provider=provider_for_engine(choice.engine),
+                    model=choice.model or choice.engine,
+                    risk_class=str(task.get("risk_class") or "business_logic"),
+                    tokens_in=tin or (len(instruction) // 4),
+                    tokens_out=tout or (len(raw) // 4),
+                    wall_seconds=round(active_time() - t_fix, 3),
+                    outcome="ok" if (res is not None and res.rc == 0 and not res.timed_out) else "retry",
+                )
+            except Exception:
+                logger.warning("Could not record the conflict fixer's cost for %s.", phase.id, exc_info=True)
 
     def _end_wait_for_owner(self, project: ProjectConfig) -> bool:
         """Stop or Pause pressed during a retry wait: end the run the same way a phase boundary does."""
@@ -1156,9 +1195,6 @@ class EngineStateMachine:
         except Exception as e:
             self._park_phase(project.id, phase, reason=f"Worktree creation failed: {e}", next_step="Inspect repo / disk")
             return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": str(e)}
-        if phase.id in self._refresh_from_main:
-            self._refresh_from_main.discard(phase.id)
-            await self._refresh_branch_from_main(project, phase, wt_dir)
 
         # Ensure a durable pipeline task + frozen requirement contract exists before coding/merging (AGENT_PIPELINE §3.1)
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)
@@ -1177,6 +1213,10 @@ class EngineStateMachine:
                 lease_seconds=self._lease_seconds,
                 interval_seconds=self._lease_heartbeat_interval,
             ):
+                if phase.id in self._refresh_from_main:
+                    # Inside the lease and the pause handler: Pause during the conflict fix checkpoints as usual.
+                    self._refresh_from_main.discard(phase.id)
+                    await self._refresh_branch_from_main(project, phase, wt_dir, task_id=task_id)
                 return await self._execute_phase_leased(
                     project=project,
                     phase=phase,

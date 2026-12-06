@@ -137,6 +137,11 @@ async def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None
         assert len(vcs.checkpoints) == before, "conflict markers are never committed by Night-Shift"
         assert len(fixer.calls) == 1, "an AI gets an explicit round to resolve the conflict"
         assert recorded == [("task-pm", "google")], "the fixer is recorded as a contributor before it runs"
+        assert engine.scheduler.total_invocations_count == 1, "the conflict fix counts against the run's AI call limit"
+
+        engine.scheduler.max_run_invocations = engine.scheduler.total_invocations_count
+        await engine._refresh_branch_from_main(project, phase, tmp_path)
+        assert len(fixer.calls) == 1, "no conflict fix once the run's AI call limit is reached"
         kinds = [e["kind"] for e in store.list_events(limit=-1)]
         assert "branch.refreshed" in kinds and "branch.refresh_conflict" in kinds and "branch.conflict_fix" in kinds
 
