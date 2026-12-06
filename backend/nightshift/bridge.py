@@ -1279,6 +1279,7 @@ class BridgeAPI:
                 except Exception:
                     budget = {}
                 display_name = names.get(engine["id"], names.get(runner, runner))
+                allowance = self._quota.daily_run_allowance(runner, budget)
                 formatted.append({
                     **engine,
                     "name": display_name,
@@ -1289,6 +1290,9 @@ class BridgeAPI:
                     "quotaUsedPct": engine.get("quotaUsedPct", 0),
                     "skills": skills,
                     "budget": budget,
+                    # The real daily call limit the router applies (max runs today x weekly %), and today's use.
+                    "runsAllowedToday": allowance["allowed"],
+                    "runsUsedToday": allowance["used"],
                 })
             return {"ok": True, "data": formatted}
 

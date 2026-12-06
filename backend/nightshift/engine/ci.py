@@ -52,6 +52,20 @@ from nightshift.store import Store
 logger = logging.getLogger(__name__)
 
 
+_ROUTINE_ROUTE_REJECTIONS = ("not in allowed ladder", "is disabled by owner", "excluded for this step")
+
+
+def _actionable_route_reasons(reason: str) -> str:
+    """The engine rejections in a blocked route the owner can act on (a budget, a login, a cooldown).
+
+    Routine entries such as "not in allowed ladder" are left out so the parked card names the real blocker.
+    """
+    inner = reason[reason.find("(") + 1: reason.rfind(")")] if "(" in reason and reason.endswith(")") else ""
+    entries = [e.strip() for e in inner.split(";") if e.strip()]
+    useful = [e for e in entries if not any(r in e for r in _ROUTINE_ROUTE_REJECTIONS)]
+    return "; ".join(useful)
+
+
 @dataclass(frozen=True)
 class ReviewFinding:
     priority: str  # "P1" or "P2"
@@ -165,6 +179,9 @@ def parse_review_findings(text: str) -> list[ReviewFinding]:
 
 class CiPipelineManager:
     """Manages CI watching, flaky detection, auto-fix rounds, engine rotation, and risk-based review."""
+
+    # Why the last reviewer route found no engine, in words the owner can act on (empty when one was found).
+    last_reviewer_block: str = ""
 
     def __init__(
         self,
@@ -364,6 +381,7 @@ class CiPipelineManager:
 
         self._load_reviewer_candidates(excluded)
 
+        self.last_reviewer_block = ""
         if self.scheduler.router is not None and self.runners:
             route = self.scheduler.router.route_pipeline_task(
                 role="reviewer",
@@ -373,6 +391,7 @@ class CiPipelineManager:
                 allowed_engines=set(self.runners.keys()),
             )
             if route.blocked or not route.chosen_id:
+                self.last_reviewer_block = _actionable_route_reasons(route.reason)
                 return None, None
             runner = (
                 self.runners.get(route.chosen_id)
@@ -719,6 +738,7 @@ class CiPipelineManager:
                                         detail=(
                                             "No independent reviewer is available for this exact head: "
                                             f"{codex_why}, and no other provider that did not write this branch can review it."
+                                            + (f" Why: {self.last_reviewer_block}." if self.last_reviewer_block else "")
                                         ),
                                         last_engine=active_engine,
                                         checked_sha=checked_sha,
@@ -744,6 +764,7 @@ class CiPipelineManager:
                                 detail=(
                                     f"No independent reviewer available for risk class '{effective_risk_class}' "
                                     f"outside contributing providers {sorted(all_contributing_providers)}."
+                                    + (f" Why: {self.last_reviewer_block}." if self.last_reviewer_block else "")
                                 ),
                                 last_engine=active_engine,
                                 checked_sha=checked_sha,

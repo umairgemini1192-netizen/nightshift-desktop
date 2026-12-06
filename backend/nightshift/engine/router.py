@@ -366,6 +366,18 @@ class Router:
             return shutil.which("qwen") is not None or shutil.which("qwen.cmd") is not None
         return shutil.which(runner) is not None
 
+    def _budget_limit_reason(self, runner: str, budget: str | dict[str, Any]) -> str:
+        """Name the daily call limit that blocked an engine, so the owner knows what to change."""
+        allowance = self.quota_ledger.daily_run_allowance(runner, budget)
+        if allowance["allowed"] is not None:
+            calls = "call" if allowance["allowed"] == 1 else "calls"
+            return (
+                f"{runner} used its daily limit ({allowance['allowed']} {calls}, {allowance['used']} used today); "
+                "raise it on the Engines page"
+            )
+        return f"{runner} reached its token budget for today; raise it on the Engines page"
+
+
     def check_availability(
         self,
         engine_dict: dict[str, Any],
@@ -391,11 +403,11 @@ class Router:
         # Check budget (both this engine row and any runner-wide budget cap row with empty model)
         budget_raw = engine_dict.get("budget_json") or "{}"
         if not self.quota_ledger.check_budget_cap(runner, budget_raw):
-            return False, f"{runner} reached its budget limit for tonight"
+            return False, self._budget_limit_reason(runner, budget_raw)
         for other in self.store.list_engines():
             if other.get("runner") == runner and not other.get("model"):
                 if not self.quota_ledger.check_budget_cap(runner, other.get("budget_json") or "{}"):
-                    return False, f"{runner} reached its budget limit for tonight"
+                    return False, self._budget_limit_reason(runner, other.get("budget_json") or "{}")
 
         # Check login health
         if self.login_checker is not None:

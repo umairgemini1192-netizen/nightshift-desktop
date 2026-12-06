@@ -818,6 +818,9 @@ export class MockBridge implements Bridge {
             coolingUntil: isClaudeLimit ? "04:30" : null,
             quotaUsedPct: 92,
             skills: { review: 5, plan: 5, backend: 5, ui: 4 },
+            budget: { weekly_percent: 20, max_runs_today: 5 },
+            runsAllowedToday: 1,
+            runsUsedToday: 1,
           },
           {
             id: "qwen",

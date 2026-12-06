@@ -12,6 +12,7 @@ import {
   TextField,
 } from "../../design";
 import type { EngineItem, RouterDecision } from "../../bridge/types";
+import { dailyLimitText } from "./dailyLimit";
 import { useAppStore } from "../../app/store";
 
 const EFFORT_OPTIONS = [
@@ -481,8 +482,12 @@ export default function EnginesQuotaPage() {
                     value={budgets[eng.id] ?? (eng.id === "claude" ? 20 : 100)}
                     onChange={(e) => void handleBudgetChange(eng.id, Number(e.target.value))}
                     aria-label={`Weekly budget cap for ${eng.name}`}
+                    aria-describedby={`budget-limit-${eng.id}`}
                     className="h-1.5 w-full cursor-pointer accent-accent-primary"
                   />
+                  <p id={`budget-limit-${eng.id}`} className="text-xs text-text-muted">
+                    {dailyLimitText(eng, budgets[eng.id] ?? (eng.id === "claude" ? 20 : 100))}
+                  </p>
                 </div>
 
                 {/* Skill Score Chips */}
