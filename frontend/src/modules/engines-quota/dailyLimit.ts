@@ -11,6 +11,9 @@ export function dailyLimitText(eng: EngineItem, weeklyPercent: number): string {
   const runnerCap = eng.runnerCapAllowedToday;
   const plural = (n: number) => (n === 1 ? "call" : "calls");
   const runnerCapText = (n: number) => `Allows ${n} ${plural(n)} a day (set by the ${eng.runner} runner-wide limit). ${usedText}.`;
+  if (weeklyPercent <= 0) {
+    return `Allows 0 calls a day (weekly cap 0%). ${usedText}.`;
+  }
   if (maxRuns === undefined || maxRuns === null) {
     return runnerCap !== undefined && runnerCap !== null ? runnerCapText(runnerCap) : `No daily call limit. ${usedText}.`;
   }

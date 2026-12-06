@@ -216,6 +216,11 @@ export default function EnginesQuotaPage() {
       setEngines((prev) => prev.map((eng) => eng.id === engineId
         ? { ...eng, budget: { ...eng.budget, weekly_percent: value } }
         : eng));
+      // A runner-wide row's cap changes the limit shown on its sibling rows: refresh the server's allowances.
+      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      if (fresh) {
+        setEngines(fresh);
+      }
       pushToast({
         title: "Budget limit saved",
         description: `Set ${engineId} weekly quota cap to ${value}%.`,

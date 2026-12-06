@@ -298,11 +298,13 @@ class QuotaLedger:
             1 for e in self._store.get_ledger_entries(runner=runner, limit=500)
             if str(e.get("created_at", "")) >= today_start
         )
+        percent = max(0.0, min(100.0, float(b_data.get("weekly_percent", 100)))) / 100.0
+        if percent == 0:
+            return {"allowed": 0, "used": used}  # check_budget_cap rejects every call at 0%
         max_runs = b_data.get("max_runs_today")
         if max_runs is None:
             return {"allowed": None, "used": used}
-        percent = max(0.0, min(100.0, float(b_data.get("weekly_percent", 100)))) / 100.0
-        return {"allowed": int(math.ceil(float(max_runs) * percent - 1e-9)) if percent else 0, "used": used}
+        return {"allowed": int(math.ceil(float(max_runs) * percent - 1e-9)), "used": used}
 
     def check_budget_cap(self, runner: str, budget: str | dict[str, Any]) -> bool:
         """Return True if engine is within budget cap; False if budget cap is exceeded."""

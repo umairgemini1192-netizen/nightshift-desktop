@@ -37,6 +37,10 @@ describe("dailyLimitText", () => {
     );
   });
 
+  it("shows zero calls at a 0% weekly cap, even with no run cap", () => {
+    expect(dailyLimitText(engine({ weekly_percent: 0 }), 0)).toBe("Allows 0 calls a day (weekly cap 0%). 0 used today.");
+  });
+
   it("says when there is no daily cap", () => {
     expect(dailyLimitText(engine({ weekly_percent: 100 }, 3), 100)).toBe("No daily call limit. 3 used today.");
   });

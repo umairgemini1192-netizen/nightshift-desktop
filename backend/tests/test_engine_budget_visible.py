@@ -82,3 +82,22 @@ def test_engines_list_shows_the_stricter_runner_wide_cap(tmp_path: Path) -> None
         assert rows["claude"]["runsAllowedToday"] == 1, "the runner-wide row allows 1, so 1 applies"
         assert rows["claude"]["runnerCapAllowedToday"] == 1
         assert rows["claude"]["runsUsedToday"] == 0
+
+
+def test_token_budget_and_zero_percent_are_named_correctly(tmp_path: Path) -> None:
+    from nightshift.engine.router import Router
+
+    with Store(tmp_path / "t.db") as store:
+        store.migrate()
+        quota = QuotaLedger(store)
+        router = Router.__new__(Router)
+        router.quota_ledger = quota
+        quota.record_usage("claude", "sonnet", tokens_in=600, tokens_out=600)
+        both = '{"weekly_percent": 100, "max_runs_today": 5, "max_tokens_today": 1000}'
+        assert quota.check_budget_cap("claude", both) is False
+        assert router._budget_limit_reason("claude", both) == (
+            "claude reached its token budget for today; raise it on the Engines page"
+        ), "1 of 5 calls used: the token budget is what blocked it"
+        zero = '{"weekly_percent": 0}'
+        assert quota.check_budget_cap("claude", zero) is False
+        assert quota.daily_run_allowance("claude", zero)["allowed"] == 0, "0% allows no calls, even with no run cap"

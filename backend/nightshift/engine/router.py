@@ -369,14 +369,14 @@ class Router:
     def _budget_limit_reason(self, runner: str, budget: str | dict[str, Any]) -> str:
         """Name the daily call limit that blocked an engine, so the owner knows what to change."""
         allowance = self.quota_ledger.daily_run_allowance(runner, budget)
-        if allowance["allowed"] is not None:
+        # Name the call limit only when it is the one used up; otherwise the token budget blocked the engine.
+        if allowance["allowed"] is not None and int(allowance["used"] or 0) >= int(allowance["allowed"]):
             calls = "call" if allowance["allowed"] == 1 else "calls"
             return (
                 f"{runner} used its daily limit ({allowance['allowed']} {calls}, {allowance['used']} used today); "
                 "raise it on the Engines page"
             )
         return f"{runner} reached its token budget for today; raise it on the Engines page"
-
 
     def check_availability(
         self,
