@@ -6,6 +6,7 @@ Implements BLUEPRINT sections 5a, 5c, 5h and 6.
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -278,6 +279,32 @@ class QuotaLedger:
         if not active_resets:
             return None
         return min(active_resets)
+
+    def daily_run_allowance(self, runner: str, budget: str | dict[str, Any]) -> dict[str, int | None]:
+        """The calls ``check_budget_cap`` allows today and the calls already used, for showing in the app.
+
+        ``allowed`` is ``None`` when no daily run cap is set. The cap is ``max_runs_today`` scaled by
+        ``weekly_percent`` (5 runs at 20% allows 1), exactly as ``check_budget_cap`` applies it.
+        """
+        if isinstance(budget, str):
+            try:
+                b_data = json.loads(budget) if budget.strip() else {}
+            except Exception:
+                b_data = {}
+        else:
+            b_data = budget or {}
+        today_start = _utc_now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        used = sum(
+            1 for e in self._store.get_ledger_entries(runner=runner, limit=500)
+            if str(e.get("created_at", "")) >= today_start
+        )
+        percent = max(0.0, min(100.0, float(b_data.get("weekly_percent", 100)))) / 100.0
+        if percent == 0:
+            return {"allowed": 0, "used": used}  # check_budget_cap rejects every call at 0%
+        max_runs = b_data.get("max_runs_today")
+        if max_runs is None:
+            return {"allowed": None, "used": used}
+        return {"allowed": int(math.ceil(float(max_runs) * percent - 1e-9)), "used": used}
 
     def check_budget_cap(self, runner: str, budget: str | dict[str, Any]) -> bool:
         """Return True if engine is within budget cap; False if budget cap is exceeded."""

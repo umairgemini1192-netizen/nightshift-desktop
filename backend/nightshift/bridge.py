@@ -1279,6 +1279,16 @@ class BridgeAPI:
                 except Exception:
                     budget = {}
                 display_name = names.get(engine["id"], names.get(runner, runner))
+                allowance = self._quota.daily_run_allowance(runner, budget)
+                # The router also enforces a model-less, runner-wide row's cap: the stricter one applies.
+                runner_cap: int | None = None
+                for other in engines:
+                    if other.get("runner") == runner and not other.get("model") and other.get("id") != engine["id"]:
+                        cap = self._quota.daily_run_allowance(runner, other.get("budget_json") or "{}")["allowed"]
+                        if cap is not None:
+                            runner_cap = cap if runner_cap is None else min(runner_cap, cap)
+                if runner_cap is not None and (allowance["allowed"] is None or runner_cap < allowance["allowed"]):
+                    allowance = {**allowance, "allowed": runner_cap}
                 formatted.append({
                     **engine,
                     "name": display_name,
@@ -1289,6 +1299,10 @@ class BridgeAPI:
                     "quotaUsedPct": engine.get("quotaUsedPct", 0),
                     "skills": skills,
                     "budget": budget,
+                    # The real daily call limit the router applies (max runs today x weekly %), and today's use.
+                    "runsAllowedToday": allowance["allowed"],
+                    "runnerCapAllowedToday": runner_cap,
+                    "runsUsedToday": allowance["used"],
                 })
             return {"ok": True, "data": formatted}
 

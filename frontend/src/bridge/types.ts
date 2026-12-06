@@ -252,6 +252,12 @@ export interface EngineItem {
   quotaUsedPct: number;
   skills: Record<string, number>;
   budget?: Record<string, number>;
+  /** Calls the router allows today (max runs today x weekly %); null when there is no daily cap. */
+  runsAllowedToday?: number | null;
+  /** Calls this engine's runner has made today. */
+  runsUsedToday?: number;
+  /** A stricter cap from the runner-wide (model-less) row, which the router also enforces; null when none. */
+  runnerCapAllowedToday?: number | null;
 }
 
 export interface RouterDecision {
