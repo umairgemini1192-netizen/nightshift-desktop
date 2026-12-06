@@ -6,7 +6,7 @@ from pathlib import Path
 
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.quota.usage import record_cli_usage
-from nightshift.runners.base import IDLE_HANG_MARKER, RunnerResult, run_subprocess_with_timeout
+from nightshift.runners.base import IDLE_HANG_MARKER, RunnerResult, command_line_safe, run_subprocess_with_timeout
 
 
 class GeminiRunner:
@@ -40,10 +40,10 @@ class GeminiRunner:
         timeout_seconds: int = 3600,
         env: dict[str, str] | None = None,
     ) -> RunnerResult:
-        cmd = self.build_command(prompt, model=model, effort=effort)
-        rc, out, err, timed_out = run_subprocess_with_timeout(
-            cmd, cwd=workdir, timeout_seconds=timeout_seconds, env=env, scrub_env=True
-        )
+        with command_line_safe(prompt, workdir, lambda text: self.build_command(text, model=model, effort=effort)) as cmd:
+            rc, out, err, timed_out = run_subprocess_with_timeout(
+                cmd, cwd=workdir, timeout_seconds=timeout_seconds, env=env, scrub_env=True
+            )
 
         idle_hang = err.startswith(IDLE_HANG_MARKER)
         is_quota = False
