@@ -20,9 +20,11 @@ import sys
 import threading
 import tempfile
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Iterator, Protocol
 
 from nightshift.clock import SleepClock
 
@@ -489,3 +491,55 @@ class Runner(Protocol):
     ) -> RunnerResult:
         """Execute a single prompt inside ``workdir`` and return the captured result."""
         ...
+
+
+# Windows refuses to start a process whose command line is longer than 32,767 characters
+# ("[WinError 206] The filename or extension is too long"), and .cmd/.bat shims go through
+# cmd.exe, which stops at 8,191. A review prompt carries the whole diff and easily passes
+# both, so the CLI never starts and the step fails in milliseconds with no output.
+COMMAND_LINE_SAFE_CHARS = 30_000
+SHELL_SHIM_SAFE_CHARS = 7_500
+LONG_PROMPT_DIR = Path(".nightshift") / "instructions"
+
+
+def command_line_too_long(cmd: list[str]) -> bool:
+    """True when ``cmd`` would be too long for the OS to start it as one command line."""
+    if not cmd:
+        return False
+    exe = (resolve_bin(cmd[0]) or cmd[0]).lower()
+    limit = SHELL_SHIM_SAFE_CHARS if exe.endswith((".cmd", ".bat")) else COMMAND_LINE_SAFE_CHARS
+    return len(subprocess.list2cmdline([exe, *cmd[1:]])) > limit
+
+
+def long_prompt_pointer(relative_path: str) -> str:
+    return (
+        f"Your complete instructions are in the file {relative_path} (relative to the current directory). "
+        "Read that whole file first, then follow every instruction in it exactly, "
+        "including any required output format. Reply only in the way that file asks."
+    )
+
+
+@contextmanager
+def command_line_safe(
+    prompt: str, workdir: Path, build: Callable[[str], list[str]]
+) -> Iterator[list[str]]:
+    """Yield the command for ``prompt``; a prompt too long for argv goes to a file instead.
+
+    The file sits under ``.nightshift/`` in the working directory (git-excluded in every
+    Night-Shift worktree), the CLI is told to read it, and it is removed after the run.
+    """
+    cmd = build(prompt)
+    if not command_line_too_long(cmd):
+        yield cmd
+        return
+    relative = (LONG_PROMPT_DIR / f"{uuid.uuid4().hex}.md").as_posix()
+    path = Path(workdir) / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(prompt, encoding="utf-8")
+    try:
+        yield build(long_prompt_pointer(relative))
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
