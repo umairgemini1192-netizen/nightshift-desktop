@@ -76,6 +76,7 @@ TRANSIENT_PARK_PREFIXES: tuple[str, ...] = (
     "No open PR found after implementation delivery",
     "Merge failed",
     "No eligible engine available",
+    "Hard guard: PR #",
 )
 TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "pr_reconcile_blocked",
@@ -91,7 +92,10 @@ TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "no_independent_reviewer",
     "no_fixer_available",
     "invalid_review_output",
+    "base_branch_moved",
 })
+# Retries that first bring the branch up to date with main (docs/STOP_AUDIT.md M4).
+REFRESH_FROM_MAIN_BLOCK_REASONS: frozenset[str] = frozenset({"base_branch_moved"})
 
 WORKTREE_ROOT = Path(os.environ.get("TEMP", os.environ.get("TMP", "/tmp"))) / "nightshift-worktrees"
 
@@ -312,6 +316,8 @@ class EngineStateMachine:
         self._max_cooldown_waits = 3
         # Phases parked by a temporary problem get tried again later in the same run (docs/STOP_AUDIT.md M1).
         self._park_retry_delays: tuple[float, ...] = PARK_RETRY_DELAYS_SECONDS
+        # Phases whose branch is brought up to date with main before their retry (docs/STOP_AUDIT.md M4).
+        self._refresh_from_main: set[str] = set()
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -858,6 +864,8 @@ class EngineStateMachine:
                     payload={"project_id": project.id, "attempt": attempt},
                 ))
                 base_branch = resolve_base_branch(phase, phases_by_id, parked_ids - {phase.id}, default_base="main")
+                if self._needs_main_refresh(phase):
+                    self._refresh_from_main.add(phase.id)
                 self._phase_task = asyncio.create_task(self._execute_phase(
                     project, phase, plan_id, base_branch,
                     dependencies_merged=all(dep in completed_ids for dep in phase.depends_on),
@@ -874,6 +882,44 @@ class EngineStateMachine:
                     completed_ids.add(phase.id)
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
         return False
+
+    def _needs_main_refresh(self, phase: PhaseDefinition) -> bool:
+        """True when the phase stopped because main moved, or its merge failed (often a conflict with main)."""
+        reason = str((self.store.get_parked(phase.id) or {}).get("reason") or "")
+        if reason.startswith("Merge failed"):
+            return True
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+        return str(task.get("block_reason") or "") in REFRESH_FROM_MAIN_BLOCK_REASONS
+
+    def _refresh_branch_from_main(self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path) -> None:
+        """Merge the latest main into the phase branch and push it, so CI re-checks the up-to-date head.
+
+        A conflict is undone (never committed) and left to the CI fix round, which resolves it with the error in
+        its prompt.
+        """
+        ok, msg = self.vcs.merge_main_into_branch(wt_dir)
+        if not ok:
+            self.vcs.abort_merge(wt_dir)
+            self.events.emit(Event(
+                kind="branch.refresh_conflict",
+                level="warn",
+                plain_text=f"{phase.title}: main could not be merged into {phase.branch} automatically. The fix step resolves the conflict.",
+                phase_id=phase.id,
+                payload={"project_id": project.id, "detail": str(msg)[:300]},
+            ))
+            return
+        try:
+            self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: update {phase.branch} from main")
+        except Exception as exc:
+            logger.warning("Could not push %s after updating it from main: %s", phase.branch, exc)
+            return
+        self.events.emit(Event(
+            kind="branch.refreshed",
+            level="info",
+            plain_text=f"Updated {phase.branch} from main; CI checks the new head before merging {phase.title}.",
+            phase_id=phase.id,
+            payload={"project_id": project.id},
+        ))
 
     def _end_wait_for_owner(self, project: ProjectConfig) -> bool:
         """Stop or Pause pressed during a retry wait: end the run the same way a phase boundary does."""
@@ -1025,6 +1071,9 @@ class EngineStateMachine:
         except Exception as e:
             self._park_phase(project.id, phase, reason=f"Worktree creation failed: {e}", next_step="Inspect repo / disk")
             return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": str(e)}
+        if phase.id in self._refresh_from_main:
+            self._refresh_from_main.discard(phase.id)
+            self._refresh_branch_from_main(project, phase, wt_dir)
 
         # Ensure a durable pipeline task + frozen requirement contract exists before coding/merging (AGENT_PIPELINE §3.1)
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)

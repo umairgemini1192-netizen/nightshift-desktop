@@ -344,6 +344,8 @@ class GitGhClient(Protocol):
 
     def merge_main_into_branch(self, worktree_dir: Path) -> tuple[bool, str]: ...
 
+    def abort_merge(self, worktree_dir: Path) -> None: ...
+
     def revert_via_pr(self, repo: str, local_repo: Path, commit_sha: str) -> tuple[bool, str]: ...
 
     def open_revert_pr(self, repo: str, local_repo: Path, commit_sha: str) -> tuple[bool, str]: ...
@@ -1756,6 +1758,10 @@ class SubprocessGitGh:
         )
         return (rc == 0, out or err)
 
+    def abort_merge(self, worktree_dir: Path) -> None:
+        """Undo a merge that stopped on conflicts, so no conflict markers are committed."""
+        run_subprocess_with_timeout(["git", "merge", "--abort"], cwd=worktree_dir, timeout_seconds=60)
+
     def revert_via_pr(self, repo: str, local_repo: Path, commit_sha: str) -> tuple[bool, str]:
         """Create a revert on an isolated branch and merge only after its checks pass."""
         branch = f"nightshift/revert-{commit_sha}"
@@ -2120,6 +2126,8 @@ class FakeGitGh:
             "desktop-package": ["nightshift-windows/NightShift-windows.zip"],
         }
         self.merge_conflict: bool = False
+        self.main_merges: list[str] = []
+        self.aborted_merges: list[str] = []
         self._next_pr_number = 100
         # Commits an agent made locally but did not push, keyed by branch (for deliver_local_work).
         self.local_commits: dict[str, str] = {}
@@ -2460,7 +2468,11 @@ class FakeGitGh:
     def merge_main_into_branch(self, worktree_dir: Path) -> tuple[bool, str]:
         if self.merge_conflict:
             return False, "CONFLICT (content): Merge conflict in src/App.kt"
+        self.main_merges.append(str(worktree_dir))
         return True, "Already up to date."
+
+    def abort_merge(self, worktree_dir: Path) -> None:
+        self.aborted_merges.append(str(worktree_dir))
 
     def revert_via_pr(self, repo: str, local_repo: Path, commit_sha: str) -> tuple[bool, str]:
         branch = f"nightshift/revert-{commit_sha}"

@@ -470,6 +470,51 @@ async def test_ci_review_retries_once_on_invalid_citations_and_blocks_if_still_i
 
 
 @pytest.mark.asyncio
+async def test_invalid_review_hands_off_to_another_independent_reviewer(tmp_path: Path) -> None:
+    """Stop audit M3: a reviewer that stays invalid after its retry hands over to another independent AI."""
+    with Store(tmp_path / "rev_handoff.db") as store:
+        store.migrate()
+        _, contract = _seed_task(store, task_id="t-handoff", branch="feat/handoff")
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/handoff", number=202, head_sha="sha_202")
+        wt = tmp_path / "wt"
+        (wt / "src").mkdir(parents=True)
+        (wt / "src" / "main.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        vcs.worktrees["feat/handoff"] = wt
+        vcs.changed_files["feat/handoff"] = ["src/main.ts"]
+        codex_bad = FakeRunner(
+            name="codex",
+            responses=[
+                RunnerResult(rc=0, stdout="not json", stderr=""),
+                RunnerResult(rc=0, stdout="still not json", stderr=""),
+            ],
+        )
+        claude_ok = FakeRunner(name="claude", responses=[RunnerResult(rc=0, stdout=_approve_json(), stderr="")])
+        ci_mgr = CiPipelineManager(
+            vcs, store, Scheduler(store, QuotaLedger(store)),
+            {"agy": FakeRunner.success("agy"), "codex": codex_bad, "claude": claude_ok},
+        )
+        res = await ci_mgr.watch_and_heal(
+            repo="owner/repo",
+            local_repo=tmp_path,
+            worktree_dir=wt,
+            phase_id="p1",
+            phase_title="P1",
+            branch="feat/handoff",
+            pr_number=202,
+            initial_engine="agy",
+            risk=RiskAssessment(level="low"),
+            task_contract=contract,
+            contributing_providers={"google"},
+        )
+        assert len(codex_bad.calls) == 2
+        assert len(claude_ok.calls) == 1
+        assert res.passed is True
+        assert res.reviewer_engine == "claude"
+        assert res.reviewer_provider == "anthropic"
+
+
+@pytest.mark.asyncio
 async def test_ci_review_fixer_provider_excluded_from_re_review(tmp_path: Path) -> None:
     """If agy (google) coded and codex (openai) fixed a P1, re-review MUST exclude both google and openai."""
     with Store(tmp_path / "rev_fixer.db") as store:

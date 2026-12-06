@@ -96,3 +96,30 @@ def test_safety_stops_are_never_retried(tmp_path: Path) -> None:
         for reason, expected in cases.items():
             store.get_parked = lambda _pid, r=reason: {"reason": r}  # type: ignore[method-assign]
             assert engine._is_transient_park(phase) is expected, reason
+
+
+def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None:
+    with Store(tmp_path / "refresh.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/moved", number=31)
+        engine = _engine(store, vcs, FakeRunner(name="agy"))
+        project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        phase = PhaseDefinition(id="pm", title="Moved phase", branch="feat/moved")
+        store.get_parked = lambda _pid: {"reason": "Merge failed: base branch was modified"}  # type: ignore[method-assign]
+        assert engine._needs_main_refresh(phase) is True
+
+        engine._refresh_branch_from_main(project, phase, tmp_path)
+        assert vcs.main_merges == [str(tmp_path)]
+        assert vcs.checkpoints and vcs.checkpoints[-1]["branch"] == "feat/moved"
+
+        vcs.merge_conflict = True
+        before = len(vcs.checkpoints)
+        engine._refresh_branch_from_main(project, phase, tmp_path)
+        assert vcs.aborted_merges == [str(tmp_path)], "a conflicted merge is undone"
+        assert len(vcs.checkpoints) == before, "conflict markers are never committed or pushed"
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert "branch.refreshed" in kinds and "branch.refresh_conflict" in kinds
+
+        store.get_parked = lambda _pid: {"reason": "Diff guard failed"}  # type: ignore[method-assign]
+        assert engine._needs_main_refresh(phase) is False

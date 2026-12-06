@@ -835,6 +835,51 @@ class CiPipelineManager:
                                 outcome="ok" if (rev_res.rc == 0 and not rev_res.timed_out and validated.valid) else "retry",
                             )
 
+                        # Stop audit M3: a reviewer whose output stays invalid after its retry hands the
+                        # review to another independent AI before the phase stops.
+                        if rev_res.rc != 0 or rev_res.timed_out or not validated.valid:
+                            alt_name, alt_runner = self.select_reviewer(
+                                active_engine,
+                                contributing_providers=set(all_contributing_providers) | {rev_provider},
+                                risk_class=effective_risk_class,
+                                task_id=task_id_val,
+                            )
+                            if alt_runner is not None and alt_name and alt_name != rev_engine_name:
+                                logger.info("%s gave an invalid review; %s reviews instead", rev_engine_name, alt_name)
+                                if on_status_change:
+                                    on_status_change(f"REVIEWING ({alt_name})")
+                                rev_engine_name, reviewer = alt_name, alt_runner
+                                rev_provider = provider_for_engine(alt_name)
+                                rev_tier = tier_for_engine(alt_name, explicit_tier=engine_tiers_lookup.get(alt_name) or None)
+                                rev_t2 = active_time()
+                                rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                                await asyncio.sleep(0)
+                                rev_elapsed = round(rev_elapsed + (active_time() - rev_t2), 3)
+                                validated = parse_and_validate_review_output(
+                                    rev_res.stdout or "",
+                                    worktree_dir=worktree_dir,
+                                    contract=task_contract,
+                                    reviewer_engine=rev_engine_name,
+                                    reviewer_provider=rev_provider,
+                                    reviewer_tier=rev_tier,
+                                )
+                                if task_id_val:
+                                    alt_raw = rev_res.stdout if rev_res.rc == 0 else rev_res.stderr
+                                    alt_tin, alt_tout = parse_cli_usage(alt_raw or "")
+                                    alt_row = self.store.get_engine(alt_name)
+                                    self.economics.record_ledger_event(
+                                        task_id=task_id_val,
+                                        role="reviewer",
+                                        engine_id=alt_name,
+                                        provider=rev_provider,
+                                        model=str(alt_row.get("model") or "") if alt_row else getattr(reviewer, "model", "") or alt_name,
+                                        risk_class=effective_risk_class,
+                                        tokens_in=alt_tin or (len(review_prompt) // 4),
+                                        tokens_out=alt_tout or (len(alt_raw or "") // 4),
+                                        wall_seconds=round(active_time() - rev_t2, 3),
+                                        outcome="ok" if (rev_res.rc == 0 and not rev_res.timed_out and validated.valid) else "retry",
+                                    )
+
                         if rev_res.rc != 0 or rev_res.timed_out or not validated.valid:
                             err_detail = "; ".join(validated.errors) if validated.errors else f"rc={rev_res.rc}"
                             return CiWatchResult(
