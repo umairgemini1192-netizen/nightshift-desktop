@@ -508,6 +508,8 @@ export interface PipelineTaskItem {
   ciRequirements?: PipelineCiRequirements;
   /** Live CI readings recorded while the engine watched this task's pull request. Not merge evidence. */
   ciObservations?: PipelineCiObservation[];
+  /** The head the CI watcher read most recently (moves past headSha after a fix push). Display only. */
+  ciWatchHeadSha?: string;
   ciProvider?: "circleci" | "github_actions" | "unknown";
   tokensEstimate: number;
   ciMinutesEstimate: number;

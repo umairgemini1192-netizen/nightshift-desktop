@@ -92,6 +92,23 @@ def _observation_item(o: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _watch_head_sha(observations: list[dict[str, Any]], task_head: str) -> str:
+    """The head the CI watcher is on now, which moves past ``tasks.head_sha`` after a CI fix push.
+
+    Display only: ``tasks.head_sha`` (what the merge gate checks) changes only when the watch passes.
+    The watcher always reads the task's head first, so a newer head counts only when it was read after
+    the task's head. With no reading of the task's head yet (the head moved on), the task's head stays.
+    """
+    def key(o: dict[str, Any]) -> tuple[str, int]:
+        return (str(o.get("observed_at") or ""), int(o.get("id") or 0))
+
+    own = [key(o) for o in observations if str(o.get("head_sha") or "") == task_head]
+    if not task_head or not own or not observations:
+        return task_head
+    latest = max(observations, key=key)
+    return str(latest.get("head_sha") or "") if key(latest) > max(own) else task_head
+
+
 def _verified_release_assets(store: Any, release: dict[str, Any]) -> list[str]:
     """Asset file names recorded by a passed smoke test for this release tag on its exact merge commit.
 
@@ -439,6 +456,7 @@ class PipelineLedgerService:
             # first start; the current stage cannot have begun before the phase's latest start.
             stage_start = later_ts(stage_start, self._store.latest_event_ts("phase.started", str(t.get("phase_id") or "")))
 
+            observations = self._store.list_ci_observations(tid)
             task_payload = {
                 "id": tid,
                 "phaseId": str(t["phase_id"]),
@@ -463,7 +481,8 @@ class PipelineLedgerService:
                     clock_start=stage_start,
                 ),
                 "evidence": ev_items,
-                "ciObservations": [_observation_item(o) for o in self._store.list_ci_observations(tid)],
+                "ciObservations": [_observation_item(o) for o in observations],
+                "ciWatchHeadSha": _watch_head_sha(observations, str(t.get("head_sha") or "")),
                 "ciRequirements": _ci_requirements(project_row),
                 "ciProvider": _ci_provider(project_row),
                 "tokensEstimate": tokens_total,

@@ -281,7 +281,8 @@ export function buildLiveReading(task: PipelineTaskItem, repo: string | null, of
   if (offline || all.length === 0) return { status: "none", rows: [] };
   const inRepo = repo ? all.filter((o) => o.repo.toLowerCase() === repo.toLowerCase()) : [];
   if (inRepo.length === 0) return { status: "other_repo", rows: [] };
-  const head = task.headSha ?? "";
+  // Follow the commit the watcher is on now: after a CI fix push it is newer than the task's head.
+  const head = task.ciWatchHeadSha || task.headSha || "";
   const current = inRepo.filter((o) => sameFullSha(o.headSha, head));
   if (current.length === 0) return { status: "older_head", rows: [] };
   const rows = [...current]

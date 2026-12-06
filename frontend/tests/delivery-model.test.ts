@@ -277,6 +277,13 @@ describe("buildCiSummary", () => {
       expect(live([obs()], REPO, true).status).toBe("none");
     });
 
+    it("follows the commit the watcher is on after a fix push", () => {
+      const readings = [obs({ status: "failed" }), obs({ headSha: OTHER, observedSha: OTHER, status: "running" })];
+      const r = buildLiveReading(task({ ciObservations: readings, ciWatchHeadSha: OTHER }), REPO, false);
+      expect(r.status).toBe("current");
+      expect(r.rows.map((x) => x.state)).toEqual(["running"]);
+    });
+
     it("drops provider links on foreign hosts", () => {
       expect(live([obs({ detailsUrl: "https://evil.example/x" })]).rows[0].url).toBeNull();
     });

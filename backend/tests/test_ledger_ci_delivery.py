@@ -97,3 +97,20 @@ def test_evidence_item_exposes_job_metadata_and_tolerates_old_rows() -> None:
     ]
     old = _evidence_item({**row, "metadata_json": "not json"})
     assert old["provider"] == "" and old["artifacts"] == []
+
+
+def test_watch_head_follows_a_fix_push_but_not_an_unread_head() -> None:
+    from nightshift.modules.pipeline_ledger import _watch_head_sha
+
+    old, new = "a" * 40, "b" * 40
+    rows = [
+        {"id": 1, "head_sha": old, "observed_at": "2026-12-06T10:00:00Z"},
+        {"id": 2, "head_sha": new, "observed_at": "2026-12-06T10:05:00Z"},
+    ]
+    # The watcher read the fix commit after the task's head: follow it.
+    assert _watch_head_sha(rows, old) == new
+    # The task's head moved on and has no reading yet: keep it (older readings stay "older head").
+    assert _watch_head_sha(rows[:1], new) == new
+    # Nothing newer than the task's head: keep it.
+    assert _watch_head_sha(rows[:1], old) == old
+    assert _watch_head_sha([], old) == old
