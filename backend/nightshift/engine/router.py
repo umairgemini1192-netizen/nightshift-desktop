@@ -614,6 +614,7 @@ class Router:
                                     reason=decision.reason,
                                     step_id=step_id,
                                     scores_json=json.dumps(decision.scores),
+                                    role="implementer", provider=provider_for_engine(decision.runner), model=decision.model,
                                 )
                                 return decision
 
@@ -648,6 +649,7 @@ class Router:
                     chosen=decision.chosen_id,
                     reason=decision.reason,
                     step_id=step_id,
+                    role="implementer", provider=provider_for_engine(decision.runner), model=decision.model,
                 )
                 return decision
         else:
@@ -694,6 +696,7 @@ class Router:
             reason=decision.reason,
             step_id=step_id,
             scores_json=json.dumps(decision.scores),
+            role="implementer", provider=provider_for_engine(decision.runner), model=decision.model,
         )
         return decision
 
@@ -917,6 +920,7 @@ class Router:
                     reason=reason,
                     step_id=step_id,
                     scores_json=json.dumps({matched["eng_id"]: 1.0}),
+                    role=norm_role, provider=matched["provider"], model=matched["model"],
                 )
                 return PipelineRouteDecision(
                     blocked=False,
@@ -940,7 +944,7 @@ class Router:
             if fail_reason is None:
                 fail_reason = "engine not found in catalogue"
             reason = f"Owner override {target_override} rejected: {fail_reason}"
-            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id)
+            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
             return PipelineRouteDecision(
                 blocked=True,
                 reason=reason,
@@ -951,7 +955,7 @@ class Router:
         if not eligible:
             summary_reasons = "; ".join(f"{k}: {v}" for k, v in list(excluded_reasons.items())[:5])
             reason = f"No eligible engine for {norm_role}/{norm_risk} ({summary_reasons or 'catalogue empty'})"
-            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id)
+            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
             return PipelineRouteDecision(
                 blocked=True,
                 reason=reason,
@@ -1018,7 +1022,7 @@ class Router:
         else:
             if norm_risk in ("high_risk", "governance"):
                 reason = f"No Standard/Gold engine meets reliability threshold ({thresh:.0%}) for {norm_risk}"
-                self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id)
+                self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
                 return PipelineRouteDecision(
                     blocked=True,
                     reason=reason,
@@ -1043,6 +1047,7 @@ class Router:
             reason=reason,
             step_id=step_id,
             scores_json=json.dumps(scores_map),
+            role=norm_role, provider=chosen["provider"], model=chosen["model"],
         )
         return PipelineRouteDecision(
             blocked=False,

@@ -746,6 +746,16 @@ def _migration_015_ci_observations(conn: sqlite3.Connection) -> None:
     )""")
 
 
+def _migration_016_router_decision_roles(conn: sqlite3.Connection) -> None:
+    """Record which role, provider and model each routing decision was for, so the app can show it."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='router_decisions'").fetchone():
+        return
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(router_decisions)")}
+    for column in ("role", "provider", "model"):
+        if column not in cols:
+            conn.execute(f"ALTER TABLE router_decisions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -762,6 +772,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (13, "013_archive_request_reason", _migration_013_archive_request_reason),
     (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
     (15, "015_ci_observations", _migration_015_ci_observations),
+    (16, "016_router_decision_roles", _migration_016_router_decision_roles),
 ]
 
 
@@ -1590,15 +1601,19 @@ class Store:
         reason: str,
         step_id: int | None = None,
         scores_json: str = "{}",
+        *,
+        role: str = "",
+        provider: str = "",
+        model: str = "",
     ) -> int:
         now = _utc_now()
         with self._conn:
             cur = self._conn.execute(
                 """
-                INSERT INTO router_decisions (step_id, chosen, reason, scores_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO router_decisions (step_id, chosen, reason, scores_json, created_at, role, provider, model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (step_id, chosen, reason, scores_json, now),
+                (step_id, chosen, reason, scores_json, now, role or "", provider or "", model or ""),
             )
             assert cur.lastrowid is not None
             return int(cur.lastrowid)

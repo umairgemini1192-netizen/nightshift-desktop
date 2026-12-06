@@ -1488,6 +1488,32 @@ class BridgeAPI:
                 },
             }
 
+        if method == "engines.inventory":
+            from nightshift.engine.inventory import build_engine_inventory
+
+            router = self._get_router()
+
+            def has_credentials(engine_id: str) -> bool:
+                if engine_id == "zai-glm-flash":
+                    return bool(os.environ.get("ZAI_API_KEY"))
+                return bool(
+                    self._creds.get_secret(f"api_key_{engine_id}")
+                    or self._creds.get_secret(engine_id)
+                    or os.environ.get(f"{engine_id.upper()}_API_KEY")
+                )
+
+            return {
+                "ok": True,
+                "data": build_engine_inventory(
+                    self._store,
+                    self._quota,
+                    latest_logins=self._store.get_latest_login_checks(),
+                    free_only=PipelineEconomics(self._store).is_free_only_mode(),
+                    is_installed=router.is_engine_installed,
+                    has_credentials=has_credentials,
+                ),
+            }
+
         if method == "engines.getLedger":
             entries = self._store.get_ledger_entries(limit=50)
             raw_decisions = self._store.list_router_decisions(limit=20)
@@ -1498,6 +1524,9 @@ class BridgeAPI:
                     "timestamp": str(d.get("created_at", ""))[11:16] or "",
                     "chosen": d["chosen"],
                     "reason": d["reason"],
+                    "role": d.get("role") or "",
+                    "provider": d.get("provider") or "",
+                    "model": d.get("model") or "",
                 }
                 for d in raw_decisions
             ]

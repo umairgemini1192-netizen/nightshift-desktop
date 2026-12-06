@@ -266,6 +266,31 @@ export interface RouterDecision {
   timestamp: string;
   chosen: string;
   reason: string;
+  /** Role the decision was for (coder, reviewer, ...); empty for older decisions. */
+  role?: string;
+  provider?: string;
+  model?: string;
+}
+
+export type InventoryRole = "planner" | "coder" | "triage" | "fixer" | "reviewer";
+
+/** One AI engine in the "Who can do what" table (engines.inventory). */
+export interface EngineInventoryRow {
+  engineId: string;
+  runner: string;
+  provider: string;
+  tier: string;
+  model: string;
+  enabled: boolean;
+  installed: boolean;
+  signedIn: string;
+  signedInOk: boolean;
+  limit: string;
+  limitOk: boolean;
+  ready: boolean;
+  /** First thing that stops this engine; empty when ready. */
+  blocker: string;
+  roles: Record<InventoryRole, { ok: boolean; reason: string }>;
 }
 
 export interface ProjectConfigItem {
