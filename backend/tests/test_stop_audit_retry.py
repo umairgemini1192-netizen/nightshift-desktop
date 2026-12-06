@@ -1,0 +1,98 @@
+"""Stop audit M1: a phase parked by a temporary problem is tried again later in the same run."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from nightshift.engine.logins import LoginHealthChecker
+from nightshift.engine.planner import PhaseDefinition
+from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+from nightshift.engine.vcs import FakeGitGh
+from nightshift.events import EventBus
+from nightshift.quota.ledger import QuotaLedger
+from nightshift.runners.fake import FakeRunner
+from nightshift.store import Store
+
+
+def _ok_login_runner(cmd: list[str], timeout: int) -> tuple[int, str, str, bool]:
+    return 0, "Logged in", "", False
+
+
+def _engine(store: Store, vcs: FakeGitGh, runner: FakeRunner) -> EngineStateMachine:
+    quota = QuotaLedger(store)
+    logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+    engine = EngineStateMachine(store, EventBus(store), quota, vcs=vcs, runners={"agy": runner}, login_checker=logins)
+    engine._wait_step_seconds = 0.01
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_worktree_hiccup_is_retried_in_the_same_run(tmp_path: Path) -> None:
+    with Store(tmp_path / "retry.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        runner = FakeRunner(name="agy", on_call=lambda *a: vcs.add_pr("feat/retry", number=21))
+        engine = _engine(store, vcs, runner)
+        engine._park_retry_delays = (0.02, 0.02, 0.02)
+        real_prepare = vcs.prepare_worktree
+        calls = {"n": 0}
+
+        def flaky_prepare(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("disk briefly busy")
+            return real_prepare(*args, **kwargs)
+
+        vcs.prepare_worktree = flaky_prepare  # type: ignore[method-assign]
+        project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            await engine.execute_plan(project, [PhaseDefinition(id="pr1", title="Retry phase", branch="feat/retry")])
+
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert "park.retry_scheduled" in kinds
+        assert "phase.retrying" in kinds
+        assert calls["n"] >= 2, "the worktree was prepared again on the retry"
+        assert runner.calls, "the retried phase went on to code"
+
+
+@pytest.mark.asyncio
+async def test_retry_stops_after_the_last_try(tmp_path: Path) -> None:
+    with Store(tmp_path / "giveup.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+        engine._park_retry_delays = (0.01, 0.01, 0.01)
+
+        def broken_prepare(*args, **kwargs):
+            raise OSError("disk full")
+
+        vcs.prepare_worktree = broken_prepare  # type: ignore[method-assign]
+        project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            await engine.execute_plan(project, [PhaseDefinition(id="pr2", title="Broken phase", branch="feat/broken")])
+
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert kinds.count("phase.retrying") == 3
+        assert "run.finished" in kinds
+        assert str((store.get_parked("pr2") or {}).get("reason") or "").startswith("Worktree creation failed")
+
+
+def test_safety_stops_are_never_retried(tmp_path: Path) -> None:
+    with Store(tmp_path / "safety.db") as store:
+        store.migrate()
+        engine = _engine(store, FakeGitGh(), FakeRunner(name="agy"))
+        phase = PhaseDefinition(id="ps", title="Safety phase", branch="feat/safety")
+        cases = {
+            "Diff guard failed: files outside the allowed list": False,
+            "Exhausted implementer attempts without valid delivery": False,
+            "Runaway protection: max AI invocations per run reached": False,
+            "Pre-flight failed: network unreachable": True,
+            "Merge failed: GitHub returned 502": True,
+        }
+        for reason, expected in cases.items():
+            store.get_parked = lambda _pid, r=reason: {"reason": r}  # type: ignore[method-assign]
+            assert engine._is_transient_park(phase) is expected, reason

@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -66,6 +66,32 @@ from nightshift.runners.template import TemplateRunner
 from nightshift.store import Store
 
 logger = logging.getLogger(__name__)
+
+# Park reasons and task block reasons that can clear by themselves, so the run tries the phase again later
+# (docs/STOP_AUDIT.md M1). Safety stops are deliberately absent.
+PARK_RETRY_DELAYS_SECONDS: tuple[float, ...] = (300.0, 900.0, 2700.0)
+TRANSIENT_PARK_PREFIXES: tuple[str, ...] = (
+    "Pre-flight failed",
+    "Worktree creation failed",
+    "No open PR found after implementation delivery",
+    "Merge failed",
+    "No eligible engine available",
+)
+TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
+    "pr_reconcile_blocked",
+    "ambiguous_remote_operation",
+    "ci_results_unreadable",
+    "evidence_step_failed",
+    "evidence_download_failed",
+    "evidence_publish_failed",
+    "evidence_body_failed",
+    "evidence_rerun_failed",
+    "look_review_failed",
+    "no_look_reviewer",
+    "no_independent_reviewer",
+    "no_fixer_available",
+    "invalid_review_output",
+})
 
 WORKTREE_ROOT = Path(os.environ.get("TEMP", os.environ.get("TMP", "/tmp"))) / "nightshift-worktrees"
 
@@ -281,6 +307,12 @@ class EngineStateMachine:
         )
         self.release_mgr = ReleaseManager(vcs=self.vcs, smoke_runner=smoke_runner)
 
+        # Stop audit M2: how long and how often a phase may wait out engine cooldowns before parking.
+        self._max_cooldown_wait_seconds = 6 * 3600
+        self._max_cooldown_waits = 3
+        # Phases parked by a temporary problem get tried again later in the same run (docs/STOP_AUDIT.md M1).
+        self._park_retry_delays: tuple[float, ...] = PARK_RETRY_DELAYS_SECONDS
+        self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
         self._pause_requested = False
@@ -684,6 +716,11 @@ class EngineStateMachine:
                 # Update deck data & morning digest after each phase
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
 
+            if not stopped_emitted:
+                stopped_emitted = await self._retry_transient_parks(
+                    project, ordered_phases, phases_by_id, plan_id, parked_ids, completed_ids, summary_rows,
+                )
+
         finally:
             set_keep_awake(False)
             lock.release()
@@ -764,6 +801,93 @@ class EngineStateMachine:
             except Exception:
                 logger.warning("Could not record the morning digest warning.", exc_info=True)
 
+    def _is_transient_park(self, phase: PhaseDefinition) -> bool:
+        """True when the phase is parked by a problem that can clear by itself (network, GitHub, CI, cooldown).
+
+        Safety stops (diff guard, weakened tests, owner approval, governance, contract changes) never match.
+        """
+        parked = self.store.get_parked(phase.id) or {}
+        if not parked or parked.get("dismissed_at"):
+            return False
+        reason = str(parked.get("reason") or "")
+        if any(reason.startswith(prefix) for prefix in TRANSIENT_PARK_PREFIXES):
+            return True
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+        return task.get("status") == "BLOCKED" and str(task.get("block_reason") or "") in TRANSIENT_BLOCK_REASONS
+
+    async def _retry_transient_parks(
+        self,
+        project: ProjectConfig,
+        ordered_phases: list[PhaseDefinition],
+        phases_by_id: dict[str, PhaseDefinition],
+        plan_id: str,
+        parked_ids: set[str],
+        completed_ids: set[str],
+        summary_rows: list[dict[str, Any]],
+    ) -> bool:
+        """Try temporarily parked phases again after 5, 15 and 45 minutes. True when Stop or Pause ended the run."""
+        total = len(self._park_retry_delays)
+        for attempt, delay in enumerate(self._park_retry_delays, start=1):
+            retry = [p for p in ordered_phases if p.id in parked_ids and self._is_transient_park(p)]
+            if not retry:
+                return False
+            at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).strftime("%H:%M UTC")
+            titles = ", ".join(p.title for p in retry)
+            self.events.emit(Event(
+                kind="park.retry_scheduled",
+                level="info",
+                plain_text=f"{len(retry)} parked phase(s) hit a temporary problem. Trying again at {at} (try {attempt} of {total}): {titles}.",
+                payload={"project_id": project.id, "phase_ids": [p.id for p in retry], "attempt": attempt, "delay_seconds": delay},
+            ))
+            self._set_activity(f"Waiting until {at} to retry {titles}", project_id=project.id)
+            if not await self._wait_interruptible(delay):
+                return self._end_wait_for_owner(project)
+            for phase in retry:
+                if self._stop_requested or self._pause_requested:
+                    return self._end_wait_for_owner(project)
+                self._set_activity(f"Retrying {phase.title}", phase_id=phase.id, phase_title=phase.title)
+                pf_ok, pf_msg = self.pre_flight_checks(project)
+                if not pf_ok:
+                    self._park_phase(project.id, phase, reason=f"Pre-flight failed: {pf_msg}", next_step="Fix pre-flight issue")
+                    continue
+                self.events.emit(Event(
+                    kind="phase.retrying",
+                    level="info",
+                    plain_text=f"Trying {phase.title} again (try {attempt} of {total}) after a temporary problem.",
+                    phase_id=phase.id,
+                    payload={"project_id": project.id, "attempt": attempt},
+                ))
+                base_branch = resolve_base_branch(phase, phases_by_id, parked_ids - {phase.id}, default_base="main")
+                self._phase_task = asyncio.create_task(self._execute_phase(
+                    project, phase, plan_id, base_branch,
+                    dependencies_merged=all(dep in completed_ids for dep in phase.depends_on),
+                ))
+                try:
+                    row = await self._phase_task
+                finally:
+                    self._phase_task = None
+                summary_rows.append(row)
+                if row["status"] == "PAUSED":
+                    return True
+                if row["status"] in ("COMPLETED", "MERGED") and self.vcs.find_merged_pr(project.repo, phase.branch):
+                    parked_ids.discard(phase.id)
+                    completed_ids.add(phase.id)
+                self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
+        return False
+
+    def _end_wait_for_owner(self, project: ProjectConfig) -> bool:
+        """Stop or Pause pressed during a retry wait: end the run the same way a phase boundary does."""
+        if self._pause_requested:
+            self._pause_reason = "owner_pause"
+            return True
+        self.events.emit(Event(
+            kind="run.stopped",
+            plain_text="Stop requested while waiting to retry a parked phase. Halting cleanly.",
+            level="info",
+            payload={"project_id": project.id},
+        ))
+        return True
+
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)
         self.events.emit(Event(
@@ -805,6 +929,17 @@ class EngineStateMachine:
             owner_approval_required=phase.owner_approval_required,
             require_codex_review=bool(phase.require_codex_review),
         )
+
+    async def _wait_interruptible(self, seconds: float) -> bool:
+        """Sleep up to ``seconds`` in short steps; False when Pause or Stop was pressed meanwhile."""
+        remaining = max(0.0, float(seconds))
+        while remaining > 0:
+            if self._stop_requested or self._pause_requested:
+                return False
+            step = min(self._wait_step_seconds, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+        return not (self._stop_requested or self._pause_requested)
 
     def _sync_review_requirement(self, task: dict[str, Any], phase: PhaseDefinition) -> dict[str, Any]:
         """Carry the phase's current Codex-review setting (Plan Builder) onto an existing task.
@@ -1083,6 +1218,7 @@ class EngineStateMachine:
             prompt_path.write_text(prompt_body, encoding="utf-8")
 
             implement_attempts = 0
+            cooldown_waits = 0
             diff_guard_retries = 0
             delivered = False
             pending_choice = None
@@ -1139,14 +1275,29 @@ class EngineStateMachine:
                 if not choice:
                     # All engines exhausted, blocked by safeguards, or cooling down
                     earliest = self.quota.earliest_cooldown_expiry()
-                    earliest_str = earliest.strftime("%H:%M") if earliest else "soon"
+                    earliest_str = earliest.strftime("%H:%M UTC") if earliest else "soon"
+                    wait_s = (earliest - datetime.now(timezone.utc)).total_seconds() if earliest else 0.0
+                    # Capacity, not a failure (stop audit M2): wait out the cooldown and carry on.
+                    if earliest and 0 < wait_s <= self._max_cooldown_wait_seconds and cooldown_waits < self._max_cooldown_waits:
+                        cooldown_waits += 1
+                        implement_attempts -= 1  # waiting is not a coding attempt
+                        self.events.emit(Event(
+                            kind="quota.waiting",
+                            plain_text=f"Every eligible engine is cooling down. Waiting until {earliest_str}, then continuing {phase.title}.",
+                            phase_id=phase.id,
+                        ))
+                        if await self._wait_interruptible(wait_s + 30):
+                            continue
+                    route = getattr(self.scheduler, "last_route_decision", None)
+                    blocker = str(getattr(route, "reason", "") or "").strip()
+                    detail = blocker or f"cooldown, budget, or routing safeguard; earliest reset {earliest_str}"
                     self.events.emit(Event(
                         kind="quota.exhausted",
-                        plain_text=f"No eligible engine available (cooldown, budget, or routing safeguard). Earliest reset: {earliest_str}.",
+                        plain_text=f"No eligible engine available: {detail}.",
                         phase_id=phase.id,
                     ))
-                    self._park_phase(project.id, phase, reason=f"No eligible engine available (cooldown, budget, or routing safeguard; earliest reset {earliest_str})", next_step="Check budget caps, free-only mode, or resume after cooldown")
-                    return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": f"No eligible engine available (earliest reset {earliest_str})"}
+                    self._park_phase(project.id, phase, reason=f"No eligible engine available: {detail}", next_step="Check budget caps, free-only mode, or the engine ladder, then resume")
+                    return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": f"No eligible engine available: {detail}"}
 
                 active_runner_name = choice.engine
                 runner_obj = self.runners.get(active_runner_name) or self._resolve_runner(active_runner_name)
