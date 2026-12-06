@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { motion, MotionConfig, useReducedMotion } from "framer-motion";
-import { isNotifiableEvent, mapEventToNotification, type NativeEventPayload } from "../bridge";
+import { isNotifiableEvent, mapEventToNotification, onNativeBridgeReady, type NativeEventPayload } from "../bridge";
 import { GlassCard, Skeleton } from "../design";
 import { AuroraCanvas } from "./AuroraCanvas";
 import { CommandPalette } from "./CommandPalette";
@@ -35,6 +35,12 @@ export function Shell() {
   useEffect(() => {
     void reinitializeBridge(location.search);
   }, [location.search, reinitializeBridge]);
+
+  // The desktop app's bridge can arrive after the first render; switch from demo data to it when it does.
+  useEffect(
+    () => onNativeBridgeReady(location.search, () => void reinitializeBridge(location.search)),
+    [location.search, reinitializeBridge],
+  );
 
   useEffect(() => {
     const unsub = bridge.subscribe("*", (payload: unknown) => {
