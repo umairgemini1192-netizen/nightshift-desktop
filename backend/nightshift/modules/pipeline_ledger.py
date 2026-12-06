@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
+from nightshift.engine.pipeline_evidence import DEFAULT_NIGHTSHIFT_REQUIRED_JOBS
 from nightshift.engine.pipeline_economics import (
     GRADUATION_MIN_SAMPLES,
     PIPELINE_STAGES,
@@ -33,6 +35,104 @@ _STATUS_TO_STAGE_INDEX: dict[str, int] = {
     "MERGED": 8,      # RELEASE: merged, publishing and smoke-testing the release
     "RELEASED": 8,    # RELEASE done
 }
+
+
+def _evidence_item(ev: dict[str, Any]) -> dict[str, Any]:
+    """One evidence row for the UI, with the job's provider, link, status and listed artifacts when recorded."""
+    try:
+        meta = json.loads(str(ev.get("metadata_json") or "{}"))
+    except Exception:
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    raw_arts = meta.get("artifacts")
+    artifacts = [
+        {
+            "path": str(a.get("path") or ""),
+            "sizeBytes": int(a.get("size_bytes") or 0),
+            "buildId": str(a.get("build_id") or ""),
+            "url": str(a.get("url") or ""),
+            "scope": str(a.get("scope") or "job"),
+        }
+        for a in (raw_arts if isinstance(raw_arts, list) else [])
+        if isinstance(a, dict)
+    ]
+    return {
+        "id": int(ev["id"]),
+        "kind": str(ev["kind"]),
+        "source": str(ev["source"]),
+        # Full id: delivery claims compare whole commit ids, never prefixes.
+        "commitSha": str(ev["commit_sha"] or ""),
+        "durationSeconds": float(ev.get("duration_seconds") or 0.0),
+        "verified": bool(ev.get("verified")),
+        "rejectionReason": str(ev.get("rejection_reason") or ""),
+        "buildId": str(ev.get("build_id") or ""),
+        "jobStatus": str(meta.get("status") or ""),
+        "provider": str(meta.get("provider") or ""),
+        "detailsUrl": str(meta.get("details_url") or ""),
+        "workflowRunId": str(meta.get("workflow_run_id") or ""),
+        "workflowRunJobCount": int(meta.get("workflow_run_job_count") or 1),
+        "artifacts": artifacts,
+    }
+
+
+def _verified_release_assets(store: Any, release: dict[str, Any]) -> list[str]:
+    """Asset file names recorded by a passed smoke test for this release tag on its exact merge commit.
+
+    Empty when the release has no task, no recorded artifact checksum, or no verified smoke-test evidence
+    on the release's merge commit. Names are only ever taken from recorded evidence, never guessed.
+    """
+    task_id = str(release.get("task_id") or "")
+    merge_sha = str(release.get("merge_sha") or "")
+    if not task_id or not merge_sha or not str(release.get("artifact_sha256") or ""):
+        return []
+    if str(release.get("smoke_status") or "") != "passed":
+        return []
+    names: list[str] = []
+    for ev in store.list_evidence_for_task(task_id):
+        if str(ev.get("kind")) != "smoke_test" or str(ev.get("source")) != f"release:{release['tag']}":
+            continue
+        if not ev.get("verified") or str(ev.get("commit_sha") or "") != merge_sha:
+            continue
+        try:
+            paths = json.loads(str(ev.get("artifact_paths_json") or "[]"))
+        except Exception:
+            paths = []
+        names = [str(p) for p in paths if isinstance(p, str) and p and "/" not in p and "\\" not in p]
+    return names
+
+
+def _ci_requirements(project: dict[str, Any] | None) -> dict[str, Any]:
+    """The CI jobs the merge gate requires for this project, resolved exactly as the gate resolves them.
+
+    ``source`` is "project" for an explicit list, "default" when the gate falls back to NightShift's built-in
+    list, and "unknown" when the project cannot be read (so the UI must not claim anything is complete).
+    """
+    if not project:
+        return {"jobs": [], "source": "unknown"}
+    try:
+        raw = json.loads(str(project.get("required_ci_jobs_json") or "null"))
+    except Exception:
+        raw = None
+    if isinstance(raw, list) and raw:
+        return {"jobs": [str(j) for j in raw], "source": "project"}
+    return {"jobs": list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS), "source": "default"}
+
+
+def _ci_provider(project: dict[str, Any] | None) -> str:
+    """"circleci", "github_actions" or "unknown", from project configuration and the local checkout."""
+    if not project:
+        return "unknown"
+    if str(project.get("release_workflow") or "").strip().lower() == "circleci":
+        return "circleci"
+    root = Path(str(project.get("local_path") or ""))
+    has_circle = (root / ".circleci" / "config.yml").is_file()
+    has_gha = (root / ".github" / "workflows").is_dir()
+    if has_circle and not has_gha:
+        return "circleci"
+    if has_gha and not has_circle:
+        return "github_actions"
+    return "unknown"
 
 
 def _build_stage_segments(task: dict[str, Any], attempts: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -302,18 +402,8 @@ class PipelineLedgerService:
                 None,
             )
 
-            ev_items = [
-                {
-                    "id": int(ev["id"]),
-                    "kind": str(ev["kind"]),
-                    "source": str(ev["source"]),
-                    "commitSha": str(ev["commit_sha"])[:7],
-                    "durationSeconds": float(ev.get("duration_seconds") or 0.0),
-                    "verified": bool(ev.get("verified")),
-                    "rejectionReason": str(ev.get("rejection_reason") or ""),
-                }
-                for ev in evidence
-            ]
+            ev_items = [_evidence_item(ev) for ev in evidence]
+            project_row = self._store.get_project(str(t.get("project_id") or "")) if t.get("project_id") else None
 
             attempt_items = [
                 {
@@ -346,6 +436,7 @@ class PipelineLedgerService:
                 "riskClass": str(t["risk_class"]),
                 "prNumber": t.get("pr_number"),
                 "headSha": str(t.get("head_sha") or ""),
+                "mergeSha": str(t.get("merge_sha") or ""),
                 "contractSha256": str(t.get("contract_sha256") or "")[:12],
                 "contributingProviders": contrib_providers,
                 "reviewerProvider": reviewer_provider,
@@ -360,6 +451,8 @@ class PipelineLedgerService:
                     clock_start=stage_start,
                 ),
                 "evidence": ev_items,
+                "ciRequirements": _ci_requirements(project_row),
+                "ciProvider": _ci_provider(project_row),
                 "tokensEstimate": tokens_total,
                 "ciMinutesEstimate": ci_minutes,
                 "costUsdEstimate": cost_usd_est,
@@ -433,7 +526,9 @@ class PipelineLedgerService:
                 "tag": str(r["tag"]),
                 "repo": str(r["repo"]),
                 "taskId": r.get("task_id"),
-                "mergeSha": str(r.get("merge_sha") or "")[:7],
+                "mergeSha": str(r.get("merge_sha") or ""),
+                "artifactSha256": str(r.get("artifact_sha256") or ""),
+                "assetNames": _verified_release_assets(self._store, r),
                 "previousGoodTag": r.get("previous_good_tag"),
                 "smokeStatus": str(r.get("smoke_status") or "pending"),
                 "smokeDetail": str(r.get("smoke_detail") or ""),

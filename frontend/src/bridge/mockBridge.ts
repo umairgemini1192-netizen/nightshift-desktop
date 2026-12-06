@@ -1,3 +1,4 @@
+import { applyDeliveryFixture } from "./deliveryFixtures";
 import { LEDGER_ERRORS, LEDGER_INTERVALS, LEDGER_SUMMARY, LESSON_FIXTURES, SCENARIO_FIXTURES } from "./fixtures";
 import type {
   AppSnapshot,
@@ -1202,7 +1203,7 @@ export class MockBridge implements Bridge {
               stageStartedAt: new Date(Date.now() - 125000).toISOString(),
               riskClass: "business_logic",
               prNumber: 32,
-              headSha: "8c2f41a9e0b1",
+              headSha: "8c2f41a9e0b14d7a3c5e6f708192a3b4c5d6e7f8",
               contractSha256: "f4a21c90e8b3",
               contributingProviders: ["google"],
               reviewerProvider: "openai",
@@ -1219,9 +1220,9 @@ export class MockBridge implements Bridge {
                 { id: "RELEASE", label: "Release", role: "releaser", executor: "Plain code", status: "pending" },
               ],
               evidence: [
-                { id: 1, kind: "ci_check", source: "circleci:desktop-backend", commitSha: "8c2f41a", durationSeconds: 42.5, verified: true, rejectionReason: "" },
-                { id: 2, kind: "screenshot", source: "playwright:1440x900", commitSha: "8c2f41a", durationSeconds: 28.0, verified: true, rejectionReason: "" },
-                { id: 3, kind: "diff_guard", source: "verify:allowed_globs", commitSha: "8c2f41a", durationSeconds: 1.2, verified: true, rejectionReason: "" },
+                { id: 1, kind: "ci_check", source: "circleci:desktop-backend", commitSha: "8c2f41a9e0b14d7a3c5e6f708192a3b4c5d6e7f8", durationSeconds: 42.5, verified: true, rejectionReason: "" },
+                { id: 2, kind: "screenshot", source: "playwright:1440x900", commitSha: "8c2f41a9e0b14d7a3c5e6f708192a3b4c5d6e7f8", durationSeconds: 28.0, verified: true, rejectionReason: "" },
+                { id: 3, kind: "diff_guard", source: "verify:allowed_globs", commitSha: "8c2f41a9e0b14d7a3c5e6f708192a3b4c5d6e7f8", durationSeconds: 1.2, verified: true, rejectionReason: "" },
               ],
               tokensEstimate: 34200,
               ciMinutesEstimate: 4.8,
@@ -1427,6 +1428,8 @@ export class MockBridge implements Bridge {
           live.worktreeLastChangeAt = new Date(Date.now() - (stalled ? 2_940_000 : 300_000)).toISOString();
           live.idleLimitSeconds = 1200;
         }
+        const deliveryKind = new URLSearchParams(window.location.search).get("delivery");
+        if (deliveryKind) applyDeliveryFixture(overview, deliveryKind);
         return overview as T;
       }
 

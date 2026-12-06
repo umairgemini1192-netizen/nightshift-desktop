@@ -80,6 +80,10 @@ class CiJobCheck:
     branch: str = ""
     workflow_run_id: str = ""
     workflow_run_job_count: int = 1
+    # Display-only provenance (never read by validate_ci_evidence): which CI service reported the job,
+    # and the provider's own page for it. Empty when the provider could not be established.
+    provider: str = ""  # "circleci" | "github_actions" | ""
+    details_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -629,6 +633,21 @@ def persist_ci_evidence(
                 "compat_mode": job.compat_mode,
                 "branch": job.branch,
                 "expected_commit_sha": commit_sha,
+                "provider": job.provider,
+                "details_url": job.details_url,
+                "workflow_run_id": job.workflow_run_id,
+                "workflow_run_job_count": int(job.workflow_run_job_count or 1),
+                "artifacts": [
+                    {
+                        "path": a.path,
+                        "size_bytes": int(a.size_bytes),
+                        "build_id": a.build_id,
+                        "url": a.url,
+                        "scope": a.scope,
+                    }
+                    for a in job.artifacts
+                    if isinstance(a, CiArtifact)
+                ],
             },
             verified=effective_verified,
             rejection_reason=effective_reason,

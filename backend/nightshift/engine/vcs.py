@@ -1109,6 +1109,7 @@ class SubprocessGitGh:
                     details_url = str(run.get("details_url") or run.get("html_url") or "")
                     artifacts: list[CiArtifact] = []
                     gha_run_id = ""
+                    provider = ""
 
                     circle_info = self._resolve_circleci_job(
                         target_url=details_url,
@@ -1129,6 +1130,7 @@ class SubprocessGitGh:
                         eff_status = _map_circleci_status(circle_info.status, "failed")
                         head_oid = circle_info.revision
                         norm_name = circle_info.name if circle_info.verified else norm_name
+                        provider = "circleci"
                     elif name.lower().startswith("ci/circleci:"):
                         # Check claims to be CircleCI without a valid CircleCI URL: fail closed.
                         build_id = ""
@@ -1140,6 +1142,7 @@ class SubprocessGitGh:
                         parsed_gha = _parse_gh_actions_target(details_url, repo)
                         if parsed_gha is not None:
                             run_id, gha_job_id = parsed_gha
+                            provider = "github_actions"
                             if not gha_job_id or (build_id and gha_job_id == build_id):
                                 gha_run_id = run_id
                                 if head_oid == commit_sha:
@@ -1162,6 +1165,8 @@ class SubprocessGitGh:
                             is_gate_job=norm_name in DEFAULT_GATE_JOB_NAMES,
                             branch=branch,
                             workflow_run_id=gha_run_id,
+                            provider=provider,
+                            details_url=details_url if provider else "",
                         )
                     )
             except Exception:
@@ -1193,6 +1198,7 @@ class SubprocessGitGh:
                     artifacts = []
                     resolved_commit_sha = str(st_payload.get("sha") or "")
                     gha_run_id = ""
+                    provider = ""
 
                     circle_info = self._resolve_circleci_job(
                         target_url=target_url,
@@ -1213,6 +1219,7 @@ class SubprocessGitGh:
                         eff_status = _map_circleci_status(circle_info.status, "failed")
                         resolved_commit_sha = circle_info.revision
                         norm_name = circle_info.name if circle_info.verified else norm_name
+                        provider = "circleci"
                     elif ctx.lower().startswith("ci/circleci:"):
                         # Status claims to be CircleCI without a valid CircleCI URL: fail closed.
                         build_id = ""
@@ -1224,6 +1231,7 @@ class SubprocessGitGh:
                         parsed_gha = _parse_gh_actions_target(target_url, repo)
                         if parsed_gha is not None:
                             run_id, gha_job_id = parsed_gha
+                            provider = "github_actions"
                             # Fail closed for GitHub Actions commit statuses until the authoritative
                             # Actions job API verifies job name, job id, workflow run id, status, and head_sha.
                             resolved_commit_sha = ""
@@ -1285,6 +1293,8 @@ class SubprocessGitGh:
                             is_gate_job=norm_name in DEFAULT_GATE_JOB_NAMES,
                             branch=branch,
                             workflow_run_id=gha_run_id,
+                            provider=provider,
+                            details_url=target_url if provider else "",
                         )
                     )
                     seen.add(norm_name)

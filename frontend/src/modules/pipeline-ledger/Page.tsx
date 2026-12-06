@@ -380,7 +380,7 @@ export default function PipelineLedgerPage() {
                                           <span className="font-mono text-text-muted">{ev.source}</span>
                                         </div>
                                         <span className="font-mono text-text-muted ns-tabular">
-                                          {ev.commitSha} · {ev.durationSeconds.toFixed(1)} s
+                                          {ev.commitSha.slice(0, 7)} · {ev.durationSeconds.toFixed(1)} s
                                           {ev.rejectionReason ? ` · ${ev.rejectionReason}` : ""}
                                         </span>
                                       </li>

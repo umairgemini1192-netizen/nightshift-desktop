@@ -1,5 +1,5 @@
 // ds-allow-hardcode: test fixtures (fake commit SHAs and durations), not styling.
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../src/app/store";
@@ -95,7 +95,7 @@ describe("live model", () => {
   it("formats durations and picks the running task first", () => {
     expect(formatDuration(45)).toBe("45s"); // ds-allow-hardcode: duration text, not a motion value
     expect(formatDuration(245)).toBe("4m 05s"); // ds-allow-hardcode: duration text, not a motion value
-    expect(formatDuration(4320)).toBe("1h 12m");
+    expect(formatDuration(4320)).toBe("1h 12m"); // ds-allow-hardcode: duration text, not a motion value
     expect(formatDuration(null)).toBe("--");
     const parked = task("p", ["done", "failed", "pending", "pending"]);
     const running = task("r", ["done", "running", "pending", "pending"]);
@@ -257,7 +257,7 @@ describe("Files changed so far on the running step", () => {
   it("shows the file count and when the last change happened", () => {
     const live = running({ worktreeFilesChanged: 6, worktreeLastChangeAt: "2026-12-05T12:55:00Z" });
     expect(worktreeActivity(live, now)).toEqual({
-      text: expect.stringMatching(/^6 files changed · last change \d\d:\d\d, 5m 00s ago$/),
+      text: expect.stringMatching(/^6 files changed · last change \d\d:\d\d, 5m 00s ago$/), // ds-allow-hardcode: duration text, not a motion value
       stale: false,
     });
     render(<LivePhaseCard task={live} history={[]} nowMs={now} />);
@@ -269,7 +269,7 @@ describe("Files changed so far on the running step", () => {
 
   it("warns when nothing changed for the watchdog's idle limit, whatever the CPU does", () => {
     const live = running({ worktreeFilesChanged: 7, worktreeLastChangeAt: "2026-12-05T12:11:00Z" });
-    expect(worktreeActivity(live, now)).toEqual({ text: "7 files changed · no changes for 49m 00s", stale: true });
+    expect(worktreeActivity(live, now)).toEqual({ text: "7 files changed · no changes for 49m 00s", stale: true }); // ds-allow-hardcode: duration text, not a motion value
     render(<LivePhaseCard task={live} history={[]} nowMs={now} />);
     expect(screen.getByTestId("worktree-activity")).toHaveAttribute("data-stale", "true");
   });
@@ -287,6 +287,104 @@ describe("Files changed so far on the running step", () => {
   });
 });
 
+describe("Mission Control project switching", () => {
+  const SUMMARY = {
+    acceptedChanges30d: 0,
+    costPerAcceptedUsdEst: 0,
+    regressionRatePct: 0,
+    goldSavedTasks: 0,
+    freeOnlyMode: true,
+    monthlyBudget: { spentUsdEst: 0, capUsdEst: 0, monthLabel: "", isEstimate: true },
+    tonightBudget: {
+      freeOnlyMode: true, spentUsdEst: 0, capUsdEst: 0, invocations: 0, maxInvocations: 0,
+      wallHours: 0, maxHours: 0, displayLine: "", isEstimate: true,
+    },
+    isEstimate: true,
+  };
+  const overviewWith = (id: string, pr: number): PipelineLedgerOverview =>
+    ({
+      summary: SUMMARY,
+      activeTasks: [task(id, ["done", "done", "running", "pending"], [], { prNumber: pr, title: `Task ${id}` })],
+      taskLedger: [],
+      modelScores: [],
+      stageMaturity: [],
+      releaseVerifications: [],
+    }) as unknown as PipelineLedgerOverview;
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function setup(overviewFor: (projectId: string | undefined, call: number) => Promise<PipelineLedgerOverview>) {
+    const bridge = new MockBridge("idle");
+    const original = bridge.call.bind(bridge);
+    const calls: Record<string, number> = {};
+    vi.spyOn(bridge, "call").mockImplementation(((method: string, params?: { projectId?: string }) => {
+      if (method === "pipeline_ledger.getOverview") {
+        const key = params?.projectId ?? "";
+        calls[key] = (calls[key] ?? 0) + 1;
+        return overviewFor(params?.projectId, calls[key]);
+      }
+      return original(method as never, params as never);
+    }) as typeof bridge.call);
+    const projects = [
+      { id: "a", name: "A", repo: "owner/a" },
+      { id: "b", name: "B", repo: "owner/b" },
+    ];
+    const select = (activeProjectId: string) =>
+      useAppStore.setState({ bridge, toasts: [], snapshot: { ...useAppStore.getState().snapshot, activeProjectId, projects } });
+    select("a");
+    render(<MemoryRouter><MissionControlPage /></MemoryRouter>);
+    return { select };
+  }
+
+  const prLink = (n: number) => screen.queryByRole("link", { name: new RegExp(`Pull request.*#${n}`) });
+
+  it("shows nothing from the first project while a slow second project loads, then the second project's own data", async () => {
+    const slow = deferred<PipelineLedgerOverview>();
+    const { select } = setup((id) => (id === "b" ? slow.promise : Promise.resolve(overviewWith("ta", 11))));
+    expect(await screen.findByRole("link", { name: /Pull request.*#11/ })).toHaveAttribute("href", "https://github.com/owner/a/pull/11");
+
+    act(() => select("b"));
+    await waitFor(() => expect(prLink(11)).toBeNull());
+    expect(screen.queryByTestId("delivery-repo")).toBeNull();
+
+    await act(async () => slow.resolve(overviewWith("tb", 22)));
+    expect(await screen.findByRole("link", { name: /Pull request.*#22/ })).toHaveAttribute("href", "https://github.com/owner/b/pull/22");
+    expect(prLink(11)).toBeNull();
+  });
+
+  it("shows nothing from the first project when the second project fails to load", async () => {
+    const { select } = setup((id) => (id === "b" ? Promise.reject(new Error("offline")) : Promise.resolve(overviewWith("ta", 11))));
+    expect(await screen.findByRole("link", { name: /Pull request.*#11/ })).toBeInTheDocument();
+
+    act(() => select("b"));
+    await waitFor(() => expect(prLink(11)).toBeNull());
+    expect(screen.queryByTestId("delivery-repo")).toBeNull();
+    expect(screen.queryByRole("link", { name: /owner\/a/ })).toBeNull();
+  });
+
+  it("ignores a late answer for the project that is no longer selected", async () => {
+    const lateA = deferred<PipelineLedgerOverview>();
+    const { select } = setup((id, call) => {
+      if (id === "a") return call === 1 ? lateA.promise : Promise.resolve(overviewWith("ta", 11));
+      return Promise.resolve(overviewWith("tb", 22));
+    });
+    act(() => select("b"));
+    expect(await screen.findByRole("link", { name: /Pull request.*#22/ })).toHaveAttribute("href", "https://github.com/owner/b/pull/22");
+
+    await act(async () => lateA.resolve(overviewWith("ta", 11)));
+    expect(screen.getByRole("link", { name: /Pull request.*#22/ })).toBeInTheDocument();
+    expect(prLink(11)).toBeNull();
+  });
+});
+
 describe("Mission Control live dashboard", () => {
   it("shows live steps, the step ring, the council, delivery links, downloads and scores", async () => {
     const bridge = new MockBridge("idle");
@@ -296,8 +394,10 @@ describe("Mission Control live dashboard", () => {
       prNumber: 41,
       reviewerProvider: "openai",
       stageStartedAt: new Date(Date.now() - 30000).toISOString(),
+      headSha: "d".repeat(40),
+      // No resolved requirements: the passing job is shown as reported, but CI is never called complete.
       evidence: [
-        { id: 1, kind: "ci_check", source: "circleci:desktop-backend", commitSha: "a", durationSeconds: 1, verified: true, rejectionReason: "" },
+        { id: 1, kind: "ci_check", source: "circleci:desktop-backend", commitSha: "d".repeat(40), durationSeconds: 1, verified: true, rejectionReason: "" },
       ],
     });
     const overview: Partial<PipelineLedgerOverview> = {
@@ -352,22 +452,24 @@ describe("Mission Control live dashboard", () => {
 
     expect(await screen.findAllByTestId("council-role")).toHaveLength(3);
 
-    const pr = screen.getByRole("link", { name: /Pull request: #41/ });
+    const pr = screen.getByRole("link", { name: /Pull request.*#41/ });
     expect(pr).toHaveAttribute("href", "https://github.com/owner/app/pull/41");
     expect(pr).toHaveAttribute("target", "_blank");
-    expect(screen.getByRole("link", { name: /CircleCI: 1 check passed/ })).toHaveAttribute(
+    // This fixture carries no resolved requirements, so CI must not be called complete from the rows alone.
+    expect(screen.getByRole("link", { name: /CI: .*Required checks unknown/ })).toHaveAttribute(
       "href",
       "https://github.com/owner/app/pull/41/checks",
     );
-    expect(screen.getAllByTestId("ci-check-chip")[0]).toHaveTextContent("desktop-backend");
+    expect(screen.getByTestId("ci-pre-merge")).toHaveAttribute("data-status", "unknown_requirements");
+    expect(screen.getAllByTestId("ci-check-row")[0]).toHaveTextContent("desktop-backend");
 
     const release = screen.getByTestId("latest-release");
     expect(within(release).getByText("v1.2.0")).toBeInTheDocument();
-    expect(within(release).getByRole("link", { name: /Get the APK/ })).toHaveAttribute(
+    expect(within(release).getByRole("link", { name: /Open this release on GitHub/ })).toHaveAttribute(
       "href",
       "https://github.com/owner/app/releases/tag/v1.2.0",
     );
-    expect(screen.getByRole("link", { name: /Open the checks and artifacts/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Open the checks on GitHub/ })).toBeInTheDocument();
 
     const scores = screen.getByTestId("scores-row");
     expect(within(scores).getByText("14")).toBeInTheDocument();
