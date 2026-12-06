@@ -364,7 +364,14 @@ def test_publish_puts_screenshots_on_the_evidence_branch_only(tmp_path: Path) ->
     ok, msg = ops.publish(repo, head, {"screen-standard.png": PNG})
     assert ok and "already" in msg
     assert git("rev-parse", "main", cwd=remote) == main_before
-    assert git("worktree", "list", cwd=repo).count("\n") == 0  # temporary worktree removed
+    assert git("worktree", "list", cwd=repo).count("\n") == 0  # no temporary worktree
+    # A later phase adds its folder on top: earlier evidence stays, nothing is checked out.
+    other = "d" * 40
+    ok, msg = ops.publish(repo, other, {"screen-compact.png": PNG})
+    assert ok, msg
+    assert git("ls-tree", "--name-only", "evidence", cwd=remote).split() == [head, other]
+    assert git("rev-list", "--count", "evidence", cwd=remote) == "2"
+    assert git("status", "--porcelain", cwd=repo) == ""  # the working copy was never touched
 
 
 @pytest.mark.asyncio

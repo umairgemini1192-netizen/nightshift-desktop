@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -235,13 +236,20 @@ def parse_look_verdict(text: str, engine: str) -> LookVerdict:
 # GitHub, git and CircleCI operations (real implementation; tests pass a fake)
 
 
-def _run(args: list[str], cwd: Path | None = None, timeout: int = 120, stdin: str | None = None) -> tuple[int, str, str]:
+def _run(
+    args: list[str],
+    cwd: Path | None = None,
+    timeout: int = 120,
+    stdin: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
     from nightshift.runners.base import NO_WINDOW
 
     try:
         out = subprocess.run(
             args, cwd=cwd, capture_output=True, timeout=timeout, input=(stdin.encode("utf-8") if stdin is not None else None),
             stdin=None if stdin is not None else subprocess.DEVNULL, creationflags=NO_WINDOW,
+            env={**os.environ, **env} if env else None,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "", str(exc)
@@ -314,34 +322,53 @@ class EvidenceOps:
         return False, last
 
     def _publish_once(self, local_repo: Path, folder: str, files: dict[str, bytes]) -> tuple[bool, str]:
+        """Build the evidence commit with git plumbing on a private index: nothing is checked out.
+
+        The evidence branch keeps every screenshot ever published, so checking it out grows slower
+        with each phase (it passed two minutes on Windows). Writing blobs and a tree directly takes seconds.
+        """
         tmp = Path(tempfile.mkdtemp(prefix="ns-evidence-"))
-        added = False
+        env = {"GIT_INDEX_FILE": str(tmp / "index")}
         try:
-            has_remote = _run(["git", "fetch", "origin", f"+refs/heads/{EVIDENCE_BRANCH}:refs/remotes/origin/{EVIDENCE_BRANCH}"], cwd=local_repo)[0] == 0
-            rc, _, err = _run(["git", "worktree", "add", "--detach", str(tmp), f"origin/{EVIDENCE_BRANCH}" if has_remote else "HEAD"], cwd=local_repo)
-            if rc != 0:
-                return False, f"Could not open the evidence branch: {err.strip()}"
-            added = True
-            if not has_remote:
-                _run(["git", "checkout", "--orphan", "ns-evidence"], cwd=tmp)
-                _run(["git", "rm", "-rfq", "."], cwd=tmp)
-            target = tmp / folder
-            target.mkdir(parents=True, exist_ok=True)
+            remote_ref = f"refs/remotes/origin/{EVIDENCE_BRANCH}"
+            fetched = _run(["git", "fetch", "origin", f"+refs/heads/{EVIDENCE_BRANCH}:{remote_ref}"], cwd=local_repo, timeout=180)
+            parent = ""
+            if fetched[0] == 0:
+                rc, out, _ = _run(["git", "rev-parse", "--verify", "-q", f"{remote_ref}^{{commit}}"], cwd=local_repo)
+                parent = out.strip() if rc == 0 else ""
+            if parent:
+                rc, _, err = _run(["git", "read-tree", parent], cwd=local_repo, env=env)
+                if rc != 0:
+                    return False, f"Could not read the evidence branch: {err.strip()}"
             for name, data in files.items():
-                (target / name).write_bytes(data)
-            _run(["git", "add", "--", folder], cwd=tmp)
-            if _run(["git", "diff", "--cached", "--quiet"], cwd=tmp)[0] == 0:
+                blob_file = tmp / "blob"
+                blob_file.write_bytes(data)
+                rc, sha, err = _run(["git", "hash-object", "-w", str(blob_file)], cwd=local_repo)
+                if rc != 0:
+                    return False, f"Could not store {name}: {err.strip()}"
+                rc, _, err = _run(
+                    ["git", "update-index", "--add", "--cacheinfo", f"100644,{sha.strip()},{folder}/{name}"],
+                    cwd=local_repo, env=env,
+                )
+                if rc != 0:
+                    return False, f"Could not stage {name}: {err.strip()}"
+            rc, tree, err = _run(["git", "write-tree"], cwd=local_repo, env=env)
+            if rc != 0:
+                return False, f"Could not build the evidence tree: {err.strip()}"
+            tree = tree.strip()
+            if parent and _run(["git", "rev-parse", f"{parent}^{{tree}}"], cwd=local_repo)[1].strip() == tree:
                 return True, "Evidence already published."
-            rc, _, err = _run(["git", "commit", "-m", f"evidence: screenshots for {folder[:12]}"], cwd=tmp)
+            commit_args = ["git", "commit-tree", tree, "-m", f"evidence: screenshots for {folder[:12]}"]
+            if parent:
+                commit_args[3:3] = ["-p", parent]
+            rc, commit, err = _run(commit_args, cwd=local_repo)
             if rc != 0:
                 return False, f"Could not commit evidence: {err.strip()}"
-            rc, _, err = _run(["git", "push", "origin", f"HEAD:refs/heads/{EVIDENCE_BRANCH}"], cwd=tmp, timeout=180)
+            rc, _, err = _run(["git", "push", "origin", f"{commit.strip()}:refs/heads/{EVIDENCE_BRANCH}"], cwd=local_repo, timeout=180)
             if rc != 0:
                 return False, f"Could not push the evidence branch: {err.strip()}"
             return True, "Evidence published."
         finally:
-            if added:
-                _run(["git", "worktree", "remove", "--force", str(tmp)], cwd=local_repo)
             shutil.rmtree(tmp, ignore_errors=True)
 
     def rerun_jobs(self, links: Iterable[str]) -> tuple[bool, str]:
