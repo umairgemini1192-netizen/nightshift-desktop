@@ -745,3 +745,19 @@ test("screen-change approval setting: Ask me and Automatic", async ({ page }) =>
   const axe = await new AxeBuilder({ page }).include('[data-testid="screen-approval-setting"]').analyze();
   expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
 });
+test("project picker opens and switches with clicks only", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "dark" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/?scenario=idle", { waitUntil: "networkidle" });
+  await page.locator("main h1").waitFor({ state: "visible" });
+  const trigger = page.getByTestId("project-switcher");
+  await trigger.click();
+  const list = page.getByRole("listbox", { name: "Projects" });
+  await expect(list).toBeVisible();
+  await page.screenshot({ path: path.join(SCREENSHOTS_DIR, "project-picker-open-1440.png"), clip: { x: 0, y: 0, width: 760, height: 260 } });
+  const axe = await new AxeBuilder({ page }).include('[data-testid="project-switcher"]').analyze();
+  expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+  await list.getByRole("option").nth(1).click();
+  await expect(list).toBeHidden();
+  await expect(trigger).toContainText("DriveLift Android");
+});
