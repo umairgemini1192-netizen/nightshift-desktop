@@ -801,7 +801,7 @@ class CiPipelineManager:
                             self.scheduler.record_invocation()
                             if task_id_val:
                                 self.store.increment_task_counter(task_id_val, "review_fix_rounds")
-                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model)
+                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
                             timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
                             if active_engine not in contributing_engines:
                                 contributing_engines.append(active_engine)
@@ -896,7 +896,7 @@ class CiPipelineManager:
                             self.scheduler.record_invocation()
                             if task_id_val:
                                 self.store.increment_task_counter(task_id_val, "review_fix_rounds")
-                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model)
+                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
                             timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
                             if active_engine not in contributing_engines:
                                 contributing_engines.append(active_engine)
