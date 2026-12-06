@@ -475,7 +475,7 @@ def test_requirements_keep_absent_empty_and_configured_apart() -> None:
 
 @pytest.mark.parametrize("raw", [None, "", "[]", json.dumps(["a", "b"]), "not json", ["x"], []])
 def test_ledger_and_gate_resolve_requirements_identically(raw: Any) -> None:
-    jobs, source = resolve_required_ci_jobs(raw)
+    jobs, source = resolve_required_ci_jobs(raw, "o/r")
     project = {"id": "p", "repo": "o/r", "local_path": "x", "required_ci_jobs_json": raw}
     assert ProjectConfig.from_dict(project).required_ci_jobs == jobs
     if source == "empty":
