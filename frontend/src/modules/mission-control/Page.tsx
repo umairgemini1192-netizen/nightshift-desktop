@@ -111,6 +111,12 @@ function NeedsAttentionRow({
   );
 }
 
+function formatTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
+  return String(tokens);
+}
+
 export default function MissionControlPage() {
   const snapshot = useAppStore((s) => s.snapshot);
   const bridge = useAppStore((s) => s.bridge);
@@ -1075,9 +1081,9 @@ export default function MissionControlPage() {
         <GlassCard
           title="AI usage tonight"
           icon="Cpu"
-          className="lg:col-span-4 flex flex-col justify-between"
+          className="lg:col-span-4 flex flex-col"
           action={
-            <span className="text-xs text-text-muted">estimate from local ledger</span>
+            <span className="text-xs text-text-muted">from local ledger</span>
           }
         >
           {(() => {
@@ -1099,7 +1105,7 @@ export default function MissionControlPage() {
 
             return (
               <>
-                <div className="flex flex-col gap-3">
+                <div className="mb-4 flex flex-col gap-3">
                   {[
                     { id: "agy", name: "Antigravity", model: "auto" },
                     { id: "gemini", name: "Gemini CLI", model: "gemini-2.5-pro" },
@@ -1107,35 +1113,29 @@ export default function MissionControlPage() {
                     { id: "claude", name: "Claude Code", model: "claude-3-7-sonnet" },
                   ].map((eng) => {
                     const usage = deck?.usage_tonight?.[eng.id];
-                    const budgetPct = usage?.budgetPct ?? 0;
-                    const barWidth = Math.min(Math.max(budgetPct, 0), 100);
+                    const calls = usage?.invocations ?? 0;
+                    const tokens = usage?.tokens ?? 0;
 
                     return (
-                      <div key={eng.id} className="flex flex-col gap-1">
+                      <div
+                        key={eng.id}
+                        className="border-b border-border-subtle pb-2"
+                        data-testid={`usage-row-${eng.id}`}
+                      >
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-medium text-text-primary">{eng.name}</span>
                           <span className="font-mono text-text-muted ns-tabular">
-                            ~{budgetPct}% budget used (estimate)
+                            {calls === 0
+                              ? "No calls tonight"
+                              : `${calls} ${calls === 1 ? "call" : "calls"}${tokens > 0 ? ` · ${formatTokens(tokens)} tokens` : ""}`}
                           </span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-pill bg-surface-raised overflow-hidden border border-border-subtle">
-                          <div
-                            className={`h-full rounded-pill ${
-                              budgetPct >= 90
-                                ? "bg-status-danger"
-                                : budgetPct >= 70
-                                  ? "bg-status-warning"
-                                  : "bg-accent-primary"
-                            }`}
-                            style={{ width: `${barWidth}%` }}
-                          />
                         </div>
                       </div>
                     );
                   })}
                 </div>
 
-                <div className="mt-4 border-t border-border-subtle pt-3 flex flex-col gap-2">
+                <div className="mt-auto border-t border-border-subtle pt-3 flex flex-col gap-2">
                   <div className="flex items-center justify-between text-xs text-text-secondary">
                     <div className="flex items-center gap-1.5">
                       <Icon name="ArrowRightLeft" size={16} className="text-accent-primary" />

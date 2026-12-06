@@ -41,3 +41,26 @@ def test_deck_reports_recorded_starts_and_first_run_learning(tmp_path):
         assert deck["now"]["learning_eta"] is True
         store.record_duration("implement", "agy", 60)
         assert generate_deck_data(store, "p")["now"]["learning_eta"] is False
+
+
+def test_usage_and_handoffs_count_tonight_only(tmp_path):
+
+    with Store(tmp_path / "usage.db") as store:
+        store.migrate()
+        store.create_project("p", "Project", "owner/repo", str(tmp_path))
+        store.create_plan("plan", "p", "Plan")
+        store.upsert_phase("phase", "plan", "Phase", "feat/phase")
+        old = store.record_ledger_entry("agy", "neon", "run", tokens_in=100, tokens_out=50)
+        store.connection.execute(
+            "UPDATE runner_ledger SET created_at = ? WHERE id = ?", ("2020-01-01T00:00:00+00:00", old)
+        )
+        store.record_ledger_entry("agy", "neon", "run", tokens_in=7, tokens_out=3)
+        store.record_ledger_entry("codex", "o3", "run")
+        store.record_handoff("phase", "agy", "codex", "old", "sha", ts="2020-01-01T00:00:00+00:00")
+        store.record_handoff("phase", "agy", "codex", "tonight", "sha")
+
+        deck = generate_deck_data(store, "p")
+
+        assert deck["usage_tonight"]["agy"] == {"invocations": 1, "tokens": 10}
+        assert deck["usage_tonight"]["codex"]["invocations"] == 1
+        assert deck["handoff_count"] == 1

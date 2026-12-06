@@ -745,3 +745,19 @@ test("screen-change approval setting: Ask me and Automatic", async ({ page }) =>
   const axe = await new AxeBuilder({ page }).include('[data-testid="screen-approval-setting"]').analyze();
   expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
 });
+test("AI usage tonight card: real calls and tokens per engine", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "dark" });
+  for (const width of [1440, 900] as const) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/?scenario=running", { waitUntil: "networkidle" });
+    await page.locator("main h1").waitFor({ state: "visible" });
+    const card = page.locator("section", { has: page.getByRole("heading", { name: "AI usage tonight" }) });
+    await card.scrollIntoViewIfNeeded();
+    await expect(page.getByTestId("usage-row-agy")).toContainText("4 calls · 32k tokens");
+    await expect(page.getByTestId("usage-row-claude")).toContainText("No calls tonight");
+    await expect(card).not.toContainText("budget used");
+    await card.screenshot({ path: path.join(SCREENSHOTS_DIR, `ai-usage-card-${width}.png`) });
+  }
+  const axe = await new AxeBuilder({ page }).include('[data-testid="usage-row-agy"]').analyze();
+  expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+});

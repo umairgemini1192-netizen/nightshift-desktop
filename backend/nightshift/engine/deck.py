@@ -39,6 +39,12 @@ def later_ts(a: Any, b: Any) -> Any:
 NEEDS_YOU_SHOWN = 3
 
 
+def tonight_start(now: datetime | None = None) -> str:
+    """ISO start of "tonight" for usage counts: today's midnight UTC, the boundary the spend line uses."""
+    ref = now or datetime.now(timezone.utc)
+    return ref.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
 def generate_deck_data(
     store: Store,
     project_id: str,
@@ -254,8 +260,9 @@ def generate_deck_data(
                 "status": st,
             })
 
-    # 3. Usage tonight per engine
-    ledger = store.get_ledger_entries(limit=200)
+    # 3. Usage tonight per engine. "Tonight" starts at the same boundary the spend line uses.
+    since = tonight_start()
+    ledger = [e for e in store.get_ledger_entries(limit=5000) if str(e.get("created_at") or "") >= since]
     engine_usage: dict[str, dict[str, int]] = {}
     for entry in ledger:
         eng = entry.get("runner", "unknown")
@@ -265,7 +272,7 @@ def generate_deck_data(
         engine_usage[eng]["tokens"] += int(entry.get("tokens_in", 0)) + int(entry.get("tokens_out", 0))
 
     # 4. Handoffs count
-    handoffs = store.list_handoffs()
+    handoffs = [h for h in store.list_handoffs() if str(h.get("ts") or "") >= since]
     handoff_count = len(handoffs)
 
     # 4b. Gold saved tonight (estimate) (BLUEPRINT 5h)
