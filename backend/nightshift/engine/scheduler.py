@@ -321,7 +321,8 @@ class Scheduler:
                 row_ok = self.is_engine_available(e_id, e_model) if e_id else False
                 if e_id and not row_ok:
                     effective_excluded.add(e_id)
-                    if self.quota_ledger.is_cooling_down(e_runner or e_id, e_model):
+                    cooling_runner = e_runner or e_id
+                    if self.quota_ledger.is_cooling_down(cooling_runner, e_model) or self.quota_ledger.is_cooling_down(cooling_runner):
                         cooldown_excluded.add(e_id)
                 if e_runner:
                     runner_rows_ok.setdefault(e_runner, []).append(row_ok)

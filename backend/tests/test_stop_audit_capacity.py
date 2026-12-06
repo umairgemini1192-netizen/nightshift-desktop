@@ -104,8 +104,7 @@ def test_real_scheduler_cooldown_is_recognised_for_the_wait(tmp_path: Path) -> N
     with Store(tmp_path / "real.db") as store:
         store.migrate()
         engine = _engine(tmp_path, store, FakeGitGh(), FakeRunner(name="agy"))
-        for row in store.list_engines():
-            engine.quota.record_quota_error(str(row["runner"]), str(row.get("model") or ""), "rate limited", cooldown_seconds=7200)
+        # A runner-wide cooldown only (no per-model rows), as a real quota error records it.
         engine.quota.record_quota_error("agy", "", "rate limited", cooldown_seconds=7200)
         choice = engine.scheduler.select_engine(
             phase_id="pr", step_kind="implement", role="coder", allowed_engines={"agy"}, enforce_pipeline_safeguards=True,

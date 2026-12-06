@@ -852,6 +852,9 @@ class EngineStateMachine:
             for phase in retry:
                 if self._stop_requested or self._pause_requested:
                     return self._end_wait_for_owner(project)
+                # The owner may have retired or resumed the phase during the wait: check again before any AI call.
+                if (self.store.get_phase(phase.id) or {}).get("retired_at") or not self._is_transient_park(phase):
+                    continue
                 self._set_activity(f"Retrying {phase.title}", phase_id=phase.id, phase_title=phase.title)
                 pf_ok, pf_msg = self.pre_flight_checks(project)
                 if not pf_ok:
@@ -1044,6 +1047,28 @@ class EngineStateMachine:
                 )
             except Exception:
                 logger.warning("Could not record the conflict fixer's cost for %s.", phase.id, exc_info=True)
+        # Deliver the resolution: a fixer without GitHub access only commits locally. An unfinished merge is
+        # undone instead, so conflict markers are never pushed.
+        if self.vcs.has_unresolved_merge(wt_dir):
+            self.vcs.abort_merge(wt_dir)
+            self.events.emit(Event(
+                kind="branch.refresh_conflict",
+                level="warn",
+                plain_text=f"{phase.title}: {choice.engine} did not finish resolving the conflict with main; nothing was pushed.",
+                phase_id=phase.id,
+                payload={"project_id": project.id},
+            ))
+            return
+        try:
+            self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: resolve conflict with main on {phase.branch}")
+        except Exception as exc:
+            self.events.emit(Event(
+                kind="branch.refresh_conflict",
+                level="warn",
+                plain_text=f"{phase.title}: the conflict resolution could not be pushed: {str(exc)[:200]}",
+                phase_id=phase.id,
+                payload={"project_id": project.id},
+            ))
 
     def _end_wait_for_owner(self, project: ProjectConfig) -> bool:
         """Stop or Pause pressed during a retry wait: end the run the same way a phase boundary does."""

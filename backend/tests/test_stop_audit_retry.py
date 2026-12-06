@@ -134,14 +134,21 @@ async def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None
         before = len(vcs.checkpoints)
         await engine._refresh_branch_from_main(project, phase, tmp_path)
         assert vcs.aborted_merges == [str(tmp_path)], "a conflicted merge is undone"
-        assert len(vcs.checkpoints) == before, "conflict markers are never committed by Night-Shift"
         assert len(fixer.calls) == 1, "an AI gets an explicit round to resolve the conflict"
+        assert len(vcs.checkpoints) == before + 1, "the fixer's resolution is pushed, even if it only committed locally"
         assert recorded == [("task-pm", "google")], "the fixer is recorded as a contributor before it runs"
         assert engine.scheduler.total_invocations_count == 1, "the conflict fix counts against the run's AI call limit"
 
+        vcs.unresolved_merge = True
+        before = len(vcs.checkpoints)
+        await engine._refresh_branch_from_main(project, phase, tmp_path)
+        assert len(fixer.calls) == 2
+        assert len(vcs.checkpoints) == before, "an unfinished resolution is undone, never pushed"
+        vcs.unresolved_merge = False
+
         engine.scheduler.max_run_invocations = engine.scheduler.total_invocations_count
         await engine._refresh_branch_from_main(project, phase, tmp_path)
-        assert len(fixer.calls) == 1, "no conflict fix once the run's AI call limit is reached"
+        assert len(fixer.calls) == 2, "no conflict fix once the run's AI call limit is reached"
         kinds = [e["kind"] for e in store.list_events(limit=-1)]
         assert "branch.refreshed" in kinds and "branch.refresh_conflict" in kinds and "branch.conflict_fix" in kinds
 
@@ -159,3 +166,32 @@ def test_a_retried_park_keeps_its_task_blocked(tmp_path: Path) -> None:
         store.update_task_fields = lambda tid, **kw: updates.append({"id": tid, **kw})  # type: ignore[method-assign]
         engine._keep_retried_task_blocked(phase)
         assert updates == [{"id": "task-pk", "status": "BLOCKED", "blocked_from_status": "VERIFYING"}]
+
+
+@pytest.mark.asyncio
+async def test_a_phase_retired_during_the_wait_is_not_retried(tmp_path: Path) -> None:
+    with Store(tmp_path / "retired.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+        engine._park_retry_delays = (0.01,)
+        calls = {"n": 0}
+
+        def broken_prepare(*args, **kwargs):
+            calls["n"] += 1
+            raise OSError("disk briefly busy")
+
+        vcs.prepare_worktree = broken_prepare  # type: ignore[method-assign]
+        real_wait = engine._wait_interruptible
+
+        async def retire_then_wait(seconds: float) -> bool:
+            store.retire_phase("pt")
+            return await real_wait(seconds)
+
+        engine._wait_interruptible = retire_then_wait  # type: ignore[method-assign]
+        project = ProjectConfig(id="p-stop-audit", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            await engine.execute_plan(project, [PhaseDefinition(id="pt", title="Retired phase", branch="feat/retired")])
+        assert calls["n"] == 1, "a phase retired during the wait gets no further attempt"
+        assert "phase.retrying" not in [e["kind"] for e in store.list_events(limit=-1)]
