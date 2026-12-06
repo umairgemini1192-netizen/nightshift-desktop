@@ -831,6 +831,9 @@ class EngineStateMachine:
         if not parked or parked.get("dismissed_at"):
             return False
         reason = str(parked.get("reason") or "")
+        # A setup park never clears by itself, even when an older task block on the branch looks temporary.
+        if reason == NO_REQUIRED_JOBS_REASON:
+            return False
         if any(reason.startswith(prefix) for prefix in TRANSIENT_PARK_PREFIXES):
             return True
         task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
@@ -868,6 +871,9 @@ class EngineStateMachine:
                     return self._end_wait_for_owner(project)
                 # The owner may have retired or resumed the phase during the wait: check again before any AI call.
                 if (self.store.get_phase(phase.id) or {}).get("retired_at") or not self._is_transient_park(phase):
+                    continue
+                if not project.required_ci_jobs:
+                    self._park_phase(project.id, phase, reason=NO_REQUIRED_JOBS_REASON, next_step="Set the project's required CI jobs")
                     continue
                 self._set_activity(f"Retrying {phase.title}", phase_id=phase.id, phase_title=phase.title)
                 pf_ok, pf_msg = self.pre_flight_checks(project)

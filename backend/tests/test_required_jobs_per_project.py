@@ -74,3 +74,30 @@ def test_phase_parks_before_any_ai_work_when_no_jobs_are_set(tmp_path):
         assert not runner.calls, "no AI call is spent on a phase that could never merge"
         kinds = [e["kind"] for e in store.list_events(limit=-1)]
         assert "park.retry_scheduled" not in kinds
+
+
+def test_setup_park_is_never_retried_even_with_a_stale_transient_task_block(tmp_path):
+    from nightshift.engine.planner import PhaseDefinition
+    from nightshift.engine.state_machine import EngineStateMachine
+    from nightshift.engine.vcs import FakeGitGh
+    from nightshift.events import EventBus
+    from nightshift.quota.ledger import QuotaLedger
+    from nightshift.store import Store
+
+    with Store(tmp_path / "stale.db") as store:
+        store.migrate()
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=FakeGitGh(), runners={})
+        phase = PhaseDefinition(id="pst", title="Stale", branch="feat/stale")
+        store.connection.execute(
+            "INSERT INTO projects (id,name,repo,local_path,created_at,updated_at) VALUES ('p','P','o/r','x','now','now')"
+        )
+        store.connection.execute("INSERT INTO plans (id,project_id,title,created_at,updated_at) VALUES ('plan','p','Plan','now','now')")
+        store.connection.execute("INSERT INTO phases (id,plan_id,title,branch) VALUES ('pst','plan','Stale','feat/stale')")
+        store.connection.commit()
+        store.create_task_with_contract(task_id="task-pst", phase_id="pst", plan_id="plan", title="T", branch="feat/stale")
+        store.connection.execute(
+            "UPDATE tasks SET status='BLOCKED', block_reason='no_independent_reviewer' WHERE id='task-pst'"
+        )
+        store.connection.commit()
+        engine._park_phase("p", phase, reason=NO_REQUIRED_JOBS_REASON, next_step="Set the project's required CI jobs")
+        assert not engine._is_transient_park(phase)
