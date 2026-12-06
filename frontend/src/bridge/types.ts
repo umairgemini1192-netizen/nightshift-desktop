@@ -39,10 +39,13 @@ export type NeedAttentionActionKind =
   | "configure_smoke_test"
   | "open_settings"
   | "open_runs"
+  | "resume_run"
   | "fix_login";
 
 export interface NeedAttentionItem {
   phase_id?: string;
+  /** Plan that owns a parked phase; "resume" starts this plan. */
+  plan_id?: string | null;
   task_id?: string;
   head_sha?: string;
   risk_class?: string;

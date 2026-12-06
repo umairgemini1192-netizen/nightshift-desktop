@@ -143,3 +143,40 @@ describe("Needs your attention long detail", () => {
     expect(screen.getByTestId("needs-attention-detail").textContent).toBe("Short and sweet.");
   });
 });
+
+describe("Parked card that says 'then resume'", () => {
+  it("resumes the run instead of opening Runs & History", async () => {
+    const user = userEvent.setup();
+    seed("Could not publish screenshot evidence.");
+    const snap = useAppStore.getState().snapshot;
+    const item = {
+      phase_id: "p18",
+      project_id: "proj-x",
+      headline: "Phase p18 is parked",
+      detail: "Could not publish screenshot evidence.",
+      action: "Check GitHub access, then resume",
+      action_kind: "resume_run" as const,
+      plan_id: "plan-new",
+    };
+    useAppStore.setState({ snapshot: { ...snap, logins: {}, deck: { ...snap.deck!, needs_you: [item] } } });
+    const bridge = useAppStore.getState().bridge;
+    const calls: Array<[string, unknown]> = [];
+    const original = bridge.call.bind(bridge);
+    bridge.call = (async (method: string, params?: unknown) => {
+      calls.push([method, params]);
+      return original(method as never, params as never);
+    }) as typeof bridge.call;
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Routes>
+          <Route path="/" element={<MissionControlPage />} />
+          <Route path="/runs" element={<p>Runs page</p>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await user.click(screen.getByTestId("attention-indicator"));
+    await user.click(screen.getByRole("button", { name: "Check GitHub access, then resume" }));
+    expect(calls).toContainEqual(["engine.start", { projectId: "proj-x", planId: "plan-new" }]);
+    expect(screen.queryByText("Runs page")).toBeNull();
+  });
+});

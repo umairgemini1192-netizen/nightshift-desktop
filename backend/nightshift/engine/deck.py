@@ -41,6 +41,19 @@ NEEDS_YOU_SHOWN = 3
 
 CALL_EVENTS = ("run", "idle_hang")
 
+DEFAULT_PARK_ACTION = "Inspect logs and resume"
+
+
+def park_action_kind(next_step: str) -> str:
+    """A parked card whose next step ends in "resume" resumes the run; others open Runs & History.
+
+    The default "Inspect logs and resume" still opens Runs, because the owner has to look first.
+    """
+    text = next_step.strip().lower()
+    if text.endswith("resume") and text != DEFAULT_PARK_ACTION.lower():
+        return "resume_run"
+    return "open_runs"
+
 
 def tonight_start(now: datetime | None = None) -> str:
     """ISO start of "tonight" for usage counts: today's midnight UTC, the boundary the spend line uses."""
@@ -191,14 +204,18 @@ def generate_deck_data(
         pid = str(p["phase_id"])
         if pid in seen_ids:
             continue
+        next_step = str(p.get("next_step") or DEFAULT_PARK_ACTION)
+        phase_row = store.get_phase(pid) or {}
         needs_you.append({
             "phase_id": pid,
+            # The plan that owns the phase, so "resume" restarts that plan, not the project's oldest one.
+            "plan_id": phase_row.get("plan_id"),
             "headline": f"Phase {p['phase_id']} is parked",
             "detail": str(p.get("reason", "Needs attention")),
             "parked_at": p.get("parked_at"),
             "dismissable": True,
-            "action": str(p.get("next_step", "Inspect logs and resume")),
-            "action_kind": "open_runs",
+            "action": next_step,
+            "action_kind": park_action_kind(next_step),
         })
         seen_ids.add(pid)
 

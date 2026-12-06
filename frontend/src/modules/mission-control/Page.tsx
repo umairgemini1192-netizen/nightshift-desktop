@@ -340,7 +340,11 @@ export default function MissionControlPage() {
   };
 
   // Handle Start run
-  const handleStartRun = () => {
+  // A parked card's resume names its own plan; plain Start run lets the engine pick.
+  const startPlanRef = useRef<string | null>(null);
+
+  const handleStartRun = (planId: string | null = null) => {
+    startPlanRef.current = planId;
     if (unreadyLogins.length > 0) {
       setReadinessModalOpen(true);
       return;
@@ -350,8 +354,13 @@ export default function MissionControlPage() {
 
   const executeStart = async () => {
     setReadinessModalOpen(false);
+    const planId = startPlanRef.current;
+    startPlanRef.current = null;
     try {
-      await bridge.call("engine.start");
+      await bridge.call(
+        "engine.start",
+        planId ? { projectId: snapshot.activeProjectId, planId } : undefined,
+      );
       pushToast({
         title: "Run started",
         description: "Night-Shift overnight run is now active.",
@@ -386,6 +395,13 @@ export default function MissionControlPage() {
   const handleNeedsAttentionAction = (item: NeedAttentionItem) => {
     const kind = item.action_kind;
     const actionLower = item.action.toLowerCase();
+
+    // "Check GitHub access, then resume": the fix is in place, so the button resumes the run
+    // (Start picks up the parked phase) instead of opening Runs & History, which has no resume.
+    if (kind === "resume_run") {
+      handleStartRun(item.plan_id ?? null);
+      return;
+    }
 
     if (kind === "approve_task" || kind === "approve_combined_governance" || (item.task_id && item.head_sha && actionLower.includes("approve"))) {
       if (!item.task_id || !item.head_sha) {
@@ -760,7 +776,7 @@ export default function MissionControlPage() {
                 variant="primary"
                 size="sm"
                 icon="Play"
-                onClick={handleStartRun}
+                onClick={() => handleStartRun()}
               >
                 Start overnight run
               </Button>
