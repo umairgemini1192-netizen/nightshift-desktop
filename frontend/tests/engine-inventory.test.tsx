@@ -66,3 +66,31 @@ describe("decisionRoleText", () => {
     expect(decisionRoleText({})).toBe("");
   });
 });
+
+describe("Engines page keeps the table current", () => {
+  it("fetches the table again after a budget change", async () => {
+    const { fireEvent, waitFor } = await import("@testing-library/react");
+    const { MemoryRouter } = await import("react-router-dom");
+    const { useAppStore } = await import("../src/app/store");
+    const { MockBridge } = await import("../src/bridge/mockBridge");
+    const { default: EnginesQuotaPage } = await import("../src/modules/engines-quota/Page");
+    const bridge = new MockBridge("idle");
+    const calls: string[] = [];
+    const real = bridge.call.bind(bridge);
+    bridge.call = (async (method: string, args?: unknown) => {
+      calls.push(method);
+      return real(method as never, args as never);
+    }) as typeof bridge.call;
+    useAppStore.setState({ bridge });
+
+    render(
+      <MemoryRouter>
+        <EnginesQuotaPage />
+      </MemoryRouter>,
+    );
+    const slider = await screen.findByLabelText("Weekly budget cap for Codex CLI");
+    await waitFor(() => expect(calls.filter((c) => c === "engines.inventory")).toHaveLength(1));
+    fireEvent.change(slider, { target: { value: "50" } });
+    await waitFor(() => expect(calls.filter((c) => c === "engines.inventory")).toHaveLength(2));
+  });
+});

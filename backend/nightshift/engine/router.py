@@ -378,6 +378,17 @@ class Router:
             )
         return f"{runner} reached its token budget for today; raise it on the Engines page"
 
+    def has_api_key(self, engine_dict: dict[str, Any]) -> bool:
+        """Whether a claude-compatible engine has a usable API key (the one rule routing and the app share)."""
+        eng_id = str(engine_dict.get("id", ""))
+        model = str(engine_dict.get("model", ""))
+        key = (os.environ.get("ZAI_API_KEY") if eng_id == "zai-glm-flash" else
+               self.cred_store.get_secret(f"api_key_{eng_id}") or self.cred_store.get_secret(f"api_key_{model}"))
+        if key:
+            return True
+        # If no custom key set, only available if generic ANTHROPIC_AUTH_TOKEN exists
+        return eng_id != "zai-glm-flash" and bool(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+
     def check_availability(
         self,
         engine_dict: dict[str, Any],
@@ -421,13 +432,8 @@ class Router:
             return False, f"{runner} CLI executable not found on PATH"
 
         # Check required API key for claude-compatible economy engines
-        if runner == "claude-compatible":
-            key = (os.environ.get("ZAI_API_KEY") if eng_id == "zai-glm-flash" else
-                   self.cred_store.get_secret(f"api_key_{eng_id}") or self.cred_store.get_secret(f"api_key_{model}"))
-            if not key:
-                # If no custom key set, only available if generic ANTHROPIC_AUTH_TOKEN exists
-                if eng_id == "zai-glm-flash" or not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-                    return False, f"No API key configured for {eng_id}"
+        if runner == "claude-compatible" and not self.has_api_key(engine_dict):
+            return False, f"No API key configured for {eng_id}"
 
         return True, "Available"
 

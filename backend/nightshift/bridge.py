@@ -1492,25 +1492,15 @@ class BridgeAPI:
             from nightshift.engine.inventory import build_engine_inventory
 
             router = self._get_router()
-
-            def has_credentials(engine_id: str) -> bool:
-                if engine_id == "zai-glm-flash":
-                    return bool(os.environ.get("ZAI_API_KEY"))
-                return bool(
-                    self._creds.get_secret(f"api_key_{engine_id}")
-                    or self._creds.get_secret(engine_id)
-                    or os.environ.get(f"{engine_id.upper()}_API_KEY")
-                )
-
             return {
                 "ok": True,
                 "data": build_engine_inventory(
                     self._store,
                     self._quota,
                     latest_logins=self._store.get_latest_login_checks(),
-                    free_only=PipelineEconomics(self._store).is_free_only_mode(),
                     is_installed=router.is_engine_installed,
-                    has_credentials=has_credentials,
+                    has_api_key=router.has_api_key,
+                    hard_budget=PipelineEconomics(self._store).check_hard_budgets,
                 ),
             }
 

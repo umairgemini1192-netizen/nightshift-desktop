@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from nightshift.engine.inventory import build_engine_inventory
+from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.store import Store
 
@@ -17,15 +18,16 @@ def _store(tmp_path: Path) -> Store:
 
 
 def _inventory(store: Store, *, free_only: bool = False, installed=lambda r: True, creds=lambda e: False):
+    store.set_setting("pipeline.freeOnlyMode", "1" if free_only else "0")
     return {
         row["engineId"]: row
         for row in build_engine_inventory(
             store,
             QuotaLedger(store),
             latest_logins=store.get_latest_login_checks(),
-            free_only=free_only,
             is_installed=installed,
-            has_credentials=creds,
+            has_api_key=creds,
+            hard_budget=PipelineEconomics(store).check_hard_budgets,
         )
     }
 
@@ -77,6 +79,33 @@ def test_free_only_mode_still_lets_claude_review_only(tmp_path):
     assert not row["roles"]["coder"]["ok"]
     assert row["roles"]["coder"]["reason"] == "Paid engine; free-only mode is on"
     assert row["ready"]
+
+
+def test_nightly_cap_blocks_every_role_with_its_reason(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_engine("codex", "codex", "gpt-5")
+    store.record_login_check("codex", "Ready")
+    store.set_setting("budget.maxNightInvocations", "0")
+    row = _inventory(store)["codex"]
+    assert not row["ready"]
+    assert all(not r["ok"] and r["reason"].startswith("Over the night budget: Nightly AI invocation cap reached") for r in row["roles"].values())
+
+
+def test_api_key_uses_the_routers_rule(tmp_path, monkeypatch):
+    from nightshift.engine.router import Router
+
+    store = _store(tmp_path)
+    store.upsert_engine("deepseek", "claude-compatible", "deepseek-v4", cost_tier="economy")
+    router = Router(store, QuotaLedger(store))
+    eng = store.get_engine("deepseek")
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(router.cred_store, "get_secret", lambda key: None)
+    assert not router.has_api_key(eng)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token")
+    assert router.has_api_key(eng)
+    monkeypatch.setattr(router.cred_store, "get_secret", lambda key: "k" if key == "api_key_deepseek-v4" else None)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    assert router.has_api_key(eng), "a key saved under the model name counts, as routing accepts it"
 
 
 def test_economy_engine_on_trial_until_graduated(tmp_path):

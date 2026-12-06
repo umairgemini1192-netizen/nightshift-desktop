@@ -11,7 +11,7 @@ import json
 from typing import Any, Callable
 
 from nightshift.engine.pipeline_contracts import provider_for_engine
-from nightshift.engine.pipeline_economics import is_free_only_engine, is_subscription_reviewer
+from nightshift.engine.pipeline_economics import BudgetCheckResult
 from nightshift.engine.pipeline_review import tier_for_engine
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.store import Store
@@ -23,7 +23,6 @@ ROLES: tuple[tuple[str, str], ...] = (
     ("fixer", "Fix"),
     ("reviewer", "Review"),
 )
-CREDENTIAL_ENGINES = frozenset({"deepseek", "kimi", "glm", "minimax"})
 DEFAULT_RISK = "business_logic"
 
 
@@ -42,10 +41,12 @@ def build_engine_inventory(
     quota: QuotaLedger,
     *,
     latest_logins: dict[str, Any],
-    free_only: bool,
     is_installed: Callable[[str], bool],
-    has_credentials: Callable[[str], bool],
+    has_api_key: Callable[[dict[str, Any]], bool],
+    hard_budget: Callable[..., BudgetCheckResult],
 ) -> list[dict[str, Any]]:
+    """``has_api_key`` and ``hard_budget`` are the router's own checks (``Router.has_api_key`` and
+    ``PipelineEconomics.check_hard_budgets``), so this table never disagrees with routing."""
     """One row per engine: provider, model, the five readiness checks and the five roles."""
     engines = store.list_engines()
     rows: list[dict[str, Any]] = []
@@ -58,9 +59,8 @@ def build_engine_inventory(
         enabled = bool(int(eng.get("enabled", 1)))
 
         installed = is_installed(runner)
-        needs_key = runner == "claude-compatible" or eng_id in CREDENTIAL_ENGINES
-        if needs_key:
-            signed_in_ok = has_credentials(eng_id)
+        if runner == "claude-compatible":
+            signed_in_ok = has_api_key(eng)
             signed_in = "API key saved" if signed_in_ok else "No API key"
         else:
             login = latest_logins.get(eng_id) or latest_logins.get(runner)
@@ -94,8 +94,6 @@ def build_engine_inventory(
         else:
             limit_ok, limit = True, "No daily limit"
 
-        paid_blocked = free_only and not is_free_only_engine(eng_id, runner=runner, cost_tier=tier)
-
         if not enabled:
             blocker = "Turned off by you"
         elif not installed:
@@ -112,8 +110,14 @@ def build_engine_inventory(
             if blocker:
                 roles[role] = {"ok": False, "reason": blocker}
                 continue
-            if paid_blocked and not is_subscription_reviewer(role, runner):
-                roles[role] = {"ok": False, "reason": "Paid engine; free-only mode is on"}
+            # Task-independent hard budgets: free-only mode, the nightly cap and the monthly paid cap.
+            budget = hard_budget(role=role, engine_id=eng_id, runner=runner, cost_tier=tier)
+            if not budget.allowed:
+                if (budget.details or {}).get("free_only_mode"):
+                    reason = "Paid engine; free-only mode is on"
+                else:
+                    reason = f"Over the {budget.scope} budget: {budget.reason}"
+                roles[role] = {"ok": False, "reason": reason}
                 continue
             if tier == "economy":
                 score = store.get_model_score(eng_id, model, role, DEFAULT_RISK)

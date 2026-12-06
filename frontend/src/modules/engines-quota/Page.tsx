@@ -222,9 +222,16 @@ export default function EnginesQuotaPage() {
         ? { ...eng, budget: { ...eng.budget, weekly_percent: value } }
         : eng));
       // A runner-wide row's cap changes the limit shown on its sibling rows: refresh the server's allowances.
-      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      const [fresh, freshInventory] = await Promise.all([
+        bridge.call<EngineItem[]>("engines.list"),
+        bridge.call<EngineInventoryRow[]>("engines.inventory").catch(() => null),
+      ]);
       if (fresh) {
         setEngines(fresh);
+      }
+      // A new budget can open or close roles in the "Who can do what" table, on sibling rows too.
+      if (freshInventory) {
+        setInventory(freshInventory);
       }
       pushToast({
         title: "Budget limit saved",
