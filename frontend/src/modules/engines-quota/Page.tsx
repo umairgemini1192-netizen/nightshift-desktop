@@ -231,6 +231,27 @@ export default function EnginesQuotaPage() {
     }
   };
 
+  const handleDailyRunsChange = async (engineId: string, value: number) => {
+    const runs = Math.max(1, Math.min(200, Math.round(value)));
+    try {
+      await bridge.call("engines.update", {
+        id: engineId,
+        budget: { ...engines.find((eng) => eng.id === engineId)?.budget, max_runs_today: runs },
+      });
+      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      if (fresh) {
+        setEngines(fresh);
+      }
+      pushToast({
+        title: "Daily runs saved",
+        description: `${engineId} may now run up to ${runs} times a day.`,
+        tone: "info",
+      });
+    } catch (err) {
+      pushToast({ title: "Could not save daily runs", description: String(err), tone: "danger" });
+    }
+  };
+
   const handleTestSingleEngine = async (eng: EngineItem) => {
     setTestingEngineId(eng.id);
     try {
@@ -493,6 +514,30 @@ export default function EnginesQuotaPage() {
                   <p id={`budget-limit-${eng.id}`} className="text-xs text-text-muted">
                     {dailyLimitText(eng, budgets[eng.id] ?? (eng.id === "claude" ? 20 : 100))}
                   </p>
+                  {eng.budget?.max_runs_today != null && (
+                    <div className="mt-1 flex items-center justify-between text-xs">
+                      <label htmlFor={`daily-runs-${eng.id}`} className="text-text-muted">
+                        Daily runs:
+                      </label>
+                      <input
+                        id={`daily-runs-${eng.id}`}
+                        key={`daily-runs-${eng.id}-${eng.budget?.max_runs_today ?? ""}`}
+                        type="number"
+                        min={1}
+                        max={200}
+                        step={1}
+                        defaultValue={eng.budget?.max_runs_today ?? ""}
+                        onBlur={(e) => {
+                          const next = Number(e.target.value);
+                          if (next >= 1 && next !== eng.budget?.max_runs_today) {
+                            void handleDailyRunsChange(eng.id, next);
+                          }
+                        }}
+                        aria-label={`Daily runs for ${eng.name}`}
+                        className="w-20 rounded border border-border-subtle bg-surface-elevated px-2 py-1 text-right font-mono text-text-primary ns-tabular"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Skill Score Chips */}
