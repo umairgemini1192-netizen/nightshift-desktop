@@ -28,6 +28,7 @@ from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.engine.pipeline_review import (
     ValidatedReviewResult,
     build_isolated_review_prompt,
+    changed_file_line_counts,
     classify_task_risk,
     parse_and_validate_review_output,
     select_independent_reviewer,
@@ -819,6 +820,7 @@ class CiPipelineManager:
 
                         # Strict input isolation: raw diff + frozen contract ONLY (no PR narrative)
                         review_prompt = build_isolated_review_prompt(
+                            file_line_counts=changed_file_line_counts(diff_text, worktree_dir),
                             contract_canonical_json=contract_json,
                             raw_diff=diff_text,
                             head_sha=checked_sha,
@@ -840,6 +842,7 @@ class CiPipelineManager:
                         if (rev_res.rc != 0 or rev_res.timed_out or not validated.valid) and not rev_res.timed_out:
                             retry_errors = validated.errors or [f"Reviewer exited with rc={rev_res.rc}"]
                             retry_prompt = build_isolated_review_prompt(
+                                file_line_counts=changed_file_line_counts(diff_text, worktree_dir),
                                 contract_canonical_json=contract_json,
                                 raw_diff=diff_text,
                                 head_sha=checked_sha,

@@ -638,6 +638,17 @@ REVIEW_OUTPUT_SCHEMA_DOC = """{
 }"""
 
 
+def changed_file_line_counts(raw_diff: str, worktree_dir: Path) -> dict[str, int]:
+    """Line counts of the files a diff touches, so reviewers cite lines that exist."""
+    counts: dict[str, int] = {}
+    for match in re.finditer(r"^\+\+\+ b/(.+)$", raw_diff, flags=re.MULTILINE):
+        path = match.group(1).strip()
+        exists, line_count, _ = _count_file_lines_safe(worktree_dir, path)
+        if exists:
+            counts[path] = line_count
+    return counts
+
+
 def build_isolated_review_prompt(
     *,
     contract_canonical_json: str,
@@ -646,6 +657,7 @@ def build_isolated_review_prompt(
     max_diff_chars: int = 60000,
     retry_validation_errors: list[str] | None = None,
     standards_section: str = "",
+    file_line_counts: dict[str, int] | None = None,
 ) -> str:
     """Build a strictly input-isolated independent reviewer prompt (AGENT_PIPELINE §9.2).
 
@@ -671,6 +683,14 @@ def build_isolated_review_prompt(
         )
 
     standards_block = f"SHARED REVIEW STANDARDS:\n{standards_section}\n" if standards_section else ""
+    limits_block = ""
+    if file_line_counts:
+        rows = "\n".join(f"- {path}: {count} lines" for path, count in sorted(file_line_counts.items()))
+        limits_block = (
+            "CITATION LIMITS (line counts of changed files in the checked-out worktree; cite whole-file "
+            "line numbers, not positions inside the diff):\n"
+            f"{rows}\n\n"
+        )
     return (
         f"You are an independent cross-provider code reviewer inspecting a repository checkout{sha_note}.\n"
         "You have READ-ONLY access to the checked-out worktree to verify callers and context.\n"
@@ -680,6 +700,7 @@ def build_isolated_review_prompt(
         "RAW GIT DIFF:\n"
         f"```diff\n{packed_diff}\n```\n\n"
         f"{standards_block}"
+        f"{limits_block}"
         "REVIEW RULES:\n"
         "- P1 = blocking defect (bug, crash, data loss, security/privacy flaw, broken accessibility, "
         "trust-boundary bypass, or missing acceptance criterion).\n"
