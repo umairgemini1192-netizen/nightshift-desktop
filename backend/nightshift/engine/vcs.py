@@ -410,6 +410,20 @@ class GitGhClient(Protocol):
     def download_release_assets(self, repo: str, tag: str, dest_dir: Path) -> list[Path]: ...
 
 
+def _branch_point(worktree_dir: Path, base: str) -> str:
+    """Return the commit where the worktree's branch left ``base``.
+
+    Guards must judge only what the branch itself changed. Diffing against the
+    tip of ``base`` also reports every change that landed on main after the
+    branch was cut, which wrongly blames the branch for other people's files.
+    """
+    rc, out, _, _ = run_subprocess_with_timeout(
+        ["git", "merge-base", base, "HEAD"], cwd=worktree_dir, timeout_seconds=30
+    )
+    point = out.strip() if rc == 0 else ""
+    return point or base
+
+
 class SubprocessGitGh:
     """Production implementation calling real `git` and `gh` CLIs."""
 
@@ -1903,12 +1917,14 @@ class SubprocessGitGh:
         return rc == 0 and bool(out.strip())
 
     def get_diff(self, worktree_dir: Path, base: str = "origin/main") -> str:
-        rc, out, _, _ = run_subprocess_with_timeout(["git", "diff", base], cwd=worktree_dir, timeout_seconds=60)
+        rc, out, _, _ = run_subprocess_with_timeout(
+            ["git", "diff", _branch_point(worktree_dir, base)], cwd=worktree_dir, timeout_seconds=60
+        )
         return out if rc == 0 else ""
 
     def list_changed_files(self, worktree_dir: Path, base: str = "origin/main") -> list[str]:
         rc, out, _, _ = run_subprocess_with_timeout(
-            ["git", "diff", "--name-only", "-z", base],
+            ["git", "diff", "--name-only", "-z", _branch_point(worktree_dir, base)],
             cwd=worktree_dir,
             timeout_seconds=60,
             strip_output=False,
@@ -1920,7 +1936,7 @@ class SubprocessGitGh:
         from nightshift.engine.pipeline_contracts import parse_name_status_diff
 
         rc, out, _, _ = run_subprocess_with_timeout(
-            ["git", "diff", "--name-status", "-M", "-C", "-z", base],
+            ["git", "diff", "--name-status", "-M", "-C", "-z", _branch_point(worktree_dir, base)],
             cwd=worktree_dir,
             timeout_seconds=60,
             strip_output=False,
@@ -1937,6 +1953,7 @@ class SubprocessGitGh:
         from nightshift.engine.pipeline_contracts import is_test_file_path
 
         snapshots: dict[str, tuple[str | None, str | None]] = {}
+        base = _branch_point(worktree_dir, base)
         for entry in entries:
             candidate_paths = entry.all_paths()
             if not any(is_test_file_path(p) for p in candidate_paths):
