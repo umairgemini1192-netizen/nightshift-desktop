@@ -240,6 +240,8 @@ def import_queue_json(data_or_str: str | dict[str, Any]) -> dict[str, Any]:
             for k, vals in cfg["required_artifacts_by_job"].items()
             if isinstance(vals, list)
         }
+    if isinstance(cfg.get("gate_ci_jobs"), list):
+        project["gate_ci_jobs"] = [str(j) for j in cfg["gate_ci_jobs"] if str(j).strip()]
     if "min_gate_duration_seconds" in cfg and cfg["min_gate_duration_seconds"] is not None:
         project["min_gate_duration_seconds"] = float(cfg["min_gate_duration_seconds"])
     if "min_build_duration_seconds" in cfg and cfg["min_build_duration_seconds"] is not None:
@@ -402,6 +404,14 @@ def export_queue_json(
             raw_req_arts = None
     if isinstance(raw_req_arts, dict) and raw_req_arts:
         exported["required_artifacts_by_job"] = raw_req_arts
+    raw_gate_jobs = project.get("gate_ci_jobs")
+    if raw_gate_jobs is None and project.get("gate_ci_jobs_json"):
+        try:
+            raw_gate_jobs = json.loads(str(project["gate_ci_jobs_json"]))
+        except Exception:
+            raw_gate_jobs = None
+    if isinstance(raw_gate_jobs, list) and raw_gate_jobs:
+        exported["gate_ci_jobs"] = [str(j) for j in raw_gate_jobs]
     if project.get("min_gate_duration_seconds") is not None:
         exported["min_gate_duration_seconds"] = float(project["min_gate_duration_seconds"])
     if project.get("min_build_duration_seconds") is not None:

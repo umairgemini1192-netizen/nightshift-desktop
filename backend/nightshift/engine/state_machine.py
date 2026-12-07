@@ -32,6 +32,7 @@ from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_contracts import MergeGate, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.engine.pipeline_evidence import (
+    DEFAULT_GATE_JOB_NAMES,
     DEFAULT_MIN_BUILD_DURATION_S,
     DEFAULT_MIN_GATE_DURATION_S,
     DEFAULT_NIGHTSHIFT_REQUIRED_JOBS,
@@ -140,10 +141,16 @@ class ProjectConfig:
     required_artifacts_by_job: dict[str, list[str]] = field(default_factory=dict)
     min_gate_duration_seconds: float = DEFAULT_MIN_GATE_DURATION_S
     min_build_duration_seconds: float = DEFAULT_MIN_BUILD_DURATION_S
+    # Extra quick check jobs (lint/contract) for this project that get the gate minimum duration.
+    gate_ci_jobs: list[str] = field(default_factory=list)
     screenshot_manifest_path: str = ""
     screenshot_job_name: str = ""
     smoke_command: str = ""
     smoke_timeout_seconds: int = 120
+
+    def gate_job_names(self) -> frozenset[str]:
+        """Job names that use the gate minimum duration: the built-in gate jobs plus this project's own."""
+        return DEFAULT_GATE_JOB_NAMES | frozenset(self.gate_ci_jobs)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProjectConfig:
@@ -184,6 +191,16 @@ class ProjectConfig:
         raw_min_build = data.get("min_build_duration_seconds")
         min_build = float(raw_min_build) if raw_min_build is not None else DEFAULT_MIN_BUILD_DURATION_S
 
+        raw_gate_jobs = data.get("gate_ci_jobs")
+        if raw_gate_jobs is None:
+            raw_gate_jobs = data.get("gate_ci_jobs_json")
+        if isinstance(raw_gate_jobs, str):
+            try:
+                raw_gate_jobs = json.loads(raw_gate_jobs) if raw_gate_jobs.strip() else []
+            except Exception:
+                raw_gate_jobs = []
+        gate_jobs = [str(j) for j in raw_gate_jobs if str(j).strip()] if isinstance(raw_gate_jobs, list) else []
+
         out = data.get("output_dir") or data.get("output_folder") or "dist"
         return cls(
             id=str(data["id"]),
@@ -202,6 +219,7 @@ class ProjectConfig:
             required_artifacts_by_job=req_arts,
             min_gate_duration_seconds=min_gate,
             min_build_duration_seconds=min_build,
+            gate_ci_jobs=gate_jobs,
             screenshot_manifest_path=str(data.get("screenshot_manifest_path") or ""),
             screenshot_job_name=str(data.get("screenshot_job_name") or ""),
             smoke_command=str(data.get("smoke_command") or ""),
@@ -1995,6 +2013,7 @@ class EngineStateMachine:
                 current_base_sha=current_base_sha,
                 min_gate_duration_s=project.min_gate_duration_seconds,
                 min_build_duration_s=project.min_build_duration_seconds,
+                gate_job_names=project.gate_job_names(),
             )
             persist_ci_evidence(
                 self.store,
@@ -2665,6 +2684,7 @@ class EngineStateMachine:
                 expected_branch="main",
                 min_gate_duration_s=project.min_gate_duration_seconds,
                 min_build_duration_s=project.min_build_duration_seconds,
+                gate_job_names=project.gate_job_names(),
             )
             if task is not None:
                 persist_ci_evidence(

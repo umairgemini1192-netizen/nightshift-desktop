@@ -211,7 +211,7 @@ class ReleaseManager:
                 art_path = str(getattr(art, "path", "") or "")
                 url = str(getattr(art, "url", "") or "")
                 base = art_path.replace("\\", "/").rsplit("/", 1)[-1]
-                if not base or not url:
+                if not base or not url or base == "SHA256SUMS.txt":
                     continue
                 if not (fnmatch.fnmatch(base, effective_glob) or fnmatch.fnmatch(art_path, effective_glob)):
                     continue

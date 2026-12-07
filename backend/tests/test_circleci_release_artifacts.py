@@ -179,3 +179,28 @@ def test_intact_apk_goes_on_to_the_configured_launch_test(tmp_path: Path) -> Non
     res = mgr.run_launch_smoke_test(artifact_path=apk, tag="v1", smoke_command="emulator-launch {artifact}")
     assert res.passed and res.detail == "launched"
     assert seen == ["emulator-launch {artifact}"]
+
+
+def test_upstream_checksum_manifest_is_never_a_release_file(tmp_path: Path) -> None:
+    mgr, vcs = _mgr()
+    apk_url = "https://x.circle-artifacts.com/out/app-debug.apk"
+    sums_url = "https://x.circle-artifacts.com/out/SHA256SUMS.txt"
+    vcs.ci_artifact_url_bytes[apk_url] = _apk()
+    vcs.ci_artifact_url_bytes[sums_url] = b"0" * 64 + b"  app-debug.apk\n"
+    job = CiJobCheck(
+        name="android-build",
+        status="success",
+        commit_sha=SHA,
+        build_id="77",
+        duration_seconds=300.0,
+        artifacts=[
+            CiArtifact(path="out/app-debug.apk", size_bytes=10, build_id="77", url=apk_url),
+            CiArtifact(path="out/SHA256SUMS.txt", size_bytes=10, build_id="77", url=sums_url),
+        ],
+    )
+    files, sums, _ = mgr.prepare_circleci_artifacts(
+        [job], merge_sha=SHA, required_jobs=["android-build"], work_tmp=tmp_path / "w", artifact_glob="*"
+    )
+    assert [f.name for f in files] == ["app-debug.apk"]
+    assert list(sums) == ["app-debug.apk"]
+    assert vcs.ci_artifact_downloads == [apk_url]
