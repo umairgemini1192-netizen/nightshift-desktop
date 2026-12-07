@@ -746,6 +746,13 @@ def _migration_015_ci_observations(conn: sqlite3.Connection) -> None:
     )""")
 
 
+def _migration_016_project_gate_ci_jobs(conn: sqlite3.Connection) -> None:
+    """Per-project quick check jobs that use the shorter gate minimum duration instead of the build one."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+    if columns and "gate_ci_jobs_json" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN gate_ci_jobs_json TEXT NOT NULL DEFAULT '[]'")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -762,6 +769,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (13, "013_archive_request_reason", _migration_013_archive_request_reason),
     (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
     (15, "015_ci_observations", _migration_015_ci_observations),
+    (16, "016_project_gate_ci_jobs", _migration_016_project_gate_ci_jobs),
 ]
 
 
