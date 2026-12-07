@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,6 +26,11 @@ DESKTOP_SELFTEST_SMOKE_ALIASES = frozenset({DESKTOP_SELFTEST_SMOKE, "builtin:des
 # Static Android package check, run on every released APK *in addition to* the configured
 # install/launch smoke test (AGENT_PIPELINE §9.3). It never substitutes for that launch test.
 APK_PACKAGE_CHECK = "apk-package-check"
+# Launch test run by a CI job on the merge commit, e.g. "circleci-launch:android-launch-smoke": the job
+# installs and opens the exact APK on an emulator and stores its SHA-256 as launch-smoke/launched-apk.sha256.
+CIRCLECI_LAUNCH_PREFIX = "circleci-launch:"
+LAUNCHED_APK_CHECKSUM_NAME = "launched-apk.sha256"
+_CI_FAILED_STATES = frozenset({"failed", "failure", "canceled", "cancelled", "error", "infrastructure_fail", "timedout", "skipped"})
 
 
 def _utc_now() -> str:
@@ -137,6 +143,9 @@ class ReleaseManager:
     ) -> None:
         self.vcs = vcs
         self._smoke_runner = smoke_runner
+        self.ci_poll_seconds: float = 30.0
+        self._clock: Callable[[], float] = time.monotonic
+        self._sleep: Callable[[float], None] = time.sleep
 
     def prepare_verified_artifacts(
         self,
@@ -333,6 +342,8 @@ class ReleaseManager:
         tag: str,
         smoke_command: str,
         timeout_seconds: int = 120,
+        repo: str = "",
+        merge_sha: str = "",
     ) -> SmokeTestResult:
         """Execute the configured runtime launch/smoke test on the published artifact.
 
@@ -361,6 +372,16 @@ class ReleaseManager:
                 status="unavailable",
                 detail=f"Release artifact '{resolved_artifact}' is missing and cannot be smoke-tested.",
                 command=cmd_spec,
+            )
+
+        if cmd_spec.startswith(CIRCLECI_LAUNCH_PREFIX):
+            return self._run_circleci_launch_job(
+                cmd_spec,
+                job_name=cmd_spec[len(CIRCLECI_LAUNCH_PREFIX):].strip(),
+                repo=repo,
+                merge_sha=merge_sha,
+                artifact_path=resolved_artifact,
+                timeout_seconds=timeout_seconds,
             )
 
         if self._smoke_runner is not None:
@@ -525,6 +546,103 @@ class ReleaseManager:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def _run_circleci_launch_job(
+        self,
+        cmd_spec: str,
+        *,
+        job_name: str,
+        repo: str,
+        merge_sha: str,
+        artifact_path: Path,
+        timeout_seconds: int,
+    ) -> SmokeTestResult:
+        """Use a CI job that installed and opened this exact APK on an emulator as the launch test.
+
+        Passes only when the named job succeeded on ``merge_sha`` and the APK checksum it recorded matches
+        the released file byte for byte; anything else fails closed.
+        """
+        def _result(passed: bool, status: str, detail: str) -> SmokeTestResult:
+            return SmokeTestResult(
+                passed=passed,
+                status=status,
+                detail=detail,
+                command=cmd_spec,
+                verified_at=_utc_now() if passed else None,
+            )
+
+        if not job_name:
+            return _result(False, "unavailable", "No CI launch job named in the smoke command.")
+        if not repo or not merge_sha:
+            return _result(False, "unavailable", "The CI launch test needs the repository and merged commit.")
+        expected = compute_sha256(artifact_path)
+        start = self._clock()
+        job = None
+        while True:
+            try:
+                observed = self.vcs.get_commit_ci_checks(repo, merge_sha, branch="main")
+            except Exception:  # transient API error: keep waiting until the timeout
+                observed = []
+            matches = [j for j in observed if j.name == job_name and j.commit_sha == merge_sha]
+            job = matches[-1] if matches else None
+            status = str(getattr(job, "status", "") or "") if job else ""
+            if status == "success":
+                break
+            if status in _CI_FAILED_STATES:
+                return _result(
+                    False,
+                    "failed",
+                    f"Launch test job '{job_name}' {status} on {merge_sha[:7]}: the app did not install and open cleanly.",
+                )
+            if self._clock() - start >= timeout_seconds:
+                state = f"still {status}" if status else "not found"
+                return _result(
+                    False,
+                    "unavailable",
+                    f"Launch test job '{job_name}' is {state} on {merge_sha[:7]} after {int(timeout_seconds)}s.",
+                )
+            self._sleep(self.ci_poll_seconds)
+
+        checksum_art = next(
+            (
+                a for a in (getattr(job, "artifacts", None) or [])
+                if str(getattr(a, "path", "") or "").replace("\\", "/").rsplit("/", 1)[-1] == LAUNCHED_APK_CHECKSUM_NAME
+                and str(getattr(a, "url", "") or "")
+            ),
+            None,
+        )
+        if checksum_art is None:
+            return _result(
+                False,
+                "failed",
+                f"Launch test job '{job_name}' passed but recorded no {LAUNCHED_APK_CHECKSUM_NAME}, so the tested APK is unknown.",
+            )
+        tmp_dir = Path(tempfile.mkdtemp(prefix="nightshift-launch-"))
+        try:
+            try:
+                local = self.vcs.download_ci_artifact(str(checksum_art.url), tmp_dir / LAUNCHED_APK_CHECKSUM_NAME)
+                text = local.read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                return _result(False, "unavailable", f"Could not read the launch test's APK checksum: {exc}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        m = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+        if not m:
+            return _result(False, "failed", f"The launch test's {LAUNCHED_APK_CHECKSUM_NAME} holds no SHA-256.")
+        if m.group(1).lower() != expected.lower():
+            return _result(
+                False,
+                "failed",
+                f"The launch test opened a different APK ({m.group(1)[:12]}) than the one released ({expected[:12]}).",
+            )
+        build = str(getattr(job, "build_id", "") or "")
+        return _result(
+            True,
+            "passed",
+            f"Installed and opened on an Android emulator by CI job '{job_name}'"
+            + (f" (build {build})" if build else "")
+            + f" on {merge_sha[:7]}; the tested APK matches the released file.",
+        )
+
     def verify_and_record_release(
         self,
         *,
@@ -557,6 +675,8 @@ class ReleaseManager:
             tag=tag,
             smoke_command=smoke_command,
             timeout_seconds=timeout_seconds,
+            repo=repo,
+            merge_sha=merge_sha,
         )
 
         db_status = "passed" if res.passed else ("failed" if res.status == "failed" else "pending")
