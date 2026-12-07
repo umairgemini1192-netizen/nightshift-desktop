@@ -126,10 +126,13 @@ class BridgeAPI:
         """Say why a run crashed, in the event and in logs/run-crash.log: the packaged app has no console."""
         import traceback
 
-        detail = f"{type(exc).__name__}: {exc}".strip()
+        from nightshift.engine.verify import redact_secrets
+
+        # Errors can carry credentials (an authenticated remote URL, a token): redact before anything is kept.
+        detail = redact_secrets(f"{type(exc).__name__}: {exc}".strip())
         if len(detail) > 300:
             detail = detail[:297] + "..."
-        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        trace = redact_secrets("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
         try:
             log_dir = Path(self._store.db_path).parent / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)

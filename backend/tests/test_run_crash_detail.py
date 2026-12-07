@@ -36,3 +36,21 @@ def test_long_messages_are_shortened(tmp_path: Path) -> None:
         bridge._record_run_crash(RuntimeError("x" * 1000))
         event = next(e for e in store.list_events(limit=-1) if e["kind"] == "run.failed")
         assert len(event["plain_text"]) < 400
+
+
+def test_credentials_in_the_error_are_redacted_everywhere(tmp_path: Path) -> None:
+    token = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"  # matches the GitHub token pattern (fake value)
+    with Store(tmp_path / "secret.db") as store:
+        store.migrate()
+        bus = EventBus(store)
+        delivered = []
+        bus.subscribe("run.failed", delivered.append)
+        bridge = BridgeAPI(store, bus, ModuleRegistry())
+        bridge._record_run_crash(RuntimeError(f"push failed: https://x-access-token:{token}@github.com/o/r.git"))
+        event = next(e for e in store.list_events(limit=-1) if e["kind"] == "run.failed")
+        assert token not in event["plain_text"]
+        # The payload is what the event pump sends to the window: it must be clean too.
+        assert delivered and token not in str(delivered[0].payload)
+        assert "[REDACTED_SECRET]" in delivered[0].payload["traceback"]
+        log = (tmp_path / "logs" / "run-crash.log").read_text(encoding="utf-8")
+        assert token not in log and "[REDACTED_SECRET]" in log
