@@ -2755,31 +2755,36 @@ class EngineStateMachine:
                     payload={"project_id": project.id},
                 ))
                 return {"phase_id": phase.id, "title": phase.title, "runner": runner, "status": "COMPLETED", "detail": f"Merged PR #{merged_pr.get('number')}; main build passed"}
-            if circleci_main:
-                # Releases are built from a GitHub Actions run's artifacts; publishing from CircleCI
-                # artifacts is not supported yet, so fail closed instead of releasing unverified files.
-                raise RuntimeError(
-                    "Release after merge is not supported for CircleCI-built projects yet; "
-                    "main build passed on CircleCI, release left to the owner"
-                )
             self.store.update_phase(phase.id, status="releasing")
 
             # Durable release reconciliation via remote_operations outbox (AGENT_PIPELINE §4)
             rel_op_key: str | None = None
             asset_op_key: str | None = None
             prepared_artifacts: list[Path] | None = None
+            ci_reference = ""
+            rel_work_tmp = project.output_dir / "temp_download"
+            if circleci_main:
+                # CircleCI-built projects: release the files the required jobs stored on the exact
+                # merge commit, already verified above by the post-merge evidence check.
+                prepared_artifacts, expected_checksums, ci_reference = self.release_mgr.prepare_circleci_artifacts(
+                    post_jobs,
+                    merge_sha=str(merge_sha),
+                    required_jobs=project.required_ci_jobs,
+                    work_tmp=rel_work_tmp,
+                    artifact_glob=project.artifact_glob,
+                )
             if task is not None:
                 t_id = str(task["id"])
                 assert effective_lease is not None
                 # Derive exact required artifact names and SHA-256 checksums from the verified workflow output
                 # before reconciling or adopting any existing GitHub release.
-                rel_work_tmp = project.output_dir / "temp_download"
-                prepared_artifacts, expected_checksums = self.release_mgr.prepare_verified_artifacts(
-                    project.repo,
-                    run_id,
-                    rel_work_tmp,
-                    artifact_glob=project.artifact_glob,
-                )
+                if not circleci_main:
+                    prepared_artifacts, expected_checksums = self.release_mgr.prepare_verified_artifacts(
+                        project.repo,
+                        run_id,
+                        rel_work_tmp,
+                        artifact_glob=project.artifact_glob,
+                    )
                 expected_globs = [project.artifact_glob] if project.artifact_glob else []
                 rel_reconcile = self.task_orchestrator.reconcile_release_for_merge_sha(
                     task_id=t_id,
@@ -3024,6 +3029,8 @@ class EngineStateMachine:
             if prepared_artifacts is not None:
                 publish_kwargs["prepared_artifacts"] = prepared_artifacts
                 publish_kwargs["temp_dir"] = rel_work_tmp
+            if ci_reference:
+                publish_kwargs["ci_reference"] = ci_reference
             with timed_activity(self.events, "release", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):
                 tag, files = self.release_mgr.publish_verified_release(**publish_kwargs)
             if task is not None and rel_op_key and asset_op_key:

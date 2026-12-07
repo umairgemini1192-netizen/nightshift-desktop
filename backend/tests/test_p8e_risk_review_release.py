@@ -1424,7 +1424,7 @@ def test_smoke_test_missing_executable_exit_code_127_is_unavailable(tmp_path: Pa
     """Missing smoke executable returning rc=127 from run_subprocess_with_timeout must be 'unavailable', not 'failed'."""
     vcs = FakeGitGh()
     rel_mgr = ReleaseManager(vcs)
-    art = tmp_path / "app.apk"
+    art = tmp_path / "app.bin"
     art.write_bytes(b"fake-apk")
 
     res = rel_mgr.run_launch_smoke_test(
@@ -2012,7 +2012,7 @@ def test_smoke_test_resolves_relative_artifact_path_and_supports_builtin_alias(
 
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
-    art = dist_dir / "app.apk"
+    art = dist_dir / "app.bin"
     art.write_text("artifact-ok", encoding="utf-8")
 
     monkeypatch.chdir(tmp_path)
@@ -2024,7 +2024,7 @@ def test_smoke_test_resolves_relative_artifact_path_and_supports_builtin_alias(
         '"{artifact}"'
     )
     res = rel_mgr.run_launch_smoke_test(
-        artifact_path=Path("dist/app.apk"),
+        artifact_path=Path("dist/app.bin"),
         tag="v1.0.0-preview.1",
         smoke_command=cmd,
         timeout_seconds=15,

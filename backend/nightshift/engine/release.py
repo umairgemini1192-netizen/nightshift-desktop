@@ -22,10 +22,61 @@ from nightshift.runners.base import run_subprocess_with_timeout
 _CHECKSUM_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 DESKTOP_SELFTEST_SMOKE = "nightshift-desktop-selftest"
 DESKTOP_SELFTEST_SMOKE_ALIASES = frozenset({DESKTOP_SELFTEST_SMOKE, "builtin:desktop-zip-selftest"})
+# Static Android package check, run on every released APK *in addition to* the configured
+# install/launch smoke test (AGENT_PIPELINE §9.3). It never substitutes for that launch test.
+APK_PACKAGE_CHECK = "apk-package-check"
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def check_apk_package(apk_path: Path, *, command: str = APK_PACKAGE_CHECK) -> SmokeTestResult:
+    """Check that an APK is an intact Android package: valid archive, manifest and compiled code."""
+    if apk_path.suffix.lower() != ".apk":
+        return SmokeTestResult(
+            passed=False,
+            status="failed",
+            detail=f"APK check expected an .apk file, got '{apk_path.name}'.",
+            command=command,
+        )
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            bad = zf.testzip()
+            names = set(zf.namelist())
+    except (zipfile.BadZipFile, OSError) as exc:
+        return SmokeTestResult(
+            passed=False,
+            status="failed",
+            detail=f"'{apk_path.name}' is not a readable Android package: {exc}",
+            command=command,
+        )
+    if bad is not None:
+        return SmokeTestResult(
+            passed=False,
+            status="failed",
+            detail=f"'{apk_path.name}' is damaged: entry '{bad}' fails its checksum.",
+            command=command,
+        )
+    missing = []
+    if "AndroidManifest.xml" not in names:
+        missing.append("AndroidManifest.xml")
+    if not any(re.fullmatch(r"classes\d*\.dex", n) for n in names):
+        missing.append("classes.dex")
+    if missing:
+        return SmokeTestResult(
+            passed=False,
+            status="failed",
+            detail=f"'{apk_path.name}' is missing {', '.join(missing)}.",
+            command=command,
+        )
+    return SmokeTestResult(
+        passed=True,
+        status="passed",
+        detail=f"'{apk_path.name}' is an intact Android package with a manifest and compiled code.",
+        command=command,
+        verified_at=_utc_now(),
+    )
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -123,6 +174,64 @@ class ReleaseManager:
         checksums = {art.name: compute_sha256(art) for art in matching_artifacts}
         return matching_artifacts, checksums
 
+    def prepare_circleci_artifacts(
+        self,
+        observed_jobs: list[Any],
+        *,
+        merge_sha: str,
+        required_jobs: list[str],
+        work_tmp: Path,
+        artifact_glob: str = "*.apk",
+    ) -> tuple[list[Path], dict[str, str], str]:
+        """Download release files from CircleCI jobs that passed on the exact merge commit.
+
+        Only jobs named in ``required_jobs`` that report ``success`` on ``merge_sha`` are used, so a
+        release can never be built from another commit or from a failed build. Returns
+        (files, checksums, ci_reference) where ``ci_reference`` names the producing CircleCI build(s).
+        """
+        if not merge_sha:
+            raise RuntimeError("Merged commit SHA is required to release from CircleCI artifacts")
+        if work_tmp.exists():
+            shutil.rmtree(work_tmp, ignore_errors=True)
+        work_tmp.mkdir(parents=True, exist_ok=True)
+        effective_glob = artifact_glob.strip() if artifact_glob else "*"
+        required = {str(j) for j in required_jobs}
+        files: list[Path] = []
+        refs: list[str] = []
+        seen: set[str] = set()
+        for job in observed_jobs:
+            name = str(getattr(job, "name", "") or "")
+            if name not in required:
+                continue
+            if str(getattr(job, "commit_sha", "") or "") != merge_sha:
+                continue
+            if str(getattr(job, "status", "") or "") != "success":
+                continue
+            for art in getattr(job, "artifacts", None) or []:
+                art_path = str(getattr(art, "path", "") or "")
+                url = str(getattr(art, "url", "") or "")
+                base = art_path.replace("\\", "/").rsplit("/", 1)[-1]
+                if not base or not url or base == "SHA256SUMS.txt":
+                    continue
+                if not (fnmatch.fnmatch(base, effective_glob) or fnmatch.fnmatch(art_path, effective_glob)):
+                    continue
+                if base in seen:
+                    raise RuntimeError(
+                        f"Two CircleCI artifacts are both named '{base}'; refusing to guess which one to release"
+                    )
+                seen.add(base)
+                files.append(self.vcs.download_ci_artifact(url, work_tmp / base))
+                build_id = str(getattr(art, "build_id", "") or getattr(job, "build_id", "") or "")
+                ref = f"CircleCI {name}" + (f" build {build_id}" if build_id else "")
+                if ref not in refs:
+                    refs.append(ref)
+        if not files:
+            raise RuntimeError(
+                f"No CircleCI artifact matching '{effective_glob}' from a passing required job on {merge_sha[:7]}"
+            )
+        checksums = {f.name: compute_sha256(f) for f in files}
+        return files, checksums, ", ".join(refs)
+
     def publish_verified_release(
         self,
         repo: str,
@@ -136,13 +245,19 @@ class ReleaseManager:
         temp_dir: Path | None = None,
         run_id: int | None = None,
         prepared_artifacts: list[Path] | None = None,
+        ci_reference: str = "",
     ) -> tuple[str, list[Path]]:
         """Watch post-merge build, download artifacts, compute SHA256, create release, copy to output_dir.
 
+        ``ci_reference`` marks artifacts that were already verified and downloaded from another CI
+        (CircleCI); the GitHub Actions watch is then skipped and the reference goes in the notes.
+
         Returns (tag, list_of_published_files). Never overwrites an existing release tag or asset.
         """
+        if ci_reference and prepared_artifacts is None:
+            raise RuntimeError("A CI reference needs the verified artifacts it refers to")
         # 1. Watch main build workflow
-        if run_id is None:
+        if run_id is None and not ci_reference:
             ok, msg, run_id = self.vcs.watch_workflow_run(
                 repo, branch="main", workflow=workflow_name, timeout_seconds=3600, commit_sha=merge_sha
             )
@@ -181,7 +296,7 @@ class ReleaseManager:
         title = f"{repo.split('/')[-1]} {tag}"
         notes = (
             f"Continuous Auto-Build: {title_note}\n"
-            f"Main CI run: {run_id}\n"
+            f"Main CI run: {ci_reference or run_id}\n"
             f"<!-- nightshift-merge-sha: {merge_sha} -->\n\n"
             f"Checksums:\n```\n" + "\n".join(sums_lines) + "\n```"
         )
@@ -226,6 +341,11 @@ class ReleaseManager:
         launch/smoke check fails.
         """
         cmd_spec = (smoke_command or "").strip()
+        # A damaged APK fails before anything else; an intact one still needs the launch test below.
+        if artifact_path.suffix.lower() == ".apk" and artifact_path.is_file():
+            package = check_apk_package(artifact_path.resolve(), command=cmd_spec or APK_PACKAGE_CHECK)
+            if not package.passed:
+                return package
         if not cmd_spec:
             return SmokeTestResult(
                 passed=False,

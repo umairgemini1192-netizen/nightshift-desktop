@@ -224,21 +224,114 @@ async def test_circleci_check_times_out_and_parks(tmp_path: Path) -> None:
         store.close()
 
 
+def _apk_bytes(*, with_dex: bool = True) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"manifest")
+        if with_dex:
+            zf.writestr("classes.dex", b"dex035")
+        zf.writestr("res/layout/main.xml", b"x")
+    return buf.getvalue()
+
+
+APK_URL = "https://output.circle-artifacts.com/output/job/abc/artifacts/0/drivelift-debug-apk/app-debug.apk"
+
+
+def _jobs_with_apk(sha: str, *, branch: str, url: str = APK_URL) -> list[CiJobCheck]:
+    from nightshift.engine.pipeline_evidence import CiArtifact
+
+    out = []
+    for job in _jobs(sha, branch=branch):
+        if job.name == "desktop-package":
+            job = CiJobCheck(
+                name=job.name,
+                status=job.status,
+                commit_sha=job.commit_sha,
+                build_id=job.build_id,
+                duration_seconds=job.duration_seconds,
+                is_gate_job=job.is_gate_job,
+                branch=job.branch,
+                artifacts=[CiArtifact(path="drivelift-debug-apk/app-debug.apk", size_bytes=2048, build_id=job.build_id, url=url)],
+            )
+        out.append(job)
+    return out
+
+
+def _apk_project(tmp_path: Path, repo: Path, *, smoke: str = "") -> ProjectConfig:
+    project = _project(tmp_path, repo)
+    project.artifact_glob = "*.apk"
+    project.smoke_command = smoke
+    return project
+
+
 @pytest.mark.asyncio
-async def test_circleci_release_after_merge_fails_closed(tmp_path: Path) -> None:
+async def test_circleci_release_publishes_the_apk_but_never_counts_as_released_without_launch_test(tmp_path: Path) -> None:
     vcs = FakeGitGh()
     vcs.add_pr("feat/pm-rel", number=905, head_sha="sha_head_905")
     vcs.commit_ci_checks["sha_head_905"] = _jobs("sha_head_905", branch="feat/pm-rel")
-    vcs.commit_ci_checks[MERGE_SHA] = _jobs(MERGE_SHA, branch="main")
+    vcs.commit_ci_checks[MERGE_SHA] = _jobs_with_apk(MERGE_SHA, branch="main")
+    vcs.ci_artifact_url_bytes[APK_URL] = _apk_bytes()
+    actions_calls = _forbid_actions_lookup(vcs)
+    store, engine = _engine(tmp_path, vcs)
+    try:
+        rows = await engine.execute_plan(
+            _apk_project(tmp_path, _circleci_repo(tmp_path)), [_phase("feat/pm-rel", release=True)], plan_id="plan-pm"
+        )
+        # The APK is published, but with no install/launch smoke test configured the phase must
+        # park as smoke_test_unavailable: the static package check never substitutes for launching.
+        assert rows[0]["status"] == "PARKED", rows[0]
+        assert "No post-release launch/smoke test" in rows[0]["detail"]
+        assert store.get_phase("pm-phase")["status"] != "completed"
+        assert actions_calls == []  # never looked for a GitHub Actions run
+        assert vcs.ci_artifact_downloads == [APK_URL]
+        assert len(vcs.releases) == 1
+        rel = vcs.releases[0]
+        assert {a["name"] for a in rel["assets"]} == {"app-debug.apk", "SHA256SUMS.txt"}
+        assert "CircleCI desktop-package build b-4" in rel["notes"]
+        assert f"nightshift-merge-sha: {MERGE_SHA}" in rel["notes"]
+        assert (tmp_path / "out" / "app-debug.apk").is_file()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_circleci_release_without_apk_artifact_fails_closed(tmp_path: Path) -> None:
+    vcs = FakeGitGh()
+    vcs.add_pr("feat/pm-noapk", number=907, head_sha="sha_head_907")
+    vcs.commit_ci_checks["sha_head_907"] = _jobs("sha_head_907", branch="feat/pm-noapk")
+    vcs.commit_ci_checks[MERGE_SHA] = _jobs(MERGE_SHA, branch="main")  # no artifacts stored
     _forbid_actions_lookup(vcs)
     store, engine = _engine(tmp_path, vcs)
     try:
         rows = await engine.execute_plan(
-            _project(tmp_path, _circleci_repo(tmp_path)), [_phase("feat/pm-rel", release=True)], plan_id="plan-pm"
+            _apk_project(tmp_path, _circleci_repo(tmp_path)), [_phase("feat/pm-noapk", release=True)], plan_id="plan-pm"
         )
         assert rows[0]["status"] == "PARKED", rows[0]
-        assert "CircleCI" in rows[0]["detail"]
+        assert "CircleCI artifact" in rows[0]["detail"]
         assert len(vcs.releases) == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_circleci_release_with_broken_apk_is_blocked_by_apk_check(tmp_path: Path) -> None:
+    vcs = FakeGitGh()
+    vcs.add_pr("feat/pm-bad", number=908, head_sha="sha_head_908")
+    vcs.commit_ci_checks["sha_head_908"] = _jobs("sha_head_908", branch="feat/pm-bad")
+    vcs.commit_ci_checks[MERGE_SHA] = _jobs_with_apk(MERGE_SHA, branch="main")
+    vcs.ci_artifact_url_bytes[APK_URL] = _apk_bytes(with_dex=False)
+    _forbid_actions_lookup(vcs)
+    store, engine = _engine(tmp_path, vcs)
+    try:
+        rows = await engine.execute_plan(
+            _apk_project(tmp_path, _circleci_repo(tmp_path)), [_phase("feat/pm-bad", release=True)], plan_id="plan-pm"
+        )
+        assert rows[0]["status"] == "PARKED", rows[0]
+        assert "classes.dex" in rows[0]["detail"]
+        assert store.get_phase("pm-phase")["status"] != "completed"
     finally:
         store.close()
 
