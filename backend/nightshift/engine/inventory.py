@@ -27,6 +27,11 @@ ROLES: tuple[tuple[str, str], ...] = (
 DEFAULT_RISK = "business_logic"
 
 
+def login_blocks(state: str) -> bool:
+    """The saved login states routing refuses (``Router.check_availability``); anything else may run."""
+    return state in ("Logged out", "Not installed") or state.startswith("Limit reached")
+
+
 def _budget(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -64,7 +69,7 @@ def build_engine_inventory(
             # Routing checks the Claude login first for these engines, then the API key.
             claude_login = latest_logins.get("claude")
             claude_state = str(claude_login.get("state") or "") if claude_login else ""
-            if claude_state in ("Logged out", "Not installed") or claude_state.startswith("Limit reached"):
+            if login_blocks(claude_state):
                 signed_in_ok, signed_in = False, f"Claude login: {claude_state}"
             else:
                 signed_in_ok = has_api_key(eng)
@@ -72,8 +77,10 @@ def build_engine_inventory(
         else:
             login = latest_logins.get(eng_id) or latest_logins.get(runner)
             state = str(login.get("state") or "") if login else ""
-            signed_in_ok = state == "Ready"
-            signed_in = "Signed in" if signed_in_ok else (state or "Not checked yet")
+            # Same rule as routing: only a known-bad state blocks. A tool with no login probe (Qwen) or one
+            # not checked yet may still run, so it is not shown as blocked.
+            signed_in_ok = not login_blocks(state)
+            signed_in = "Signed in" if state == "Ready" else (state or "Not checked yet")
 
         reset_at = quota.get_reset_at(runner, model)
         allowance = quota.daily_run_allowance(runner, eng.get("budget_json") or "{}")
@@ -91,10 +98,12 @@ def build_engine_inventory(
             limit_ok, limit = False, f"Resting until {reset_at.strftime('%H:%M')}"
         elif not within_budget:
             limit_ok = False
+            calls_used_up = allowance["allowed"] is not None and int(allowance["used"] or 0) >= int(allowance["allowed"])
+            # Name the call limit only when it is the one used up; otherwise a token budget blocked it.
             limit = (
                 f"Daily limit used ({allowance['used']} of {allowance['allowed']})"
-                if allowance["allowed"] is not None
-                else "Token budget used"
+                if calls_used_up
+                else "Token budget used for today"
             )
         elif allowance["allowed"] is not None:
             limit_ok, limit = True, f"{allowance['used']} of {allowance['allowed']} calls used"

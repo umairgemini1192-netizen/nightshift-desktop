@@ -167,3 +167,22 @@ def test_shows_the_model_that_really_runs(tmp_path):
     rows = _inventory(store)
     assert rows["codex"]["model"] == ""
     assert rows["claude"]["model"] == "sonnet"
+
+
+def test_tool_without_a_login_probe_is_not_shown_as_blocked(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_engine("qwen", "qwen", "qwen-coder", cost_tier="standard")
+    store.record_login_check("qwen", "Unknown (network)")
+    row = _inventory(store)["qwen"]
+    assert row["signedInOk"] and row["signedIn"] == "Unknown (network)" and row["ready"]
+    store.upsert_engine("fresh", "fresh", "m")
+    assert _inventory(store)["fresh"]["signedIn"] == "Not checked yet" and _inventory(store)["fresh"]["ready"]
+
+
+def test_token_budget_is_named_when_it_is_the_blocker(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_engine("claude", "claude", "sonnet", budget_json=json.dumps({"max_runs_today": 10, "max_tokens_today": 100}))
+    store.record_login_check("claude", "Ready")
+    QuotaLedger(store).record_usage("claude", "sonnet", 60, 40, event="run")
+    row = _inventory(store)["claude"]
+    assert not row["limitOk"] and row["limit"] == "Token budget used for today"
