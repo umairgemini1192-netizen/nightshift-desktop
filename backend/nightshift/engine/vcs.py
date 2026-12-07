@@ -90,19 +90,49 @@ class _SafeCircleRedirectHandler(urllib.request.HTTPRedirectHandler):
 _SAFE_CIRCLE_OPENER = urllib.request.build_opener(_SafeCircleRedirectHandler())
 
 
+ARTIFACT_PROBE_WORKERS = 16
+HTTP_RETRY_ATTEMPTS = 4
+HTTP_RETRY_BACKOFF_SECONDS = (2.0, 5.0, 12.0)
+_HTTP_NO_RETRY_STATUS = frozenset({400, 401, 403, 404, 410, 422})
+
+
+def _with_http_retries(fetch: Callable[[], Any]) -> Any:
+    """Run ``fetch`` and retry transient failures (timeouts, resets, 429, 5xx).
+
+    A missing answer from CircleCI must not be mistaken for "no evidence": one slow
+    or dropped request used to park a whole phase. Definite answers (404, 403, ...)
+    are not retried. After the last attempt the result is still ``None`` (fail closed).
+    """
+    import time as _time
+    import urllib.error as _urlerr
+
+    for attempt in range(HTTP_RETRY_ATTEMPTS):
+        try:
+            return fetch()
+        except _urlerr.HTTPError as exc:
+            if exc.code in _HTTP_NO_RETRY_STATUS:
+                return None
+        except Exception:
+            pass
+        if attempt < HTTP_RETRY_ATTEMPTS - 1:
+            _time.sleep(HTTP_RETRY_BACKOFF_SECONDS[min(attempt, len(HTTP_RETRY_BACKOFF_SECONDS) - 1)])
+    return None
+
+
 def _default_http_json_get(
     url: str,
     headers: dict[str, str],
     timeout: int = 30,
 ) -> dict[str, Any] | None:
     req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
+
+    def _fetch() -> dict[str, Any] | None:
         with _SAFE_CIRCLE_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw)
             return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+
+    return _with_http_retries(_fetch)
 
 
 def _default_http_bytes_get(
@@ -115,11 +145,12 @@ def _default_http_bytes_get(
     if not _is_circleci_host(url):
         req_headers = {k: v for k, v in req_headers.items() if k.lower() != "circle-token"}
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    try:
+
+    def _fetch() -> bytes | None:
         with _SAFE_CIRCLE_OPENER.open(req, timeout=timeout) as resp:
             return resp.read()
-    except Exception:
-        return None
+
+    return _with_http_retries(_fetch)
 
 
 def _default_http_artifact_size(
@@ -802,6 +833,7 @@ class SubprocessGitGh:
             cache_key = (project_slug, auth_build_number)
             if cache_key not in artifacts_cache:
                 collected: list[CiArtifact] = []
+                probe_indexes: list[int] = []
                 page_token = ""
                 for _ in range(10):
                     art_url = f"https://circleci.com/api/v2/project/{project_slug}/{auth_build_number}/artifacts"
@@ -822,15 +854,15 @@ class SubprocessGitGh:
                             if item.get("size_bytes") is not None
                             else item.get("size")
                         )
+                        size_bytes = 0
+                        needs_probe = False
                         if raw_size is not None and not isinstance(raw_size, bool):
                             try:
                                 size_bytes = max(0, int(raw_size))
                             except (TypeError, ValueError):
                                 size_bytes = 0
                         elif dl_url:
-                            size_bytes = self._http_artifact_size(dl_url, headers, 30)
-                        else:
-                            size_bytes = 0
+                            needs_probe = True
                         collected.append(
                             CiArtifact(
                                 path=art_path,
@@ -840,9 +872,25 @@ class SubprocessGitGh:
                                 scope="job",
                             )
                         )
+                        if needs_probe:
+                            probe_indexes.append(len(collected) - 1)
                     page_token = str(art_payload.get("next_page_token") or "")
                     if not page_token:
                         break
+                # Size probes used to run one after another, each with its own timeout. A job
+                # with many artifacts then took many minutes and parked the phase. Probe in parallel.
+                if probe_indexes:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=ARTIFACT_PROBE_WORKERS) as pool:
+                        sizes = list(
+                            pool.map(
+                                lambda i: self._http_artifact_size(collected[i].url, headers, 30),
+                                probe_indexes,
+                            )
+                        )
+                    for idx, size in zip(probe_indexes, sizes):
+                        collected[idx] = replace(collected[idx], size_bytes=size)
                 artifacts_cache[cache_key] = collected
             artifacts = list(artifacts_cache[cache_key])
 
