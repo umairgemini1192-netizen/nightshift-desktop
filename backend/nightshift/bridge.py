@@ -122,6 +122,31 @@ class BridgeAPI:
                 self._engine.request_pause()
             self._run_thread.join()
 
+    def _record_run_crash(self, exc: BaseException) -> None:
+        """Say why a run crashed, in the event and in logs/run-crash.log: the packaged app has no console."""
+        import traceback
+
+        from nightshift.engine.verify import redact_secrets
+
+        # Errors can carry credentials (an authenticated remote URL, a token): redact before anything is kept.
+        detail = redact_secrets(f"{type(exc).__name__}: {exc}".strip())
+        if len(detail) > 300:
+            detail = detail[:297] + "..."
+        trace = redact_secrets("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        try:
+            log_dir = Path(self._store.db_path).parent / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with open(log_dir / "run-crash.log", "a", encoding="utf-8") as fh:
+                fh.write(f"=== {datetime.now().isoformat(timespec='seconds')} ==={chr(10)}{trace}{chr(10)}")
+        except OSError:
+            logger.warning("Could not write the run crash log", exc_info=True)
+        self._events.emit(Event(
+            kind="run.failed",
+            plain_text=f"The run stopped unexpectedly ({detail}). Night-Shift will try to continue it.",
+            level="error",
+            payload={"error": detail, "traceback": trace[-4000:]},
+        ))
+
     def _wait_for_restart(self, project_id: str, store: Store | None = None) -> bool:
         """Wait for transient pauses and the daily crash limit without consuming retries."""
         store = store or self._store
@@ -632,9 +657,9 @@ class BridgeAPI:
                                         config, phases, plan_id=plan["id"], reset_breaker=reset_breaker
                                     )
                                 )
-                            except Exception:
+                            except Exception as exc:
                                 logger.exception("Plan execution failed; scheduling recovery")
-                                self._events.emit(Event(kind="run.failed", plain_text="The run stopped unexpectedly. Night-Shift will try to continue it.", level="error"))
+                                self._record_run_crash(exc)
                                 automatic = True
                                 continue
                             reasons = {task.get("block_reason") for task in recovery_store.list_tasks(status="BLOCKED", project_id=project_id)}
