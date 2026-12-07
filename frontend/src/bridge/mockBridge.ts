@@ -886,12 +886,54 @@ export class MockBridge implements Bridge {
       case "engines.setLadders":
         return { ok: true, ladders: args?.ladders } as T;
 
+      case "engines.inventory": {
+        if (this.snapshot.scenario === "empty") return [] as T;
+        const all = (ok: boolean, reason = "") => ({
+          planner: { ok, reason },
+          coder: { ok, reason },
+          triage: { ok, reason },
+          fixer: { ok, reason },
+          reviewer: { ok, reason },
+        });
+        return [
+          {
+            engineId: "agy", runner: "agy", provider: "google", tier: "standard", model: "gemini-4-hydrogen",
+            enabled: true, installed: true, signedIn: "Signed in", signedInOk: true, limit: "No daily limit", limitOk: true,
+            ready: true, blocker: "", roles: { ...all(true), reviewer: { ok: true, reason: "Only work google did not write" } },
+          },
+          {
+            engineId: "gemini", runner: "gemini", provider: "google", tier: "standard", model: "gemini-2.5-pro",
+            enabled: false, installed: true, signedIn: "Disabled by owner", signedInOk: false, limit: "No daily limit", limitOk: true,
+            ready: false, blocker: "Turned off by you", roles: all(false, "Turned off by you"),
+          },
+          {
+            engineId: "codex", runner: "codex", provider: "openai", tier: "standard", model: "gpt-5.5",
+            enabled: true, installed: true, signedIn: "Signed in", signedInOk: true, limit: "No daily limit", limitOk: true,
+            ready: true, blocker: "", roles: { ...all(true), reviewer: { ok: true, reason: "Only work openai did not write" } },
+          },
+          {
+            engineId: "claude", runner: "claude", provider: "anthropic", tier: "gold", model: "sonnet",
+            enabled: true, installed: true, signedIn: "Signed in", signedInOk: true, limit: "Daily limit used (5 of 5)", limitOk: false,
+            ready: false, blocker: "Daily limit used (5 of 5)", roles: all(false, "Daily limit used (5 of 5)"),
+          },
+          {
+            engineId: "deepseek", runner: "claude-compatible", provider: "deepseek", tier: "economy", model: "deepseek-v4",
+            enabled: true, installed: true, signedIn: "API key saved", signedInOk: true, limit: "No daily limit", limitOk: true,
+            ready: true, blocker: "",
+            roles: {
+              ...all(false, "Still on trial (3 of 10 practice tasks)"),
+              coder: { ok: true, reason: "" },
+            },
+          },
+        ] as T;
+      }
+
       case "engines.getLedger":
         return {
           entries: [],
           routerDecisions: [
-            { id: 1, step: "Phase 4 - Implementation", timestamp: "01:42", chosen: "Codex CLI", reason: "Claude cooling down until 04:30; Antigravity on phase 2." },
-            { id: 2, step: "Phase 3 - Review Gate", timestamp: "01:15", chosen: "Gemini CLI", reason: "Highest review score (94) and standard cost tier." },
+            { id: 1, step: "Phase 4 - Implementation", timestamp: "01:42", chosen: "Codex CLI", reason: "Claude cooling down until 04:30; Antigravity on phase 2.", role: "coder", provider: "openai", model: "gpt-5.5" },
+            { id: 2, step: "Phase 3 - Review Gate", timestamp: "01:15", chosen: "Claude Code", reason: "Codex wrote this branch, so an independent provider reviews it.", role: "reviewer", provider: "anthropic", model: "sonnet" },
             { id: 3, step: "Phase 2 - Implementation", timestamp: "00:40", chosen: "Antigravity", reason: "Primary economy engine for backend modules." },
           ],
           chartData: [

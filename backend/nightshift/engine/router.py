@@ -378,6 +378,17 @@ class Router:
             )
         return f"{runner} reached its token budget for today; raise it on the Engines page"
 
+    def has_api_key(self, engine_dict: dict[str, Any]) -> bool:
+        """Whether a claude-compatible engine has a usable API key (the one rule routing and the app share)."""
+        eng_id = str(engine_dict.get("id", ""))
+        model = str(engine_dict.get("model", ""))
+        key = (os.environ.get("ZAI_API_KEY") if eng_id == "zai-glm-flash" else
+               self.cred_store.get_secret(f"api_key_{eng_id}") or self.cred_store.get_secret(f"api_key_{model}"))
+        if key:
+            return True
+        # If no custom key set, only available if generic ANTHROPIC_AUTH_TOKEN exists
+        return eng_id != "zai-glm-flash" and bool(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+
     def check_availability(
         self,
         engine_dict: dict[str, Any],
@@ -421,13 +432,8 @@ class Router:
             return False, f"{runner} CLI executable not found on PATH"
 
         # Check required API key for claude-compatible economy engines
-        if runner == "claude-compatible":
-            key = (os.environ.get("ZAI_API_KEY") if eng_id == "zai-glm-flash" else
-                   self.cred_store.get_secret(f"api_key_{eng_id}") or self.cred_store.get_secret(f"api_key_{model}"))
-            if not key:
-                # If no custom key set, only available if generic ANTHROPIC_AUTH_TOKEN exists
-                if eng_id == "zai-glm-flash" or not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-                    return False, f"No API key configured for {eng_id}"
+        if runner == "claude-compatible" and not self.has_api_key(engine_dict):
+            return False, f"No API key configured for {eng_id}"
 
         return True, "Available"
 
@@ -614,6 +620,7 @@ class Router:
                                     reason=decision.reason,
                                     step_id=step_id,
                                     scores_json=json.dumps(decision.scores),
+                                    role="implementer", provider=provider_for_engine(decision.runner), model=decision.model,
                                 )
                                 return decision
 
@@ -648,6 +655,7 @@ class Router:
                     chosen=decision.chosen_id,
                     reason=decision.reason,
                     step_id=step_id,
+                    role="implementer", provider=provider_for_engine(decision.runner), model=decision.model,
                 )
                 return decision
         else:
@@ -694,6 +702,7 @@ class Router:
             reason=decision.reason,
             step_id=step_id,
             scores_json=json.dumps(decision.scores),
+            role="implementer", provider=provider_for_engine(decision.runner), model=decision.model,
         )
         return decision
 
@@ -917,6 +926,7 @@ class Router:
                     reason=reason,
                     step_id=step_id,
                     scores_json=json.dumps({matched["eng_id"]: 1.0}),
+                    role=norm_role, provider=matched["provider"], model=matched["model"],
                 )
                 return PipelineRouteDecision(
                     blocked=False,
@@ -940,7 +950,7 @@ class Router:
             if fail_reason is None:
                 fail_reason = "engine not found in catalogue"
             reason = f"Owner override {target_override} rejected: {fail_reason}"
-            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id)
+            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
             return PipelineRouteDecision(
                 blocked=True,
                 reason=reason,
@@ -951,7 +961,7 @@ class Router:
         if not eligible:
             summary_reasons = "; ".join(f"{k}: {v}" for k, v in list(excluded_reasons.items())[:5])
             reason = f"No eligible engine for {norm_role}/{norm_risk} ({summary_reasons or 'catalogue empty'})"
-            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id)
+            self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
             return PipelineRouteDecision(
                 blocked=True,
                 reason=reason,
@@ -1018,7 +1028,7 @@ class Router:
         else:
             if norm_risk in ("high_risk", "governance"):
                 reason = f"No Standard/Gold engine meets reliability threshold ({thresh:.0%}) for {norm_risk}"
-                self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id)
+                self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
                 return PipelineRouteDecision(
                     blocked=True,
                     reason=reason,
@@ -1043,6 +1053,7 @@ class Router:
             reason=reason,
             step_id=step_id,
             scores_json=json.dumps(scores_map),
+            role=norm_role, provider=chosen["provider"], model=chosen["model"],
         )
         return PipelineRouteDecision(
             blocked=False,

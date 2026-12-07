@@ -1488,6 +1488,22 @@ class BridgeAPI:
                 },
             }
 
+        if method == "engines.inventory":
+            from nightshift.engine.inventory import build_engine_inventory
+
+            router = self._get_router()
+            return {
+                "ok": True,
+                "data": build_engine_inventory(
+                    self._store,
+                    self._quota,
+                    latest_logins=self._store.get_latest_login_checks(),
+                    is_installed=router.is_engine_installed,
+                    has_api_key=router.has_api_key,
+                    hard_budget=PipelineEconomics(self._store).check_hard_budgets,
+                ),
+            }
+
         if method == "engines.getLedger":
             entries = self._store.get_ledger_entries(limit=50)
             raw_decisions = self._store.list_router_decisions(limit=20)
@@ -1498,6 +1514,9 @@ class BridgeAPI:
                     "timestamp": str(d.get("created_at", ""))[11:16] or "",
                     "chosen": d["chosen"],
                     "reason": d["reason"],
+                    "role": d.get("role") or "",
+                    "provider": d.get("provider") or "",
+                    "model": d.get("model") or "",
                 }
                 for d in raw_decisions
             ]
