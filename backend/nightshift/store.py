@@ -746,6 +746,13 @@ def _migration_015_ci_observations(conn: sqlite3.Connection) -> None:
     )""")
 
 
+def _migration_016_project_gate_ci_jobs(conn: sqlite3.Connection) -> None:
+    """Per-project quick check jobs that use the shorter gate minimum duration instead of the build one."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+    if columns and "gate_ci_jobs_json" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN gate_ci_jobs_json TEXT NOT NULL DEFAULT '[]'")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -762,6 +769,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (13, "013_archive_request_reason", _migration_013_archive_request_reason),
     (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
     (15, "015_ci_observations", _migration_015_ci_observations),
+    (16, "016_project_gate_ci_jobs", _migration_016_project_gate_ci_jobs),
 ]
 
 
@@ -870,6 +878,7 @@ class Store:
         screenshot_manifest_path: str = "",
         screenshot_job_name: str = "",
         smoke_command: str = "",
+        gate_ci_jobs_json: str = "[]",
         smoke_timeout_seconds: int = 120,
         ladders_json: str = "{}",
         require_codex_review: bool = True,
@@ -887,8 +896,8 @@ class Store:
                     min_gate_duration_seconds, min_build_duration_seconds,
                     screenshot_manifest_path, screenshot_job_name,
                     smoke_command, smoke_timeout_seconds, ladders_json, require_codex_review,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gate_ci_jobs_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id,
@@ -914,6 +923,7 @@ class Store:
                     int(smoke_timeout_seconds),
                     ladders_json,
                     1 if require_codex_review else 0,
+                    gate_ci_jobs_json or "[]",
                     now,
                     now,
                 ),
