@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
+from nightshift.engine.pipeline_evidence import DEFAULT_NIGHTSHIFT_REQUIRED_JOBS
 from nightshift.bridge import BridgeAPI
 from nightshift.engine.ci import CiPipelineManager
 from nightshift.engine.deck import generate_deck_data
@@ -2235,6 +2236,8 @@ async def test_e2e_delivery_reconciliation_preserves_rolled_back_release(tmp_pat
             artifact_glob="*.zip",
             output_dir=str(out_dir),
             smoke_command=DESKTOP_SELFTEST_SMOKE,
+            # A repository other than Night-Shift's own names its required jobs (here Night-Shift's set).
+            required_ci_jobs_json=json.dumps(list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)),
         )
         store.create_plan("plan-rb", "proj-rb", "Rollback Plan")
         phase = PhaseDefinition(

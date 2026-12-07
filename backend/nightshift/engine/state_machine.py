@@ -68,6 +68,12 @@ from nightshift.store import Store
 
 logger = logging.getLogger(__name__)
 
+# A phase parked with this never retries by itself: it needs the project's CI jobs set.
+NO_REQUIRED_JOBS_REASON = (
+    "Setup needed: this project has no required CI jobs set, so its CI could never be checked before merge. "
+    "Set them to the job names its own CI runs (for example android-build)."
+)
+
 # Park reasons and task block reasons that can clear by themselves, so the run tries the phase again later
 # (docs/STOP_AUDIT.md M1). Safety stops are deliberately absent.
 PARK_RETRY_DELAYS_SECONDS: tuple[float, ...] = (300.0, 900.0, 2700.0)
@@ -153,7 +159,7 @@ class ProjectConfig:
         raw_req_jobs = data.get("required_ci_jobs")
         if raw_req_jobs is None:
             raw_req_jobs = data.get("required_ci_jobs_json")
-        req_jobs, _req_source = resolve_required_ci_jobs(raw_req_jobs)
+        req_jobs, _req_source = resolve_required_ci_jobs(raw_req_jobs, str(data.get("repo") or ""))
 
         raw_req_arts = data.get("required_artifacts_by_job")
         if raw_req_arts is None:
@@ -649,6 +655,14 @@ class EngineStateMachine:
                         ))
                         continue
 
+                # 3b. Without required CI jobs the merge gate can never pass: stop before any AI work is spent.
+                if not project.required_ci_jobs:
+                    reason = NO_REQUIRED_JOBS_REASON
+                    self._park_phase(project.id, phase, reason=reason, next_step="Set the project's required CI jobs")
+                    parked_ids.add(phase.id)
+                    summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": reason})
+                    continue
+
                 # 4. Pre-flight check before phase
                 self._set_activity(f"Getting ready to start {phase.title}", phase_id=phase.id, phase_title=phase.title)
                 pf_ok, pf_msg = self.pre_flight_checks(project)
@@ -817,6 +831,9 @@ class EngineStateMachine:
         if not parked or parked.get("dismissed_at"):
             return False
         reason = str(parked.get("reason") or "")
+        # A setup park never clears by itself, even when an older task block on the branch looks temporary.
+        if reason == NO_REQUIRED_JOBS_REASON:
+            return False
         if any(reason.startswith(prefix) for prefix in TRANSIENT_PARK_PREFIXES):
             return True
         task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
@@ -854,6 +871,9 @@ class EngineStateMachine:
                     return self._end_wait_for_owner(project)
                 # The owner may have retired or resumed the phase during the wait: check again before any AI call.
                 if (self.store.get_phase(phase.id) or {}).get("retired_at") or not self._is_transient_park(phase):
+                    continue
+                if not project.required_ci_jobs:
+                    self._park_phase(project.id, phase, reason=NO_REQUIRED_JOBS_REASON, next_step="Set the project's required CI jobs")
                     continue
                 self._set_activity(f"Retrying {phase.title}", phase_id=phase.id, phase_title=phase.title)
                 pf_ok, pf_msg = self.pre_flight_checks(project)
