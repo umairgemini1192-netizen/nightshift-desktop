@@ -271,6 +271,20 @@ class BridgeAPI:
                 {str(k): [str(v) for v in vals] for k, vals in parsed.items() if isinstance(vals, list)}
             )
 
+        if "gate_ci_jobs" in p_data or "gate_ci_jobs_json" in p_data:
+            raw_gate = p_data.get("gate_ci_jobs", p_data.get("gate_ci_jobs_json"))
+            if raw_gate is None or raw_gate == "":
+                gate_list: list[Any] = []
+            elif isinstance(raw_gate, list):
+                gate_list = raw_gate
+            elif isinstance(raw_gate, str):
+                gate_list = json.loads(raw_gate)
+                if not isinstance(gate_list, list):
+                    raise ValueError("gate_ci_jobs must be a JSON array")
+            else:
+                raise TypeError("gate_ci_jobs must be a list, JSON array string, or null")
+            out["gate_ci_jobs_json"] = json.dumps([str(j).strip() for j in gate_list if str(j).strip()])
+
         if "min_gate_duration_seconds" in p_data and p_data["min_gate_duration_seconds"] is not None:
             out["min_gate_duration_seconds"] = float(p_data["min_gate_duration_seconds"])
         if "min_build_duration_seconds" in p_data and p_data["min_build_duration_seconds"] is not None:

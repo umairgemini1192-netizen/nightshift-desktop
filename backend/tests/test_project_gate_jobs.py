@@ -92,3 +92,66 @@ def test_store_column_defaults_to_empty_and_round_trips(tmp_path: Path) -> None:
         assert ProjectConfig.from_dict(row).gate_ci_jobs == ["android-ui-contract"]
     finally:
         store.close()
+
+
+def _bridge(tmp_path: Path):
+    from nightshift.bridge import BridgeAPI
+    from nightshift.events import EventBus
+    from nightshift.modules.registry import ModuleRegistry
+
+    store = Store(tmp_path / "b.db")
+    store.migrate()
+    return store, BridgeAPI(store, EventBus(store=store), ModuleRegistry())
+
+
+def test_save_project_keeps_gate_jobs_and_a_later_save_without_them_preserves_them(tmp_path: Path) -> None:
+    store, bridge = _bridge(tmp_path)
+    try:
+        base = {"id": "dl", "name": "DriveLift", "repo": "owner/drivelift-android", "local_path": str(tmp_path)}
+        resp = bridge.call("settings.saveProject", {**base, "gate_ci_jobs": ["android-ui-contract"]})
+        assert resp["ok"] is True, resp
+        assert ProjectConfig.from_dict(store.get_project("dl")).gate_ci_jobs == ["android-ui-contract"]
+
+        assert bridge.call("settings.saveProject", {**base, "name": "DriveLift 2"})["ok"] is True
+        assert ProjectConfig.from_dict(store.get_project("dl")).gate_ci_jobs == ["android-ui-contract"]
+
+        assert bridge.call("settings.saveProject", {**base, "gate_ci_jobs": []})["ok"] is True
+        assert ProjectConfig.from_dict(store.get_project("dl")).gate_ci_jobs == []
+
+        bad = bridge.call("settings.saveProject", {**base, "gate_ci_jobs": 5})
+        assert bad["ok"] is False
+    finally:
+        store.close()
+
+
+def test_new_project_saved_with_gate_jobs(tmp_path: Path) -> None:
+    store, bridge = _bridge(tmp_path)
+    try:
+        resp = bridge.call(
+            "settings.saveProject",
+            {"id": "n", "repo": "owner/x", "local_path": str(tmp_path), "gate_ci_jobs_json": '["lint"]'},
+        )
+        assert resp["ok"] is True, resp
+        assert ProjectConfig.from_dict(store.get_project("n")).gate_ci_jobs == ["lint"]
+    finally:
+        store.close()
+
+
+def test_queue_import_and_export_carry_gate_jobs() -> None:
+    from nightshift.engine.planner import export_queue_json, import_queue_json
+
+    imported = import_queue_json(
+        {
+            "repo": "owner/drivelift-android",
+            "gate_ci_jobs": ["android-ui-contract"],
+            "phases": [{"id": "p1", "title": "T", "prompt": "do", "branch": "b"}],
+        }
+    )
+    assert imported["project"]["gate_ci_jobs"] == ["android-ui-contract"]
+
+    exported = export_queue_json(
+        {"id": "dl", "repo": "owner/drivelift-android", "gate_ci_jobs_json": '["android-ui-contract"]'},
+        {"id": "plan", "project_id": "dl"},
+        [],
+    )
+    assert exported["gate_ci_jobs"] == ["android-ui-contract"]

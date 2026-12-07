@@ -878,6 +878,7 @@ class Store:
         screenshot_manifest_path: str = "",
         screenshot_job_name: str = "",
         smoke_command: str = "",
+        gate_ci_jobs_json: str = "[]",
         smoke_timeout_seconds: int = 120,
         ladders_json: str = "{}",
         require_codex_review: bool = True,
@@ -895,8 +896,8 @@ class Store:
                     min_gate_duration_seconds, min_build_duration_seconds,
                     screenshot_manifest_path, screenshot_job_name,
                     smoke_command, smoke_timeout_seconds, ladders_json, require_codex_review,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gate_ci_jobs_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id,
@@ -922,6 +923,7 @@ class Store:
                     int(smoke_timeout_seconds),
                     ladders_json,
                     1 if require_codex_review else 0,
+                    gate_ci_jobs_json or "[]",
                     now,
                     now,
                 ),
