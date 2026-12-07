@@ -383,6 +383,10 @@ class GitGhClient(Protocol):
         dest_dir: Path,
     ) -> list[Path]: ...
 
+    def download_ci_artifact(self, url: str, dest: Path) -> Path:
+        """Download one CI job artifact (e.g. a CircleCI artifact URL) to ``dest``."""
+        ...
+
     def create_github_release(
         self,
         repo: str,
@@ -432,6 +436,19 @@ class SubprocessGitGh:
         if token:
             headers["Circle-Token"] = token
         return headers
+
+    def download_ci_artifact(self, url: str, dest: Path) -> Path:
+        """Download one CircleCI job artifact. The token is sent only to CircleCI hosts."""
+        if not url.lower().startswith("https://"):
+            raise RuntimeError(f"Refusing to download CI artifact over a non-HTTPS URL: {url}")
+        headers = self._circleci_headers()
+        headers["Accept"] = "application/octet-stream"
+        data = self._http_bytes_get(url, headers, 300)
+        if not data:
+            raise RuntimeError(f"Could not download CI artifact from {url}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return dest
 
     def _resolve_circleci_pipeline_revision(
         self,
@@ -2127,6 +2144,8 @@ class FakeGitGh:
         self.artifacts_to_create: list[str] = ["NightShift-test.zip"]
         self.commit_ci_checks: dict[str, list[Any]] = {}
         self.job_artifact_files: dict[str, dict[str, bytes]] = {}
+        self.ci_artifact_url_bytes: dict[str, bytes] = {}
+        self.ci_artifact_downloads: list[str] = []
         self.default_ci_jobs: list[str] = [
             "desktop-gates",
             "desktop-backend",
@@ -2557,6 +2576,15 @@ class FakeGitGh:
     ) -> tuple[bool, str, int | None]:
         success = self.workflow_runs.get(workflow, True)
         return success, "Run completed" if success else "Workflow run failed", 9999
+
+    def download_ci_artifact(self, url: str, dest: Path) -> Path:
+        self.ci_artifact_downloads.append(url)
+        data = self.ci_artifact_url_bytes.get(url)
+        if data is None:
+            raise RuntimeError(f"Could not download CI artifact from {url}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return dest
 
     def download_run_artifact(
         self,
