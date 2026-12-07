@@ -22,17 +22,16 @@ from nightshift.runners.base import run_subprocess_with_timeout
 _CHECKSUM_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 DESKTOP_SELFTEST_SMOKE = "nightshift-desktop-selftest"
 DESKTOP_SELFTEST_SMOKE_ALIASES = frozenset({DESKTOP_SELFTEST_SMOKE, "builtin:desktop-zip-selftest"})
-# Built-in Android package check: the APK must be an intact archive with a manifest and compiled code.
-# It cannot launch the app (no emulator on the build PC); the owner's phone test remains the launch check.
-APK_CHECK_SMOKE = "builtin:apk-check"
-APK_CHECK_SMOKE_ALIASES = frozenset({APK_CHECK_SMOKE, "apk-check"})
+# Static Android package check, run on every released APK *in addition to* the configured
+# install/launch smoke test (AGENT_PIPELINE §9.3). It never substitutes for that launch test.
+APK_PACKAGE_CHECK = "apk-package-check"
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def check_apk_package(apk_path: Path, *, command: str = APK_CHECK_SMOKE) -> SmokeTestResult:
+def check_apk_package(apk_path: Path, *, command: str = APK_PACKAGE_CHECK) -> SmokeTestResult:
     """Check that an APK is an intact Android package: valid archive, manifest and compiled code."""
     if apk_path.suffix.lower() != ".apk":
         return SmokeTestResult(
@@ -74,10 +73,7 @@ def check_apk_package(apk_path: Path, *, command: str = APK_CHECK_SMOKE) -> Smok
     return SmokeTestResult(
         passed=True,
         status="passed",
-        detail=(
-            f"'{apk_path.name}' is an intact Android package with a manifest and compiled code. "
-            "Launching it still needs a phone test."
-        ),
+        detail=f"'{apk_path.name}' is an intact Android package with a manifest and compiled code.",
         command=command,
         verified_at=_utc_now(),
     )
@@ -345,6 +341,11 @@ class ReleaseManager:
         launch/smoke check fails.
         """
         cmd_spec = (smoke_command or "").strip()
+        # A damaged APK fails before anything else; an intact one still needs the launch test below.
+        if artifact_path.suffix.lower() == ".apk" and artifact_path.is_file():
+            package = check_apk_package(artifact_path.resolve(), command=cmd_spec or APK_PACKAGE_CHECK)
+            if not package.passed:
+                return package
         if not cmd_spec:
             return SmokeTestResult(
                 passed=False,
@@ -368,9 +369,6 @@ class ReleaseManager:
         # Built-in Night-Shift Desktop zip smoke test (AGENT_PIPELINE §9.3)
         if cmd_spec in DESKTOP_SELFTEST_SMOKE_ALIASES:
             return self._run_desktop_zip_selftest(resolved_artifact, timeout_seconds=timeout_seconds)
-
-        if cmd_spec in APK_CHECK_SMOKE_ALIASES:
-            return check_apk_package(resolved_artifact, command=cmd_spec)
 
         # Custom configured launch/smoke command (parsed as argv, never shell=True)
         tmp_dir = Path(tempfile.mkdtemp(prefix="nightshift-smoke-"))

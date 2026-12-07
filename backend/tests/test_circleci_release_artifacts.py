@@ -2,8 +2,8 @@
 
 Found live on 2026-12-07: DriveLift builds on CircleCI only (its GitHub Actions are billing-locked),
 so a phase with release_after_merge could merge but never publish its APK. The release now uses
-the APK that a passing required CircleCI job stored on the exact merge commit, and the built-in
-"builtin:apk-check" smoke step checks the package is intact before the release counts as done.
+the APK that a passing required CircleCI job stored on the exact merge commit. Every released APK
+also gets a static package check, in addition to (never instead of) the install/launch smoke test.
 """
 
 from __future__ import annotations
@@ -115,7 +115,6 @@ def test_apk_check_passes_an_intact_package(tmp_path: Path, dex: str) -> None:
     apk.write_bytes(_apk(dex=dex))
     res = check_apk_package(apk)
     assert res.passed and res.status == "passed"
-    assert "phone test" in res.detail
 
 
 @pytest.mark.parametrize(
@@ -140,9 +139,43 @@ def test_apk_check_rejects_non_apk_files(tmp_path: Path) -> None:
     assert check_apk_package(f).status == "failed"
 
 
-def test_apk_check_is_a_builtin_smoke_alias(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cmd", ["", "builtin:apk-check", "apk-check", "apk-package-check"])
+def test_intact_apk_without_a_launch_test_is_never_a_passed_smoke(tmp_path: Path, cmd: str) -> None:
     mgr, _ = _mgr()
     apk = tmp_path / "app.apk"
     apk.write_bytes(_apk())
-    res = mgr.run_launch_smoke_test(artifact_path=apk, tag="v1", smoke_command="builtin:apk-check")
-    assert res.passed, res.detail
+    res = mgr.run_launch_smoke_test(artifact_path=apk, tag="v1", smoke_command=cmd)
+    assert not res.passed
+    assert res.status == "unavailable" if not cmd else res.status in ("unavailable", "failed")
+
+
+def test_damaged_apk_fails_before_the_launch_test_runs(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def _runner(cmd, artifact, tag, timeout):  # pragma: no cover - must not be reached
+        calls.append(cmd)
+        raise AssertionError("launch test must not run on a damaged APK")
+
+    mgr = ReleaseManager(FakeGitGh(), smoke_runner=_runner)
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(_apk(dex=None))
+    res = mgr.run_launch_smoke_test(artifact_path=apk, tag="v1", smoke_command="emulator-launch {artifact}")
+    assert res.status == "failed" and "classes.dex" in res.detail
+    assert calls == []
+
+
+def test_intact_apk_goes_on_to_the_configured_launch_test(tmp_path: Path) -> None:
+    from nightshift.engine.release import SmokeTestResult
+
+    seen: list[str] = []
+
+    def _runner(cmd, artifact, tag, timeout):
+        seen.append(cmd)
+        return SmokeTestResult(passed=True, status="passed", detail="launched", command=cmd)
+
+    mgr = ReleaseManager(FakeGitGh(), smoke_runner=_runner)
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(_apk())
+    res = mgr.run_launch_smoke_test(artifact_path=apk, tag="v1", smoke_command="emulator-launch {artifact}")
+    assert res.passed and res.detail == "launched"
+    assert seen == ["emulator-launch {artifact}"]

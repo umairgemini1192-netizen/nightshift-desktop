@@ -260,7 +260,7 @@ def _jobs_with_apk(sha: str, *, branch: str, url: str = APK_URL) -> list[CiJobCh
     return out
 
 
-def _apk_project(tmp_path: Path, repo: Path, *, smoke: str = "builtin:apk-check") -> ProjectConfig:
+def _apk_project(tmp_path: Path, repo: Path, *, smoke: str = "") -> ProjectConfig:
     project = _project(tmp_path, repo)
     project.artifact_glob = "*.apk"
     project.smoke_command = smoke
@@ -268,7 +268,7 @@ def _apk_project(tmp_path: Path, repo: Path, *, smoke: str = "builtin:apk-check"
 
 
 @pytest.mark.asyncio
-async def test_circleci_release_after_merge_publishes_the_apk(tmp_path: Path) -> None:
+async def test_circleci_release_publishes_the_apk_but_never_counts_as_released_without_launch_test(tmp_path: Path) -> None:
     vcs = FakeGitGh()
     vcs.add_pr("feat/pm-rel", number=905, head_sha="sha_head_905")
     vcs.commit_ci_checks["sha_head_905"] = _jobs("sha_head_905", branch="feat/pm-rel")
@@ -280,7 +280,11 @@ async def test_circleci_release_after_merge_publishes_the_apk(tmp_path: Path) ->
         rows = await engine.execute_plan(
             _apk_project(tmp_path, _circleci_repo(tmp_path)), [_phase("feat/pm-rel", release=True)], plan_id="plan-pm"
         )
-        assert rows[0]["status"] == "COMPLETED", rows[0]
+        # The APK is published, but with no install/launch smoke test configured the phase must
+        # park as smoke_test_unavailable: the static package check never substitutes for launching.
+        assert rows[0]["status"] == "PARKED", rows[0]
+        assert "No post-release launch/smoke test" in rows[0]["detail"]
+        assert store.get_phase("pm-phase")["status"] != "completed"
         assert actions_calls == []  # never looked for a GitHub Actions run
         assert vcs.ci_artifact_downloads == [APK_URL]
         assert len(vcs.releases) == 1
