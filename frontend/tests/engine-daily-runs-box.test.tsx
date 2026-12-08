@@ -35,6 +35,8 @@ describe("Daily runs box", () => {
     expect(update.id).toBe("claude");
     expect(update.budget.max_runs_today).toBe(200);
     expect(update.budget.weekly_percent).toBe(20);
+    // The field shows what was actually saved, not what was typed.
+    await waitFor(() => expect(screen.getByLabelText(LABEL)).toHaveValue(5));
   });
 
   it("does not save when the value is unchanged or invalid", async () => {

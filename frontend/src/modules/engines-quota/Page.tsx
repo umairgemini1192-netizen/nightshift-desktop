@@ -128,6 +128,7 @@ export default function EnginesQuotaPage() {
   });
 
   const [savingRuns, setSavingRuns] = useState<Record<string, boolean>>({});
+  const [runsRevision, setRunsRevision] = useState<Record<string, number>>({});
   const [runsErrors, setRunsErrors] = useState<Record<string, string>>({});
   // Budget edits for one engine run one after another, each merged into the server's current budget,
   // so a slow Daily runs save can never be undone by a later slider move (or the other way round).
@@ -251,6 +252,8 @@ export default function EnginesQuotaPage() {
       if (fresh) {
         setEngines(fresh);
       }
+      // Re-mount the field so it shows the saved (clamped, rounded) value, even if the server value is unchanged.
+      setRunsRevision((prev) => ({ ...prev, [engineId]: (prev[engineId] ?? 0) + 1 }));
       const allowed = fresh?.find((eng) => eng.id === engineId)?.runsAllowedToday;
       pushToast({
         title: "Daily runs saved",
@@ -533,7 +536,7 @@ export default function EnginesQuotaPage() {
                   {eng.budget?.max_runs_today != null && (
                     <TextField
                       id={`daily-runs-${eng.id}`}
-                      key={`daily-runs-${eng.id}-${eng.budget?.max_runs_today ?? ""}`}
+                      key={`daily-runs-${eng.id}-${eng.budget?.max_runs_today ?? ""}-${runsRevision[eng.id] ?? 0}`}
                       label={`Daily runs for ${eng.name}`}
                       type="number"
                       min={1}
