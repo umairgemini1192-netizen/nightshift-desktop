@@ -188,6 +188,34 @@ async def test_cooldown_wait_is_recorded_and_verified_once_an_engine_is_eligible
 
 
 @pytest.mark.asyncio
+async def test_pause_during_cooldown_wait_finalizes_the_attempt_and_a_resumed_wait_is_recorded_separately(tmp_path: Path) -> None:
+    with Store(tmp_path / "pause.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        runner = FakeRunner(name="agy", on_call=lambda *a: vcs.add_pr("feat/pause", number=12))
+        engine = _engine(store, vcs, runner)
+        engine.scheduler.select_engine = lambda *a, **k: None  # type: ignore[method-assign]
+        soon = datetime.now(timezone.utc) + timedelta(seconds=60)
+        engine.quota.get_reset_at = lambda runner, model="": soon if runner == "agy" else None  # type: ignore[method-assign]
+
+        async def cancelled_wait(seconds: float) -> bool:
+            raise asyncio.CancelledError()
+
+        engine._wait_interruptible = cancelled_wait  # type: ignore[method-assign]
+        phases = [PhaseDefinition(id="pp", title="Pause phase", branch="feat/pause")]
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            for _ in range(2):
+                try:
+                    await engine.execute_plan(_project(tmp_path), phases)
+                except asyncio.CancelledError:
+                    pass
+
+        waits = _attempts(store, "M2_wait_for_cooldown")
+        assert len(waits) == 2, "each wait gets its own record even with the same task and reset time"
+        assert all(w["status"] == "INCONCLUSIVE" for w in waits)
+
+
+@pytest.mark.asyncio
 async def test_orphan_lease_release_is_recorded_as_inconclusive_and_old_attempts_are_reconciled(tmp_path: Path) -> None:
     with Store(tmp_path / "orphan.db") as store:
         store.migrate()

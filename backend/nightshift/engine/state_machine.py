@@ -5,6 +5,7 @@ from __future__ import annotations
 from nightshift.engine.ci_rerun import RerunError, job_name_for_project, rerun_ui_contract
 
 import asyncio
+import uuid
 import ctypes
 import hashlib
 import json
@@ -1593,9 +1594,15 @@ class EngineStateMachine:
                         cooldown_attempt = self.recovery.begin(
                             "M2_wait_for_cooldown", "wait_for_engine_reset", category="quota", value="quota.waiting",
                             excerpt=f"waiting until {earliest_str}", project_id=project.id, phase_id=phase.id,
-                            idempotency_key=f"cooldown:{phase.id}:{pipeline_task['id']}:{cooldown_waits}:{earliest_str}",
+                            idempotency_key=f"cooldown:{phase.id}:{pipeline_task['id']}:{cooldown_waits}:{earliest_str}:{uuid.uuid4().hex}",
                         )
-                        waited = await self._wait_interruptible(wait_s + 30)
+                        try:
+                            waited = await self._wait_interruptible(wait_s + 30)
+                        except BaseException:
+                            # A pause cancels the phase task, so the wait raises instead of returning False.
+                            self.recovery.finish(cooldown_attempt, "INCONCLUSIVE", evidence="wait cancelled by pause or stop")
+                            cooldown_attempt = None
+                            raise
                         if not waited:
                             self.recovery.finish(cooldown_attempt, "INCONCLUSIVE", evidence="wait ended by stop or pause")
                             cooldown_attempt = None
