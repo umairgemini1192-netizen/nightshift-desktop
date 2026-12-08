@@ -25,7 +25,8 @@ from nightshift.clock import active_time, SleepClock
 from nightshift.engine.ci import CiPipelineManager, CiWatchResult
 from nightshift.engine.deck import generate_deck_data, write_morning_digest
 from nightshift.engine.guardrails import build_guardrail_header
-from nightshift.ledger import record_run_lesson_occurrences
+from nightshift.incidents import SafeRecorder
+from nightshift.ledger import classify_error, record_run_lesson_occurrences
 from nightshift.engine.lesson_prompts import append_lessons
 from nightshift.standards import startup_standards
 from nightshift.engine.logins import LoginHealthChecker
@@ -339,6 +340,8 @@ class EngineStateMachine:
         # Stop audit M2: how long and how often a phase may wait out engine cooldowns before parking.
         self._max_cooldown_wait_seconds = 6 * 3600
         self._max_cooldown_waits = 3
+        # Records what recovery tried and how it ended. Instrumentation only: it never changes engine behaviour.
+        self.recovery = SafeRecorder(self.store)
         # Phases parked by a temporary problem get tried again later in the same run (docs/STOP_AUDIT.md M1).
         self._park_retry_delays: tuple[float, ...] = PARK_RETRY_DELAYS_SECONDS
         # Phases whose branch is brought up to date with main before their retry (docs/STOP_AUDIT.md M4).
@@ -588,6 +591,8 @@ class EngineStateMachine:
                     except Exception as exc:
                         logger.warning("Crash-checkpoint failed for orphaned task %s: %s", orphan_task.get("id"), exc)
 
+            # Attempts a crash left STARTED are closed as INCONCLUSIVE before this run records new ones.
+            self.recovery.reconcile()
             recovered_tasks = self.task_orchestrator.recover_orphaned_running_tasks(
                 is_pid_alive=is_process_alive,
                 checkpoint_fn=_crash_checkpoint,
@@ -599,6 +604,15 @@ class EngineStateMachine:
                     level="warn",
                     payload={"project_id": project.id, "task_id": recovered_id},
                 ))
+                # task.recovered means a stale or dead-worker lease was cleared at startup. It is not a remedy
+                # with a verified result, so the attempt is INCONCLUSIVE until later work shows the task resumed.
+                orphan_attempt = self.recovery.begin(
+                    "orphan_lease_release", "clear_stale_lease", category="recovery", value="task.recovered",
+                    excerpt=f"task {recovered_id}", project_id=project.id, task_id=recovered_id,
+                    idempotency_key=f"orphan_lease_release:{recovered_id}:{run_start_id}",
+                )
+                self.recovery.finish(orphan_attempt, "INCONCLUSIVE",
+                                     evidence="lease cleared; resumption of the task was not verified")
 
             completed_ids: set[str] = set()
             parked_ids: set[str] = set()
@@ -906,26 +920,62 @@ class EngineStateMachine:
                     payload={"project_id": project.id, "attempt": attempt},
                 ))
                 base_branch = resolve_base_branch(phase, phases_by_id, parked_ids - {phase.id}, default_base="main")
-                if self._needs_main_refresh(phase):
+                refresh = self._needs_main_refresh(phase)
+                if refresh:
                     self._refresh_from_main.add(phase.id)
+                retry_attempt = self._begin_retry_attempt(project, phase, attempt, total, refresh)
                 self._phase_task = asyncio.create_task(self._execute_phase(
                     project, phase, plan_id, base_branch,
                     dependencies_merged=all(dep in completed_ids for dep in phase.depends_on),
                 ))
                 try:
                     row = await self._phase_task
+                except BaseException:
+                    self.recovery.finish(retry_attempt, "INCONCLUSIVE", evidence="the retry raised or was cancelled")
+                    raise
                 finally:
                     self._phase_task = None
                 summary_rows.append(row)
+                merged = row["status"] in ("COMPLETED", "MERGED") and bool(self.vcs.find_merged_pr(project.repo, phase.branch))
+                self._finish_retry_attempt(retry_attempt, row, merged)
                 if row["status"] == "PAUSED":
                     return True
                 if row["status"] == "PARKED":
                     self._keep_retried_task_blocked(phase)
-                if row["status"] in ("COMPLETED", "MERGED") and self.vcs.find_merged_pr(project.repo, phase.branch):
+                if merged:
                     parked_ids.discard(phase.id)
                     completed_ids.add(phase.id)
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
         return False
+
+    def _begin_retry_attempt(self, project: ProjectConfig, phase: PhaseDefinition, attempt: int, total: int, refresh: bool) -> str | None:
+        """Record an M1 retry (M4 when the branch is first updated from main) as STARTED. Never raises."""
+        try:
+            parked = self.store.get_parked(phase.id) or {}
+            reason = str(parked.get("reason") or "")
+            task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+            block = str(task.get("block_reason") or "") if task.get("status") == "BLOCKED" else ""
+            value = block or reason
+            return self.recovery.begin(
+                "M4_refresh_from_main" if refresh else "M1_retry_parked_phase",
+                f"retry {attempt} of {total}" + (" after updating the branch from main" if refresh else ""),
+                category=classify_error(value, detail=reason), value=value, excerpt=reason,
+                project_id=project.id, phase_id=phase.id, task_id=str(task.get("id") or "") or None,
+                idempotency_key=f"retry:{phase.id}:{parked.get('parked_at') or '-'}:{attempt}",
+            )
+        except Exception:
+            logger.warning("Could not record the retry attempt for %s", phase.id, exc_info=True)
+            return None
+
+    def _finish_retry_attempt(self, attempt_id: str | None, row: dict[str, Any], merged: bool) -> None:
+        """Close a retry attempt. Only a merged pull request counts as VERIFIED; running the retry proves nothing."""
+        status = str(row.get("status") or "")
+        if merged:
+            self.recovery.finish(attempt_id, "VERIFIED", method="merged_pr_found", evidence=status)
+        elif status == "PARKED":
+            self.recovery.finish(attempt_id, "FAILED", evidence=str(row.get("detail") or "parked again"))
+        else:
+            self.recovery.finish(attempt_id, "INCONCLUSIVE", evidence=f"phase ended {status or 'unknown'} without a merged pull request")
 
     def _eligible_cooldown_reset(self, allowed_engines: set[str] | None) -> datetime | None:
         """Earliest cooldown reset among enabled engines that routing turned down only for their cooldown.
@@ -1462,6 +1512,7 @@ class EngineStateMachine:
 
             implement_attempts = 0
             cooldown_waits = 0
+            cooldown_attempt: str | None = None
             diff_guard_retries = 0
             delivered = False
             pending_choice = None
@@ -1518,7 +1569,13 @@ class EngineStateMachine:
                     enforce_pipeline_safeguards=True,
                 )
                 pending_choice = None
+                if choice and cooldown_attempt:
+                    self.recovery.finish(cooldown_attempt, "VERIFIED", method="engine_eligible_after_wait", evidence=choice.engine)
+                    cooldown_attempt = None
                 if not choice:
+                    if cooldown_attempt:
+                        self.recovery.finish(cooldown_attempt, "FAILED", evidence="still no eligible engine after the wait")
+                        cooldown_attempt = None
                     # All engines exhausted, blocked by safeguards, or cooling down. Only a cooldown on an engine
                     # that could otherwise do this step is worth waiting for; settings and budgets park at once.
                     earliest = self._eligible_cooldown_reset(allowed_coder_engines)
@@ -1533,7 +1590,16 @@ class EngineStateMachine:
                             plain_text=f"Every eligible engine is cooling down. Waiting until {earliest_str}, then continuing {phase.title}.",
                             phase_id=phase.id,
                         ))
-                        if await self._wait_interruptible(wait_s + 30):
+                        cooldown_attempt = self.recovery.begin(
+                            "M2_wait_for_cooldown", "wait_for_engine_reset", category="quota", value="quota.waiting",
+                            excerpt=f"waiting until {earliest_str}", project_id=project.id, phase_id=phase.id,
+                            idempotency_key=f"cooldown:{phase.id}:{pipeline_task['id']}:{cooldown_waits}:{earliest_str}",
+                        )
+                        waited = await self._wait_interruptible(wait_s + 30)
+                        if not waited:
+                            self.recovery.finish(cooldown_attempt, "INCONCLUSIVE", evidence="wait ended by stop or pause")
+                            cooldown_attempt = None
+                        if waited:
                             continue
                     route = getattr(self.scheduler, "last_route_decision", None)
                     blocker = str(getattr(route, "reason", "") or "").strip()
