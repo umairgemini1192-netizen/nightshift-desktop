@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from nightshift.engine.pipeline_economics import PipelineEconomics
-from tests.test_p8f_triage_economics_routing import _make_store_with_task
+from test_p8f_triage_economics_routing import _make_store_with_task
 
 
 def _spend(econ: PipelineEconomics, task_id: str, tokens: int) -> None:
