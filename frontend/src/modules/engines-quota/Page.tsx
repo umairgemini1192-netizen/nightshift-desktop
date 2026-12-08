@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -127,6 +127,23 @@ export default function EnginesQuotaPage() {
     agy: 100,
   });
 
+  const [savingRuns, setSavingRuns] = useState<Record<string, boolean>>({});
+  const [runsRevision, setRunsRevision] = useState<Record<string, number>>({});
+  const [runsErrors, setRunsErrors] = useState<Record<string, string>>({});
+  // Budget edits for one engine run one after another, each merged into the server's current budget,
+  // so a slow Daily runs save can never be undone by a later slider move (or the other way round).
+  const budgetQueue = useRef<Record<string, Promise<void>>>({});
+  const saveBudgetField = (engineId: string, field: "weekly_percent" | "max_runs_today", value: number) => {
+    const run = async () => {
+      const current = await bridge.call<EngineItem[]>("engines.list");
+      const base = current?.find((eng) => eng.id === engineId)?.budget ?? engines.find((eng) => eng.id === engineId)?.budget;
+      await bridge.call("engines.update", { id: engineId, budget: { ...base, [field]: value } });
+    };
+    const next = (budgetQueue.current[engineId] ?? Promise.resolve()).then(run, run);
+    budgetQueue.current[engineId] = next.catch(() => undefined);
+    return next;
+  };
+
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
@@ -209,13 +226,7 @@ export default function EnginesQuotaPage() {
   const handleBudgetChange = async (engineId: string, value: number) => {
     setBudgets((prev) => ({ ...prev, [engineId]: value }));
     try {
-      await bridge.call("engines.update", {
-        id: engineId,
-        budget: { ...engines.find((eng) => eng.id === engineId)?.budget, weekly_percent: value },
-      });
-      setEngines((prev) => prev.map((eng) => eng.id === engineId
-        ? { ...eng, budget: { ...eng.budget, weekly_percent: value } }
-        : eng));
+      await saveBudgetField(engineId, "weekly_percent", value);
       // A runner-wide row's cap changes the limit shown on its sibling rows: refresh the server's allowances.
       const fresh = await bridge.call<EngineItem[]>("engines.list");
       if (fresh) {
@@ -228,6 +239,35 @@ export default function EnginesQuotaPage() {
       });
     } catch {
       // ignore
+    }
+  };
+
+  const handleDailyRunsChange = async (engineId: string, value: number) => {
+    const runs = Math.max(1, Math.min(200, Math.round(value)));
+    setSavingRuns((prev) => ({ ...prev, [engineId]: true }));
+    setRunsErrors((prev) => ({ ...prev, [engineId]: "" }));
+    try {
+      await saveBudgetField(engineId, "max_runs_today", runs);
+      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      if (fresh) {
+        setEngines(fresh);
+      }
+      // Re-mount the field so it shows the saved (clamped, rounded) value, even if the server value is unchanged.
+      setRunsRevision((prev) => ({ ...prev, [engineId]: (prev[engineId] ?? 0) + 1 }));
+      const allowed = fresh?.find((eng) => eng.id === engineId)?.runsAllowedToday;
+      pushToast({
+        title: "Daily runs saved",
+        description:
+          allowed === undefined || allowed === null
+            ? `Saved ${runs} daily runs for ${engineId}.`
+            : `Saved ${runs} daily runs for ${engineId}; with its other limits it may use ${allowed} ${allowed === 1 ? "call" : "calls"} today.`,
+        tone: "info",
+      });
+    } catch (err) {
+      setRunsErrors((prev) => ({ ...prev, [engineId]: "Could not save. Try again." }));
+      pushToast({ title: "Could not save daily runs", description: String(err), tone: "danger" });
+    } finally {
+      setSavingRuns((prev) => ({ ...prev, [engineId]: false }));
     }
   };
 
@@ -493,6 +533,28 @@ export default function EnginesQuotaPage() {
                   <p id={`budget-limit-${eng.id}`} className="text-xs text-text-muted">
                     {dailyLimitText(eng, budgets[eng.id] ?? (eng.id === "claude" ? 20 : 100))}
                   </p>
+                  {eng.budget?.max_runs_today != null && (
+                    <TextField
+                      id={`daily-runs-${eng.id}`}
+                      key={`daily-runs-${eng.id}-${eng.budget?.max_runs_today ?? ""}-${runsRevision[eng.id] ?? 0}`}
+                      label={`Daily runs for ${eng.name}`}
+                      type="number"
+                      min={1}
+                      max={200}
+                      step={1}
+                      mono
+                      defaultValue={eng.budget?.max_runs_today ?? ""}
+                      loading={Boolean(savingRuns[eng.id])}
+                      error={runsErrors[eng.id] || undefined}
+                      onBlur={(e) => {
+                        const next = Number(e.target.value);
+                        if (next >= 1 && next !== eng.budget?.max_runs_today) {
+                          void handleDailyRunsChange(eng.id, next);
+                        }
+                      }}
+                      containerClassName="mt-1"
+                    />
+                  )}
                 </div>
 
                 {/* Skill Score Chips */}
