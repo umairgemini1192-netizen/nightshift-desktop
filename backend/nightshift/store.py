@@ -19,6 +19,10 @@ MigrationFn = Callable[[sqlite3.Connection], None]
 GENESIS_HASH = "0" * 64
 
 
+class LeaseConflictError(RuntimeError):
+    """Raised when a task lease is missing, expired, or held by another worker."""
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -2374,10 +2378,15 @@ class Store:
             raise KeyError(f"Unknown task_id: {task_id}")
         return updated
 
-    def update_task_fields(self, task_id: str, **fields: Any) -> dict[str, Any]:
-        """Update allowed mutable columns on a task row."""
+    def update_task_fields(
+        self,
+        task_id: str,
+        *,
+        lease_token: str | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Update allowed mutable non-status columns on a task row (status must use TaskOrchestrator.transition)."""
         allowed_cols = {
-            "status",
             "blocked_from_status",
             "risk_class",
             "require_codex_review",
@@ -2410,9 +2419,20 @@ class Store:
                 raise ValueError(f"Disallowed task column update: {key}")
             updates.append(f"{key} = ?")
             values.append(val)
-        values.append(task_id)
         with self._conn:
-            self._conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", values)
+            if lease_token is not None:
+                if not lease_token:
+                    raise LeaseConflictError(f"Missing lease_token for task {task_id}.")
+                cur = self._conn.execute(
+                    f"UPDATE tasks SET {', '.join(updates)} WHERE id = ? AND lease_token = ?",
+                    values + [task_id, lease_token],
+                )
+                if cur.rowcount == 0:
+                    if self.get_task(task_id) is None:
+                        raise KeyError(f"Unknown task_id: {task_id}")
+                    raise LeaseConflictError(f"Stale or missing lease_token for task {task_id}.")
+            else:
+                self._conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", values + [task_id])
         updated = self.get_task(task_id)
         if updated is None:
             raise KeyError(f"Unknown task_id: {task_id}")

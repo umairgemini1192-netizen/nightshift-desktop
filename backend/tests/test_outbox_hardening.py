@@ -674,3 +674,310 @@ async def test_g7_pr_create_completed_revert_recorded_lease_before_worktree_and_
     monkeypatch.setattr(sub, "prepare_worktree", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not prepare worktree before PR lookup")))
     ok_rev, msg_rev = sub.open_revert_pr("owner/repo", tmp_path, "deadbeef")
     assert ok_rev is False and "502" in msg_rev
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Fence autonomous mutations (G2)
+# ---------------------------------------------------------------------------
+
+
+def test_g2_complete_remote_operation_fences_lease_and_rejects_succeeded_updates(tmp_path: Path) -> None:
+    """G2a: complete_remote_operation requires active matching lease_token and rejects updates to succeeded rows."""
+    with Store(tmp_path / "g2_complete.db") as store:
+        store.migrate()
+        _, _, task = _setup_project_plan_phase_task(store, tmp_path)
+        orch = TaskOrchestrator(store)
+        tok1 = orch.acquire_lease(task["id"], worker_pid=101, lease_seconds=600)
+        op_key = "pr_merge:task-p1:1:sha1"
+        orch.begin_remote_operation(
+            task_id=task["id"],
+            op_kind="pr_merge",
+            idempotency_key=op_key,
+            lease_token=tok1,
+            target_ref="1",
+        )
+
+        # Missing or empty lease_token must fail
+        with pytest.raises((TypeError, LeaseConflictError)):
+            orch.complete_remote_operation(op_key, status="succeeded")  # type: ignore[call-arg]
+        with pytest.raises(LeaseConflictError):
+            orch.complete_remote_operation(op_key, status="succeeded", lease_token="")
+
+        # Complete cleanly with tok1
+        done = orch.complete_remote_operation(
+            op_key, status="succeeded", result={"merge_sha": "m1"}, lease_token=tok1
+        )
+        assert done["status"] == "succeeded"
+
+        # Terminal succeeded row cannot be overwritten even with valid tok1
+        with pytest.raises(InvalidTransitionError):
+            orch.complete_remote_operation(
+                op_key, status="ambiguous", result={"error": "late"}, lease_token=tok1
+            )
+
+        # After lease takeover, tok1 is fenced even if complete_remote_operation is called on a pending row
+        op_key2 = "pr_create:task-p1:feat/p1"
+        orch.begin_remote_operation(
+            task_id=task["id"],
+            op_kind="pr_create",
+            idempotency_key=op_key2,
+            lease_token=tok1,
+            target_ref="feat/p1",
+        )
+        past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, task["id"]))
+        tok2 = orch.acquire_lease(task["id"], worker_pid=202, lease_seconds=600)
+        assert tok2 != tok1
+        with pytest.raises(LeaseConflictError):
+            orch.complete_remote_operation(op_key2, status="succeeded", lease_token=tok1)
+
+
+def test_g2_worker_transition_requires_lease_while_owner_allowed(tmp_path: Path) -> None:
+    """G2b: worker-side transition() requires active lease_token; owner actions keep explicit override."""
+    with Store(tmp_path / "g2_tx.db") as store:
+        store.migrate()
+        _, _, task = _setup_project_plan_phase_task(store, tmp_path)
+        orch = TaskOrchestrator(store)
+
+        with pytest.raises(LeaseConflictError):
+            orch.transition(task["id"], "RUNNING", idempotency_key="w-nolease", reason="worker", actor="engine")
+
+        # Owner action without lease_token stays allowed
+        blocked = orch.transition(
+            task["id"], "BLOCKED", idempotency_key="owner-blk", reason="owner pause", actor="owner"
+        )
+        assert blocked["status"] == "BLOCKED"
+
+        # Worker-side resume_from_blocked requires lease_token
+        with pytest.raises(LeaseConflictError):
+            orch.resume_from_blocked(task["id"], restart_to_queued=True, actor="engine")
+
+        tok = orch.acquire_lease(task["id"], worker_pid=101, lease_seconds=600)
+        resumed = orch.resume_from_blocked(task["id"], restart_to_queued=True, actor="engine", lease_token=tok)
+        assert resumed["status"] == "QUEUED"
+
+
+@pytest.mark.asyncio
+async def test_g2_two_workers_stale_worker_blocked_before_merge_release_and_push(tmp_path: Path) -> None:
+    """G2c: displaced worker is blocked by verify_lease before merge_pr, publish_verified_release, deliver_local_work, and push."""
+    # 1. Before merge_pr
+    with Store(tmp_path / "g2_merge.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g2m")
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/g2m", number=201, head_sha="head_201")
+        vcs.commit_ci_checks["head_201"] = _valid_jobs("head_201", branch="feat/g2m")
+        merge_calls: list[int] = []
+        orig_merge = vcs.merge_pr
+
+        def tracked_merge(repo: str, pr_num: int, *a: Any, **k: Any) -> tuple[bool, str]:
+            merge_calls.append(pr_num)
+            return orig_merge(repo, pr_num, *a, **k)
+
+        vcs.merge_pr = tracked_merge  # type: ignore[method-assign]
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, '{"verdict":"APPROVE","summary":"OK","findings":[]}', "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        orig_reconcile_merge = engine.task_orchestrator.reconcile_merge_outcome
+
+        def hijack_after_reconcile(*args: Any, **kwargs: Any) -> Any:
+            res = orig_reconcile_merge(*args, **kwargs)
+            # Worker 2 takes over lease right before merge_pr
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE tasks SET lease_token = ?, worker_pid = ? WHERE id = ?",
+                    ("tok-worker-2", 9992, task["id"]),
+                )
+            return res
+
+        engine.task_orchestrator.reconcile_merge_outcome = hijack_after_reconcile  # type: ignore[method-assign]
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                with pytest.raises(LeaseConflictError):
+                    await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert merge_calls == []
+
+    # 2. Before publish_verified_release
+    with Store(tmp_path / "g2_rel.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(
+            store, tmp_path, branch="feat/g2r", phase_status="merging", pr_number=202, release_after_merge=1
+        )
+        vcs = FakeGitGh()
+        vcs.artifacts_to_create = ["NightShift-v1.zip"]
+        vcs.commit_ci_checks["merge_202"] = _valid_jobs("merge_202", branch="main", with_artifact=True)
+        publish_calls: list[str] = []
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=vcs)
+        orig_reconcile = engine.task_orchestrator.reconcile_release_for_merge_sha
+
+        def hijack_before_publish(*args: Any, **kwargs: Any) -> Any:
+            res = orig_reconcile(*args, **kwargs)
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE tasks SET lease_token = ? WHERE id = ?", ("tok-worker-2", task["id"])
+                )
+            return res
+
+        engine.task_orchestrator.reconcile_release_for_merge_sha = hijack_before_publish  # type: ignore[method-assign]
+        engine.release_mgr.publish_verified_release = lambda **_k: publish_calls.append("called") or ("v1", [])  # type: ignore[method-assign]
+        res = engine._finish_merged_delivery(project, phase, {"number": 202, "mergeCommit": {"oid": "merge_202"}}, "none")
+        assert res["status"] == "PARKED"
+        assert publish_calls == []
+
+    # 3. Before deliver_local_work and before fixer push
+    with Store(tmp_path / "g2_push.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g2p")
+        vcs = FakeGitGh()
+        delivery_attempts: list[str] = []
+        vcs.deliver_local_work = lambda *_a, **_k: delivery_attempts.append("pushed") or (True, "ok")  # type: ignore[method-assign]
+
+        def steal_during_runner(*_a: Any, **_k: Any) -> None:
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE tasks SET lease_token = ? WHERE id = ?", ("tok-worker-2", task["id"])
+                )
+
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner(name="agy", on_call=steal_during_runner)},
+            login_checker=logins,
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                with pytest.raises(LeaseConflictError):
+                    await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert delivery_attempts == []
+
+        # Fixer push callback must also block stale push
+        from nightshift.engine.ci import CiPipelineManager
+
+        push_calls: list[str] = []
+        vcs.create_checkpoint_commit_and_push = lambda *_a, **_k: push_calls.append("pushed") or "sha"  # type: ignore[method-assign]
+        mgr = CiPipelineManager(vcs=vcs, store=store, scheduler=engine.scheduler, runners={})
+        past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, task["id"]))
+        tok = TaskOrchestrator(store).acquire_lease(task["id"], lease_seconds=600)
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET lease_token = ? WHERE id = ?", ("other-tok", task["id"]))
+        with pytest.raises(LeaseConflictError):
+            mgr.push_fixer_work(
+                tmp_path,
+                "feat/g2p",
+                "fix round 1",
+                before_push=lambda: engine.task_orchestrator.verify_lease(task["id"], tok),
+            )
+        assert push_calls == []
+
+
+def test_g2_replacement_worker_reconciles_inflight_op_before_takeover(tmp_path: Path) -> None:
+    """G2d: replacement worker cannot hijack a pending op via begin_remote_operation without authoritative reconcile."""
+    with Store(tmp_path / "g2_takeover.db") as store:
+        store.migrate()
+        _, _, task = _setup_project_plan_phase_task(store, tmp_path)
+        orch = TaskOrchestrator(store)
+        tok1 = orch.acquire_lease(task["id"], worker_pid=111, lease_seconds=600)
+        op_key = f"pr_merge:{task['id']}:88:sha88"
+        orch.begin_remote_operation(
+            task_id=task["id"],
+            op_kind="pr_merge",
+            idempotency_key=op_key,
+            lease_token=tok1,
+            target_ref="88",
+        )
+        past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, task["id"]))
+        tok2 = orch.acquire_lease(task["id"], worker_pid=222, lease_seconds=600)
+
+        with pytest.raises(LeaseConflictError):
+            orch.begin_remote_operation(
+                task_id=task["id"],
+                op_kind="pr_merge",
+                idempotency_key=op_key,
+                lease_token=tok2,
+                target_ref="88",
+            )
+        rec = orch.reconcile_merge_outcome(
+            task_id=task["id"],
+            pr_number=88,
+            approved_sha="sha88",
+            lease_token=tok2,
+            pr_state_lookup=lambda: {"number": 88, "state": "MERGED", "mergeCommit": {"oid": "merge_88"}},
+        )
+        assert rec.action == "adopted_merged_pr"
+        assert store.get_remote_operation(op_key)["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_g2_heartbeat_lease_loss_stops_active_phase_without_push(tmp_path: Path) -> None:
+    """G2e: losing the lease in LeaseHeartbeat cancels the active phase task and avoids pushing."""
+    import asyncio
+
+    with Store(tmp_path / "g2_hb.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g2hb")
+        vcs = FakeGitGh()
+        checkpoints: list[Any] = []
+        vcs.create_checkpoint_commit_and_push = lambda *a, **k: checkpoints.append(a) or "sha"  # type: ignore[method-assign]
+        deliveries: list[Any] = []
+        vcs.deliver_local_work = lambda *a, **k: deliveries.append(a) or (True, "ok")  # type: ignore[method-assign]
+
+        class _SlowRunner:
+            async def run(self, *_a: Any, **_k: Any) -> RunnerResult:
+                with store.connection:
+                    store.connection.execute(
+                        "UPDATE tasks SET lease_token = ? WHERE id = ?", ("stolen-tok", task["id"])
+                    )
+                await asyncio.sleep(2.0)
+                return RunnerResult(rc=0, stdout="done", stderr="")
+
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": _SlowRunner()},  # type: ignore[dict-item]
+            login_checker=logins,
+            lease_seconds=60,
+            lease_heartbeat_interval=0.05,
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                with pytest.raises(LeaseConflictError):
+                    await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert checkpoints == []
+        assert deliveries == []
+
+
+def test_g2_update_task_fields_rejects_direct_status_write(tmp_path: Path) -> None:
+    """G2f: store.update_task_fields must reject direct status mutation and enforce lease_token when provided."""
+    with Store(tmp_path / "g2_fields.db") as store:
+        store.migrate()
+        _, _, task = _setup_project_plan_phase_task(store, tmp_path)
+        with pytest.raises(ValueError, match="Disallowed"):
+            store.update_task_fields(task["id"], status="MERGED")
+
+        tok = TaskOrchestrator(store).acquire_lease(task["id"], lease_seconds=600)
+        with pytest.raises(LeaseConflictError):
+            store.update_task_fields(task["id"], release_tag="v1.0.0", lease_token="wrong-token")
+        updated = store.update_task_fields(task["id"], release_tag="v1.0.0", lease_token=tok)
+        assert updated["release_tag"] == "v1.0.0"

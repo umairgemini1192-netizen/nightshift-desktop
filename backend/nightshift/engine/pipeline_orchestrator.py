@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 from nightshift.engine.pipeline_contracts import verify_contract_integrity
 from nightshift.engine.pipeline_evidence import validate_evidence_record_trust
-from nightshift.store import Store
+from nightshift.store import LeaseConflictError, Store
 
 logger = logging.getLogger(__name__)
 
@@ -181,10 +181,6 @@ class InvalidTransitionError(ValueError):
     """Raised when an illegal task state transition or invalid resume is attempted."""
 
 
-class LeaseConflictError(RuntimeError):
-    """Raised when a task lease is missing, expired, or held by another worker."""
-
-
 class NetworkTransientError(RuntimeError):
     """Raised for transient network, DNS, or remote API connectivity failures."""
 
@@ -313,11 +309,13 @@ class TaskOrchestrator:
         actor: str = "engine",
         updates: dict[str, Any] | None = None,
         lease_token: str | None = None,
+        allow_unleased: bool = False,
     ) -> dict[str, Any]:
         """Atomically transition ``task_id`` to ``to_status`` and record ``task_transitions``.
 
         Idempotent on ``idempotency_key``: replaying an already-applied key for the same task
         returns the current task without duplicating transitions or side effects.
+        Worker transitions require an active ``lease_token``; owner-initiated actions may omit it.
         """
         if to_status not in TASK_STATES:
             raise InvalidTransitionError(f"Unknown target state: {to_status}")
@@ -353,6 +351,10 @@ class TaskOrchestrator:
 
             if lease_token is not None:
                 self._assert_active_lease_locked(row, task_id, lease_token, now_dt)
+            elif actor != "owner" and not allow_unleased:
+                raise LeaseConflictError(
+                    f"Worker transition {to_status} for task {task_id} requires an active lease_token."
+                )
 
             from_status = str(row["status"])
             if to_status not in ALLOWED_TRANSITIONS.get(from_status, frozenset()):
@@ -558,6 +560,8 @@ class TaskOrchestrator:
         restart_to_queued: bool = False,
         actor: str = "owner",
         idempotency_key: str | None = None,
+        lease_token: str | None = None,
+        allow_unleased: bool = False,
     ) -> dict[str, Any]:
         """Resume a BLOCKED task to ``blocked_from_status`` (or APPROVED) after full revalidation.
 
@@ -573,6 +577,8 @@ class TaskOrchestrator:
         task = self.store.get_task(task_id)
         if task is None:
             raise KeyError(f"Unknown task: {task_id}")
+        if lease_token is None and actor != "owner" and not allow_unleased:
+            raise LeaseConflictError(f"Worker resume_from_blocked for task {task_id} requires an active lease_token.")
         if task["status"] != "BLOCKED":
             raise InvalidTransitionError(f"Task {task_id} is {task['status']}, not BLOCKED")
 
@@ -596,6 +602,8 @@ class TaskOrchestrator:
                 idempotency_key=key,
                 reason="Owner restarted task to QUEUED",
                 actor=actor,
+                lease_token=lease_token,
+                allow_unleased=allow_unleased,
             )
 
         expected_head = str(task.get("head_sha") or "")
@@ -684,6 +692,8 @@ class TaskOrchestrator:
             reason=f"Resumed from BLOCKED ({blocked_from or 'QUEUED'} -> {target}) after revalidation",
             actor=actor,
             updates=updates,
+            lease_token=lease_token,
+            allow_unleased=allow_unleased,
         )
 
     def retry_failed_task(
@@ -693,8 +703,12 @@ class TaskOrchestrator:
         actor: str = "owner",
         reset_counters: bool = True,
         idempotency_key: str | None = None,
+        lease_token: str | None = None,
+        allow_unleased: bool = False,
     ) -> dict[str, Any]:
         """Explicitly retry a FAILED task with fresh budget (FAILED -> QUEUED)."""
+        if lease_token is None and actor != "owner" and not allow_unleased:
+            raise LeaseConflictError(f"Worker retry_failed_task for task {task_id} requires an active lease_token.")
         updates: dict[str, Any] = {}
         if reset_counters:
             updates["attempt_count"] = 0
@@ -708,6 +722,8 @@ class TaskOrchestrator:
             reason="Owner explicitly retried FAILED task with fresh budget",
             actor=actor,
             updates=updates,
+            lease_token=lease_token,
+            allow_unleased=allow_unleased,
         )
 
     # ------------------------------------------------------------------
@@ -812,11 +828,13 @@ class TaskOrchestrator:
         *,
         status: str,
         result: dict[str, Any] | None = None,
-        lease_token: str | None = None,
+        lease_token: str,
     ) -> dict[str, Any]:
-        """Update a ``remote_operations`` row; optionally verifies active ``lease_token``."""
+        """Update a non-terminal ``remote_operations`` row fenced by matching active ``lease_token``."""
         if status not in REMOTE_OP_STATUSES:
             raise ValueError(f"Unsupported remote operation status: {status}")
+        if not lease_token:
+            raise LeaseConflictError(f"Missing lease_token for remote operation {idempotency_key}.")
 
         conn = self.store.connection
         now_dt = _utc_now()
@@ -829,22 +847,33 @@ class TaskOrchestrator:
             ).fetchone()
             if existing is None:
                 raise KeyError(f"Unknown remote operation: {idempotency_key}")
-            if lease_token is not None:
-                task = conn.execute(
-                    "SELECT lease_token, lease_expires_at FROM tasks WHERE id = ?",
-                    (existing["task_id"],),
-                ).fetchone()
-                if task is None:
-                    raise KeyError(f"Unknown task: {existing['task_id']}")
-                self._assert_active_lease_locked(task, str(existing["task_id"]), lease_token, now_dt)
-            conn.execute(
+            task = conn.execute(
+                "SELECT lease_token, lease_expires_at FROM tasks WHERE id = ?",
+                (existing["task_id"],),
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"Unknown task: {existing['task_id']}")
+            self._assert_active_lease_locked(task, str(existing["task_id"]), lease_token, now_dt)
+            if str(existing["lease_token"]) != lease_token:
+                raise LeaseConflictError(
+                    f"Stale lease_token for remote operation '{idempotency_key}'; row belongs to {existing['lease_token']}."
+                )
+            if str(existing["status"]) == "succeeded":
+                raise InvalidTransitionError(
+                    f"Remote operation '{idempotency_key}' is already terminal ('succeeded') and cannot be updated."
+                )
+            cur = conn.execute(
                 """
                 UPDATE remote_operations
                 SET status = ?, result_json = ?, updated_at = ?
-                WHERE idempotency_key = ?
+                WHERE idempotency_key = ? AND lease_token = ? AND status != 'succeeded'
                 """,
-                (status, json.dumps(result or {}, sort_keys=True), now, idempotency_key),
+                (status, json.dumps(result or {}, sort_keys=True), now, idempotency_key, lease_token),
             )
+            if cur.rowcount == 0:
+                raise LeaseConflictError(
+                    f"Failed fenced update for remote operation '{idempotency_key}'."
+                )
             row = conn.execute(
                 "SELECT * FROM remote_operations WHERE idempotency_key = ?",
                 (idempotency_key,),
@@ -1427,15 +1456,22 @@ class LeaseHeartbeat:
         *,
         lease_seconds: int = 1800,
         interval_seconds: float | None = None,
+        on_lease_lost: Callable[[BaseException], None] | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.task_id = task_id
         self.lease_token = lease_token
         self.lease_seconds = lease_seconds
         self.interval_seconds = interval_seconds
+        self._on_lease_lost = on_lease_lost
         self._stop_event = threading.Event()
+        self._lost_event = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_error: BaseException | None = None
+
+    @property
+    def lost(self) -> bool:
+        return self._lost_event.is_set()
 
     def _effective_interval(self) -> float:
         if self.interval_seconds is not None:
@@ -1452,7 +1488,13 @@ class LeaseHeartbeat:
             return True
         except (LeaseConflictError, KeyError) as exc:
             self.last_error = exc
+            self._lost_event.set()
             logger.warning("Stopping lease heartbeat for task %s: %s", self.task_id, exc)
+            if self._on_lease_lost is not None:
+                try:
+                    self._on_lease_lost(exc)
+                except Exception:
+                    logger.exception("on_lease_lost callback failed for task %s", self.task_id)
             return False
         except Exception as exc:
             self.last_error = exc

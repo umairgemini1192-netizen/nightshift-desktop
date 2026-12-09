@@ -24,6 +24,7 @@ from nightshift.engine.ci_recovery import (
 from nightshift.engine.lesson_prompts import append_lessons, reviewer_standards, task_context
 from nightshift.incidents import SafeRecorder
 from nightshift.events import Event, EventBus, timed_activity
+from nightshift.store import LeaseConflictError
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.engine.pipeline_review import (
@@ -210,10 +211,21 @@ class CiPipelineManager:
         if self.scheduler.router is not None and runners:
             self.scheduler.router.register_runners(runners)
 
-    def push_fixer_work(self, worktree_dir: Path, branch: str, label: str) -> None:
+    def push_fixer_work(
+        self,
+        worktree_dir: Path,
+        branch: str,
+        label: str,
+        *,
+        before_push: Callable[[], None] | None = None,
+    ) -> None:
         """Commit and push a fixer's work, since a fixer without GitHub access only commits locally."""
         try:
+            if before_push is not None:
+                before_push()
             self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: {label}")
+        except LeaseConflictError:
+            raise
         except Exception as exc:  # a failed push (e.g. flaky network) must not abort the heal loop
             logger.warning("Could not push %s: %s", label, exc)
 
@@ -517,6 +529,7 @@ class CiPipelineManager:
         require_codex_review: bool | None = None,
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
         on_ci_observation: Callable[[list[CiObservation]], None] | None = None,
+        before_push: Callable[[], None] | None = None,
     ) -> CiWatchResult:
         """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
 
@@ -1097,7 +1110,9 @@ class CiPipelineManager:
                                     wall_seconds=round(active_time() - fix_t0, 3),
                                     outcome="ok" if fix_res.rc == 0 else "retry",
                                 )
-                            self.push_fixer_work(worktree_dir, branch, f"review fix round {round_num + 1}")
+                            self.push_fixer_work(
+                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+                            )
                             continue
 
                         verified_reviewer_engine = rev_engine_name
@@ -1177,7 +1192,9 @@ class CiPipelineManager:
                                 all_contributing_providers.add(fix_prov)
                             await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
                             await asyncio.sleep(0)
-                            self.push_fixer_work(worktree_dir, branch, f"review fix round {round_num + 1}")
+                            self.push_fixer_work(
+                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+                            )
                             # Re-verify CI after review fix
                             continue
 
@@ -1448,10 +1465,9 @@ class CiPipelineManager:
             sha_after = self.vcs.remote_branch_sha(local_repo, branch)
             if not sha_after or sha_after == sha_before:
                 # Try checkpointing uncommitted work if runner forgot to push
-                try:
-                    self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: auto-fix round {round_num + 1}")
-                except Exception as exc:  # a failed checkpoint (e.g. flaky network) must not abort the heal loop
-                    logger.warning("Could not checkpoint auto-fix round %s: %s", round_num + 1, exc)
+                self.push_fixer_work(
+                    worktree_dir, branch, f"auto-fix round {round_num + 1}", before_push=before_push
+                )
             self.sync_pr_body(repo, pr_number, worktree_dir)
 
         return CiWatchResult(

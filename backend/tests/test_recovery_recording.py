@@ -224,8 +224,8 @@ async def test_orphan_lease_release_is_recorded_as_inconclusive_and_old_attempts
         store.upsert_phase("p1", "plan-1", "Phase 1", "feat/orphan")
         store.create_task_with_contract(task_id="t-orphan", phase_id="p1", plan_id="plan-1", title="T", branch="feat/orphan")
         orch = TaskOrchestrator(store)
-        orch.acquire_lease("t-orphan", worker_pid=99991, lease_seconds=600)
-        orch.transition("t-orphan", "RUNNING", idempotency_key="o1", reason="start")
+        tok_orphan = orch.acquire_lease("t-orphan", worker_pid=99991, lease_seconds=600)
+        orch.transition("t-orphan", "RUNNING", idempotency_key="o1", reason="start", lease_token=tok_orphan)
         stale = IncidentLog(store).begin_attempt("M1_retry_parked_phase", "retry", idempotency_key="left-over")
 
         vcs = FakeGitGh()

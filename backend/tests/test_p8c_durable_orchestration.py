@@ -100,6 +100,7 @@ def test_all_legal_and_illegal_transitions_exhaustive(tmp_path: Path) -> None:
                         to_state,
                         idempotency_key=key,
                         reason=f"Legal {from_state} -> {to_state}",
+                        allow_unleased=True,
                     )
                     assert updated["status"] == to_state
                     assert len(store.list_task_transitions("t-matrix")) == before_count + 1
@@ -118,6 +119,7 @@ def test_all_legal_and_illegal_transitions_exhaustive(tmp_path: Path) -> None:
                             to_state,
                             idempotency_key=key,
                             reason=f"Illegal {from_state} -> {to_state}",
+                            allow_unleased=True,
                         )
                     # Atomic rollback: status and transitions unchanged
                     cur = store.get_task("t-matrix")
@@ -132,18 +134,21 @@ def test_transition_idempotency_cross_task_collision_and_column_guard(tmp_path: 
         _setup_task(store, task_id="t-a", branch="feat/a")
         _setup_task(store, task_id="t-b", branch="feat/b")
 
-        first = orch.transition("t-a", "RUNNING", idempotency_key="start-a", reason="Start A")
+        tok_a = orch.acquire_lease("t-a")
+        tok_b = orch.acquire_lease("t-b")
+
+        first = orch.transition("t-a", "RUNNING", idempotency_key="start-a", reason="Start A", lease_token=tok_a)
         assert first["status"] == "RUNNING"
         assert len(store.list_task_transitions("t-a")) == 1
 
         # Replay same key on same task is idempotent (no duplicate transition, no error)
-        replay = orch.transition("t-a", "RUNNING", idempotency_key="start-a", reason="Start A replay")
+        replay = orch.transition("t-a", "RUNNING", idempotency_key="start-a", reason="Start A replay", lease_token=tok_a)
         assert replay["status"] == "RUNNING"
         assert len(store.list_task_transitions("t-a")) == 1
 
         # Reusing same idempotency key on a different task must fail
         with pytest.raises(InvalidTransitionError, match="already used"):
-            orch.transition("t-b", "RUNNING", idempotency_key="start-a", reason="Collision")
+            orch.transition("t-b", "RUNNING", idempotency_key="start-a", reason="Collision", lease_token=tok_b)
 
         # Attempting to mutate immutable contract columns via transition updates must fail
         with pytest.raises(InvalidTransitionError, match="Disallowed"):
@@ -153,6 +158,7 @@ def test_transition_idempotency_cross_task_collision_and_column_guard(tmp_path: 
                 idempotency_key="bad-col",
                 reason="Tamper attempt",
                 updates={"contract_sha256": "0" * 64},
+                lease_token=tok_b,
             )
 
 
@@ -161,9 +167,10 @@ def test_failed_to_queued_explicit_retry_resets_budget_counters(tmp_path: Path) 
         store.migrate()
         orch = TaskOrchestrator(store)
         _setup_task(store, task_id="t-fail", branch="feat/fail")
+        tok = orch.acquire_lease("t-fail")
 
-        orch.transition("t-fail", "RUNNING", idempotency_key="k1", reason="run", updates={"attempt_count": 4, "ci_fix_rounds": 4})
-        failed = orch.transition("t-fail", "FAILED", idempotency_key="k2", reason="Budget exhausted")
+        orch.transition("t-fail", "RUNNING", idempotency_key="k1", reason="run", updates={"attempt_count": 4, "ci_fix_rounds": 4}, lease_token=tok)
+        failed = orch.transition("t-fail", "FAILED", idempotency_key="k2", reason="Budget exhausted", lease_token=tok)
         assert failed["status"] == "FAILED"
         assert failed["failure_reason"] == "Budget exhausted"
         assert failed["finished_at"] is not None
@@ -260,8 +267,9 @@ def test_blocked_from_status_resumes_without_restarting_coding(tmp_path: Path) -
         )
 
         # Progress to REVIEWING and block awaiting owner approval
-        orch.transition("t-gov", "RUNNING", idempotency_key="g1", reason="start")
-        orch.transition("t-gov", "VERIFYING", idempotency_key="g2", reason="pr open", updates={"head_sha": "sha_111", "pr_number": 12})
+        tok_gov = orch.acquire_lease("t-gov")
+        orch.transition("t-gov", "RUNNING", idempotency_key="g1", reason="start", lease_token=tok_gov)
+        orch.transition("t-gov", "VERIFYING", idempotency_key="g2", reason="pr open", updates={"head_sha": "sha_111", "pr_number": 12}, lease_token=tok_gov)
         store.record_evidence(
             task_id="t-gov",
             contract_sha256=contract["contract_sha256"],
@@ -271,8 +279,8 @@ def test_blocked_from_status_resumes_without_restarting_coding(tmp_path: Path) -
             duration_seconds=32.0,
             verified=True,
         )
-        orch.transition("t-gov", "REVIEWING", idempotency_key="g3", reason="ci green", updates={"review_sha": "sha_111"})
-        blocked = orch.transition("t-gov", "BLOCKED", idempotency_key="g4", reason="awaiting_owner_approval")
+        orch.transition("t-gov", "REVIEWING", idempotency_key="g3", reason="ci green", updates={"review_sha": "sha_111"}, lease_token=tok_gov)
+        blocked = orch.transition("t-gov", "BLOCKED", idempotency_key="g4", reason="awaiting_owner_approval", lease_token=tok_gov)
         assert blocked["blocked_from_status"] == "REVIEWING"
 
         # 1. Head SHA drift must block resume
@@ -292,8 +300,8 @@ def test_blocked_from_status_resumes_without_restarting_coding(tmp_path: Path) -
         assert resumed["blocked_from_status"] == ""
 
         # 3. Block from MERGED (e.g. partial release / smoke unavailable) -> resumes to MERGED, not QUEUED
-        orch.transition("t-gov", "MERGED", idempotency_key="g6", reason="merged", updates={"merge_sha": "merge_999"})
-        blocked_merged = orch.transition("t-gov", "BLOCKED", idempotency_key="g7", reason="smoke_test_unavailable")
+        orch.transition("t-gov", "MERGED", idempotency_key="g6", reason="merged", updates={"merge_sha": "merge_999"}, lease_token=tok_gov)
+        blocked_merged = orch.transition("t-gov", "BLOCKED", idempotency_key="g7", reason="smoke_test_unavailable", lease_token=tok_gov)
         assert blocked_merged["blocked_from_status"] == "MERGED"
 
         with pytest.raises(InvalidTransitionError, match="merge_sha drifted"):
@@ -304,11 +312,12 @@ def test_blocked_from_status_resumes_without_restarting_coding(tmp_path: Path) -
 
         # 4. Contract revision invalidates evidence -> resume to APPROVED must fail until re-verified
         _setup_task(store, task_id="t-rev", branch="feat/rev")
-        orch.transition("t-rev", "RUNNING", idempotency_key="r1", reason="start")
-        orch.transition("t-rev", "VERIFYING", idempotency_key="r2", reason="pr", updates={"head_sha": "sha_222"})
-        orch.transition("t-rev", "REVIEWING", idempotency_key="r3", reason="ci", updates={"review_sha": "sha_222"})
-        orch.transition("t-rev", "APPROVED", idempotency_key="r4", reason="ok", updates={"approved_sha": "sha_222"})
-        orch.transition("t-rev", "BLOCKED", idempotency_key="r5", reason="contract_revision_needed")
+        tok_rev = orch.acquire_lease("t-rev")
+        orch.transition("t-rev", "RUNNING", idempotency_key="r1", reason="start", lease_token=tok_rev)
+        orch.transition("t-rev", "VERIFYING", idempotency_key="r2", reason="pr", updates={"head_sha": "sha_222"}, lease_token=tok_rev)
+        orch.transition("t-rev", "REVIEWING", idempotency_key="r3", reason="ci", updates={"review_sha": "sha_222"}, lease_token=tok_rev)
+        orch.transition("t-rev", "APPROVED", idempotency_key="r4", reason="ok", updates={"approved_sha": "sha_222"}, lease_token=tok_rev)
+        orch.transition("t-rev", "BLOCKED", idempotency_key="r5", reason="contract_revision_needed", lease_token=tok_rev)
         store.revise_task_contract(task_id="t-rev", allowed_globs=["backend/nightshift/**"])
 
         with pytest.raises(InvalidTransitionError, match="verified CI evidence missing"):
@@ -502,17 +511,17 @@ def test_recover_orphaned_running_tasks_checkpoints_dead_and_expired_only(tmp_pa
         _setup_task(store, task_id="t-expired", branch="feat/expired")
         _setup_task(store, task_id="t-alive", branch="feat/alive")
 
-        orch.acquire_lease("t-dead", worker_pid=99991, lease_seconds=600)
-        orch.transition("t-dead", "RUNNING", idempotency_key="d1", reason="start")
+        dead_tok = orch.acquire_lease("t-dead", worker_pid=99991, lease_seconds=600)
+        orch.transition("t-dead", "RUNNING", idempotency_key="d1", reason="start", lease_token=dead_tok)
 
-        orch.acquire_lease("t-expired", worker_pid=99992, lease_seconds=600)
-        orch.transition("t-expired", "RUNNING", idempotency_key="e1", reason="start")
+        exp_tok = orch.acquire_lease("t-expired", worker_pid=99992, lease_seconds=600)
+        orch.transition("t-expired", "RUNNING", idempotency_key="e1", reason="start", lease_token=exp_tok)
         past = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
         with store.connection:
             store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, "t-expired"))
 
         alive_tok = orch.acquire_lease("t-alive", worker_pid=99993, lease_seconds=600)
-        orch.transition("t-alive", "RUNNING", idempotency_key="a1", reason="start")
+        orch.transition("t-alive", "RUNNING", idempotency_key="a1", reason="start", lease_token=alive_tok)
 
         checkpointed: list[str] = []
         recovered = orch.recover_orphaned_running_tasks(
@@ -599,8 +608,8 @@ async def test_e2e_crash_mid_running_and_mid_verifying_zero_duplicate_prs(tmp_pa
             branch="feat/p1",
         )
         orch = TaskOrchestrator(store)
-        orch.acquire_lease(task["id"], worker_pid=999999, lease_seconds=600)
-        orch.transition(task["id"], "RUNNING", idempotency_key="prev-run", reason="previous worker")
+        prev_tok = orch.acquire_lease(task["id"], worker_pid=999999, lease_seconds=600)
+        orch.transition(task["id"], "RUNNING", idempotency_key="prev-run", reason="previous worker", lease_token=prev_tok)
         vcs.add_pr("feat/p1", number=77, head_sha="sha_77")
 
         coder_calls: list[str] = []
@@ -673,7 +682,8 @@ async def test_e2e_crash_mid_merged_zero_duplicate_releases_and_partial_release_
             title="P1",
             branch="feat/p1",
         )
-        store.update_task_fields("task-p1", status="MERGED", merge_sha="merge_88")
+        _set_task_status_directly(store, "task-p1", "MERGED")
+        store.update_task_fields("task-p1", merge_sha="merge_88")
 
         from nightshift.engine.release import SmokeTestResult
         logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
@@ -730,7 +740,8 @@ async def test_e2e_crash_mid_merged_zero_duplicate_releases_and_partial_release_
             title="P2",
             branch="feat/p2",
         )
-        store.update_task_fields("task-p2", status="MERGED", merge_sha="merge_89")
+        _set_task_status_directly(store, "task-p2", "MERGED")
+        store.update_task_fields("task-p2", merge_sha="merge_89")
 
         from nightshift.engine.release import SmokeTestResult
         logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
@@ -1074,9 +1085,9 @@ async def test_recover_dead_worker_leases_in_post_coding_states_without_checkpoi
             branch="feat/dead-verify",
         )
         orch = TaskOrchestrator(store)
-        orch.acquire_lease(task["id"], worker_pid=999998, lease_seconds=1800)
-        orch.transition(task["id"], "RUNNING", idempotency_key="dv1", reason="start")
-        orch.transition(task["id"], "VERIFYING", idempotency_key="dv2", reason="ci", updates={"pr_number": 701, "head_sha": "sha_701"})
+        dv_tok = orch.acquire_lease(task["id"], worker_pid=999998, lease_seconds=1800)
+        orch.transition(task["id"], "RUNNING", idempotency_key="dv1", reason="start", lease_token=dv_tok)
+        orch.transition(task["id"], "VERIFYING", idempotency_key="dv2", reason="ci", updates={"pr_number": 701, "head_sha": "sha_701"}, lease_token=dv_tok)
         vcs.add_pr("feat/dead-verify", number=701, head_sha="sha_701")
 
         logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
@@ -1130,7 +1141,8 @@ async def test_e2e_release_reconciliation_rejects_checksum_only_partial_multi_ar
         store.create_plan("plan_default", "p", "Plan")
         store.upsert_phase("r1", "plan_default", "R1", "feat/r1", status="releasing", pr_number=801)
         store.create_task_with_contract(task_id="task-r1", phase_id="r1", plan_id="plan_default", title="R1", branch="feat/r1")
-        store.update_task_fields("task-r1", status="MERGED", merge_sha="merge_801")
+        _set_task_status_directly(store, "task-r1", "MERGED")
+        store.update_task_fields("task-r1", merge_sha="merge_801")
 
         logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
         engine = EngineStateMachine(store, EventBus(store), quota, vcs=vcs, runners={}, login_checker=logins)
@@ -1168,7 +1180,8 @@ async def test_e2e_release_reconciliation_rejects_checksum_only_partial_multi_ar
         store.create_plan("plan_default", "p", "Plan")
         store.upsert_phase("r2", "plan_default", "R2", "feat/r2", status="releasing", pr_number=802)
         store.create_task_with_contract(task_id="task-r2", phase_id="r2", plan_id="plan_default", title="R2", branch="feat/r2")
-        store.update_task_fields("task-r2", status="MERGED", merge_sha="merge_802")
+        _set_task_status_directly(store, "task-r2", "MERGED")
+        store.update_task_fields("task-r2", merge_sha="merge_802")
 
         logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
         engine = EngineStateMachine(store, EventBus(store), quota, vcs=vcs, runners={}, login_checker=logins)
@@ -1204,7 +1217,8 @@ async def test_e2e_release_reconciliation_rejects_checksum_only_partial_multi_ar
         store.create_plan("plan_default", "p", "Plan")
         store.upsert_phase("r3", "plan_default", "R3", "feat/r3", status="releasing", pr_number=803)
         store.create_task_with_contract(task_id="task-r3", phase_id="r3", plan_id="plan_default", title="R3", branch="feat/r3")
-        store.update_task_fields("task-r3", status="MERGED", merge_sha="merge_803")
+        _set_task_status_directly(store, "task-r3", "MERGED")
+        store.update_task_fields("task-r3", merge_sha="merge_803")
 
         logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
         engine = EngineStateMachine(store, EventBus(store), quota, vcs=vcs, runners={}, login_checker=logins)
@@ -1239,9 +1253,11 @@ async def test_resuming_parked_open_pr_moves_blocked_task_back_to_verifying(tmp_
             task_id="task-p1", phase_id="p1", plan_id="plan_default", title="P1", branch="feat/parked",
         )
         orch = TaskOrchestrator(store)
-        orch.transition(task["id"], "RUNNING", idempotency_key="rp1", reason="start")
-        orch.transition(task["id"], "VERIFYING", idempotency_key="rp2", reason="ci", updates={"pr_number": 130, "head_sha": "sha_130"})
-        orch.transition(task["id"], "BLOCKED", idempotency_key="rp3", reason="evidence_publish_failed")
+        rp_tok = orch.acquire_lease(task["id"])
+        orch.transition(task["id"], "RUNNING", idempotency_key="rp1", reason="start", lease_token=rp_tok)
+        orch.transition(task["id"], "VERIFYING", idempotency_key="rp2", reason="ci", updates={"pr_number": 130, "head_sha": "sha_130"}, lease_token=rp_tok)
+        orch.transition(task["id"], "BLOCKED", idempotency_key="rp3", reason="evidence_publish_failed", lease_token=rp_tok)
+        orch.release_lease(task["id"], rp_tok)
         store.park_phase("p1", reason="Could not publish screenshot evidence", next_step="Check GitHub access, then resume")
         vcs.add_pr("feat/parked", number=130, head_sha="sha_130")
 

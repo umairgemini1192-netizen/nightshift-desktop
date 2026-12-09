@@ -48,6 +48,7 @@ from nightshift.engine.pipeline_evidence import (
 )
 from nightshift.engine.pipeline_orchestrator import (
     InvalidTransitionError,
+    LeaseConflictError,
     LeaseHeartbeat,
     TaskOrchestrator,
     is_process_alive,
@@ -354,6 +355,7 @@ class EngineStateMachine:
         self._phase_task = None
         self._loop = None
         self._engine_thread_id = None
+        self._lease_lost_error: BaseException | None = None
         self._activity: dict[str, Any] | None = None
         self._run_started_at: str | None = None
         event_bus.subscribe("*", self._track_activity)
@@ -1030,7 +1032,13 @@ class EngineStateMachine:
         return str(task.get("block_reason") or "") in REFRESH_FROM_MAIN_BLOCK_REASONS
 
     async def _refresh_branch_from_main(
-        self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path, *, task_id: str | None = None,
+        self,
+        project: ProjectConfig,
+        phase: PhaseDefinition,
+        wt_dir: Path,
+        *,
+        task_id: str | None = None,
+        lease_token: str | None = None,
     ) -> None:
         """Merge the latest main into the phase branch and push it, so CI re-checks the up-to-date head.
 
@@ -1047,8 +1055,12 @@ class EngineStateMachine:
                 phase_id=phase.id,
                 payload={"project_id": project.id, "detail": str(msg)[:300]},
             ))
-            await self._resolve_main_conflict(project, phase, wt_dir, str(msg), task_id=task_id)
+            await self._resolve_main_conflict(
+                project, phase, wt_dir, str(msg), task_id=task_id, lease_token=lease_token
+            )
             return
+        if task_id and lease_token:
+            self.task_orchestrator.verify_lease(task_id, lease_token)
         try:
             self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: update {phase.branch} from main")
         except Exception as exc:
@@ -1067,11 +1079,34 @@ class EngineStateMachine:
         orchestrator treats as already applied, so the task can stay in VERIFYING after adopting its PR.
         Put it back to BLOCKED (its block reason is kept), matching the parked phase."""
         task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}")
-        if task and task.get("status") not in ("BLOCKED", "MERGED", "RELEASED"):
-            self.store.update_task_fields(str(task["id"]), status="BLOCKED", blocked_from_status=str(task.get("status") or ""))
+        if task and task.get("status") not in ("BLOCKED", "MERGED", "RELEASED", "FAILED"):
+            t_id = str(task["id"])
+            tok = self.task_orchestrator.acquire_lease(t_id, lease_seconds=self._lease_seconds)
+            try:
+                epoch = len(self.store.list_task_transitions(t_id))
+                self._safe_task_transition(
+                    t_id,
+                    "BLOCKED",
+                    idempotency_key=f"keep-blocked:{t_id}:{task.get('block_reason') or 'parked'}:{epoch}",
+                    reason=str(task.get("block_detail") or task.get("block_reason") or "Phase remained parked after retry"),
+                    updates={
+                        "blocked_from_status": str(task.get("status") or ""),
+                        "block_reason": str(task.get("block_reason") or ""),
+                    },
+                    lease_token=tok,
+                )
+            finally:
+                self.task_orchestrator.release_lease(t_id, tok)
 
     async def _resolve_main_conflict(
-        self, project: ProjectConfig, phase: PhaseDefinition, wt_dir: Path, conflict: str, *, task_id: str | None = None,
+        self,
+        project: ProjectConfig,
+        phase: PhaseDefinition,
+        wt_dir: Path,
+        conflict: str,
+        *,
+        task_id: str | None = None,
+        lease_token: str | None = None,
     ) -> None:
         """Explicit fix round for a conflict with main: a fixer merges main, resolves it, tests, commits and pushes.
 
@@ -1161,6 +1196,8 @@ class EngineStateMachine:
                 payload={"project_id": project.id},
             ))
             return
+        if task_id and lease_token:
+            self.task_orchestrator.verify_lease(task_id, lease_token)
         try:
             self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: resolve conflict with main on {phase.branch}")
         except Exception as exc:
@@ -1312,6 +1349,19 @@ class EngineStateMachine:
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)
         task_id = str(pipeline_task["id"])
         lease_token = self.task_orchestrator.acquire_lease(task_id, lease_seconds=self._lease_seconds)
+        self._lease_lost_error = None
+        worker_tid = threading.get_ident()
+        phase_loop = self._loop
+
+        def _on_lease_lost(exc: BaseException) -> None:
+            self._lease_lost_error = exc
+            stop_runner_process(worker_tid)
+            if phase_loop is not None and self._phase_task is not None:
+                try:
+                    phase_loop.call_soon_threadsafe(self._phase_task.cancel)
+                except RuntimeError:
+                    pass
+
         try:
             # Step 1: Prepare worktree
             self.store.update_phase(phase.id, status="preparing_worktree")
@@ -1322,6 +1372,7 @@ class EngineStateMachine:
                 payload={"project_id": project.id},
             ))
 
+            self.task_orchestrator.verify_lease(task_id, lease_token)
             try:
                 self.vcs.prepare_worktree(project.local_path, wt_dir, phase.branch, base_branch=base_branch)
             except Exception as e:
@@ -1329,8 +1380,11 @@ class EngineStateMachine:
                 return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": str(e)}
             if pipeline_task["status"] == "BLOCKED" and pipeline_task.get("block_reason") == "owner_pause":
                 pipeline_task = self.task_orchestrator.resume_from_blocked(
-                    task_id, restart_to_queued=True,
+                    task_id,
+                    restart_to_queued=True,
+                    actor="engine",
                     idempotency_key=f"owner-resume:{task_id}:{time.time_ns()}",
+                    lease_token=lease_token,
                 )
             with LeaseHeartbeat(
                 self.task_orchestrator,
@@ -1338,11 +1392,14 @@ class EngineStateMachine:
                 lease_token,
                 lease_seconds=self._lease_seconds,
                 interval_seconds=self._lease_heartbeat_interval,
+                on_lease_lost=_on_lease_lost,
             ):
                 if phase.id in self._refresh_from_main:
                     # Inside the lease and the pause handler: Pause during the conflict fix checkpoints as usual.
                     self._refresh_from_main.discard(phase.id)
-                    await self._refresh_branch_from_main(project, phase, wt_dir, task_id=task_id)
+                    await self._refresh_branch_from_main(
+                        project, phase, wt_dir, task_id=task_id, lease_token=lease_token
+                    )
                 return await self._execute_phase_leased(
                     project=project,
                     phase=phase,
@@ -1355,6 +1412,12 @@ class EngineStateMachine:
                     lease_token=lease_token,
                 )
         except asyncio.CancelledError:
+            if self._lease_lost_error is not None:
+                lost_err = self._lease_lost_error
+                self._lease_lost_error = None
+                if isinstance(lost_err, LeaseConflictError):
+                    raise lost_err
+                raise LeaseConflictError(str(lost_err)) from lost_err
             if not self._pause_requested:
                 raise
             reset_runner_stop(threading.get_ident())
@@ -1365,7 +1428,10 @@ class EngineStateMachine:
             except Exception:
                 logger.exception("Could not undo an unfinished merge before the pause checkpoint for %s", phase.id)
             try:
+                self.task_orchestrator.verify_lease(task_id, lease_token)
                 self.vcs.create_checkpoint_commit_and_push(wt_dir, phase.branch, f"nightshift: checkpoint {phase.id} owner pause")
+            except LeaseConflictError:
+                raise
             except Exception:
                 logger.exception("Pause checkpoint failed for %s", phase.id)
             current = self.store.get_task(task_id)
@@ -1760,6 +1826,7 @@ class EngineStateMachine:
                 # The agent may have committed without pushing (no GitHub from its sandbox):
                 # push its commits and open the PR so its work is not mistaken for a NO-OP.
                 if res.rc == 0:
+                    self.task_orchestrator.verify_lease(task_id, lease_token)
                     delivered_locally, delivery_note = self.vcs.deliver_local_work(
                         project.repo,
                         wt_dir,
@@ -2020,6 +2087,7 @@ class EngineStateMachine:
             require_independent_reviewer=self.merge_gate.require_independent_reviewer,
             require_codex_review=bool(phase.require_codex_review),
             on_ci_observation=on_ci_observation,
+            before_push=lambda: self.task_orchestrator.verify_lease(task_id, lease_token),
         )
 
         for fixer_engine in ci_res.contributing_engines:
@@ -2031,7 +2099,7 @@ class EngineStateMachine:
         if ci_res.effective_risk_class:
             cur_t = self.store.get_task(task_id)
             if cur_t and cur_t.get("risk_class") != ci_res.effective_risk_class:
-                self.store.update_task_fields(task_id, risk_class=ci_res.effective_risk_class)
+                self.store.update_task_fields(task_id, lease_token=lease_token, risk_class=ci_res.effective_risk_class)
 
         if ci_res.review_result is not None and ci_res.checked_sha:
             rev = ci_res.review_result
@@ -2288,7 +2356,7 @@ class EngineStateMachine:
                     lease_token=lease_token,
                 )
             else:
-                self.store.update_task_fields(task_id, **task_updates)
+                self.store.update_task_fields(task_id, lease_token=lease_token, **task_updates)
 
         guard_failure = park_on_diff_guard()
         if guard_failure:
@@ -2350,7 +2418,7 @@ class EngineStateMachine:
                 require_codex_review=phase.require_codex_review,
             )
             if auth.effective_risk_class and fresh_task.get("risk_class") != auth.effective_risk_class:
-                self.store.update_task_fields(task_id, risk_class=auth.effective_risk_class)
+                self.store.update_task_fields(task_id, lease_token=lease_token, risk_class=auth.effective_risk_class)
             if not auth.allowed:
                 self.store.record_guard_result(
                     phase.id,
@@ -2386,7 +2454,7 @@ class EngineStateMachine:
                 else:
                     self.store.update_task_fields(
                         task_id,
-                        status="BLOCKED",
+                        lease_token=lease_token,
                         blocked_from_status="REVIEWING",
                         head_sha=ci_res.checked_sha,
                         block_reason=auth.block_reason,
@@ -2459,6 +2527,7 @@ class EngineStateMachine:
                     phase_id=phase.id,
                     payload={"project_id": project.id},
                 ))
+                self.task_orchestrator.verify_lease(task_id, lease_token)
                 try:
                     with timed_activity(self.events, "merge", phase_id=phase.id, task_id=task_id, engine=ci_res.last_engine):
                         merge_ok, merge_msg = self.vcs.merge_pr(
@@ -2549,6 +2618,16 @@ class EngineStateMachine:
 
             merged_at_now = datetime.now(timezone.utc).isoformat()
             cur_task = self.store.get_task(task_id)
+            if cur_task and cur_task["status"] == "REVIEWING":
+                self._safe_task_transition(
+                    task_id,
+                    "APPROVED",
+                    idempotency_key=f"merge-approved-fallback:{task_id}:{ci_res.checked_sha}",
+                    reason=f"Approved PR #{pr_number} before merge transition",
+                    updates={"approved_sha": ci_res.checked_sha},
+                    lease_token=lease_token,
+                )
+                cur_task = self.store.get_task(task_id)
             if cur_task and cur_task["status"] == "APPROVED":
                 self._safe_task_transition(
                     task_id,
@@ -2562,13 +2641,17 @@ class EngineStateMachine:
                     },
                     lease_token=lease_token,
                 )
-            else:
+            elif cur_task and cur_task["status"] == "MERGED":
                 self.store.update_task_fields(
                     task_id,
-                    status="MERGED",
+                    lease_token=lease_token,
                     approved_sha=ci_res.checked_sha,
                     merge_sha=merge_sha_adopted or None,
                     merged_at=merged_at_now,
+                )
+            elif cur_task:
+                raise InvalidTransitionError(
+                    f"Cannot mark PR #{pr_number} MERGED from task state {cur_task['status']}"
                 )
             self.store.update_phase(phase.id, status="merged")
             self.events.emit(Event(
@@ -2871,7 +2954,7 @@ class EngineStateMachine:
                         }
                         cur_pm = self.store.get_task(str(task["id"]))
                         if cur_pm and cur_pm["status"] == "BLOCKED":
-                            self.store.update_task_fields(str(task["id"]), **post_fail_updates)
+                            self.store.update_task_fields(str(task["id"]), lease_token=effective_lease, **post_fail_updates)
                         else:
                             self._safe_task_transition(
                                 str(task["id"]),
@@ -3011,7 +3094,7 @@ class EngineStateMachine:
                 )
                 if rel_reconcile.action == "adopted_release":
                     adopted_tag = str(rel_reconcile.data.get("tag") or "")
-                    self.store.update_task_fields(t_id, release_tag=adopted_tag)
+                    self.store.update_task_fields(t_id, lease_token=effective_lease, release_tag=adopted_tag)
                     primary_artifact = next(
                         (p for p in (prepared_artifacts or []) if p.name != "SHA256SUMS.txt"),
                         None,
@@ -3034,7 +3117,7 @@ class EngineStateMachine:
                         }
                         cur_before_rb = self.store.get_task(t_id)
                         if cur_before_rb and cur_before_rb["status"] == "BLOCKED":
-                            self.store.update_task_fields(t_id, **rb_updates)
+                            self.store.update_task_fields(t_id, lease_token=effective_lease, **rb_updates)
                         else:
                             self._safe_task_transition(
                                 t_id,
@@ -3106,7 +3189,7 @@ class EngineStateMachine:
                             }
                             cur_before_block = self.store.get_task(t_id)
                             if cur_before_block and cur_before_block["status"] == "BLOCKED":
-                                self.store.update_task_fields(t_id, **smoke_updates)
+                                self.store.update_task_fields(t_id, lease_token=effective_lease, **smoke_updates)
                             else:
                                 self._safe_task_transition(
                                     t_id,
@@ -3154,6 +3237,7 @@ class EngineStateMachine:
                                 current_merge_sha=str(merge_sha),
                                 actor="engine",
                                 idempotency_key=f"resume-smoke:{t_id}:{adopted_tag}:{merge_sha}",
+                                lease_token=effective_lease,
                             )
                         except InvalidTransitionError as exc:
                             self._park_phase(
@@ -3245,6 +3329,8 @@ class EngineStateMachine:
                 publish_kwargs["temp_dir"] = rel_work_tmp
             if ci_reference:
                 publish_kwargs["ci_reference"] = ci_reference
+            if task is not None and effective_lease:
+                self.task_orchestrator.verify_lease(str(task["id"]), effective_lease)
             with timed_activity(self.events, "release", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):
                 try:
                     tag, files = self.release_mgr.publish_verified_release(**publish_kwargs)
@@ -3292,7 +3378,7 @@ class EngineStateMachine:
                     result={"tag": tag, "files": [f.name for f in files]},
                     lease_token=effective_lease,
                 )
-                self.store.update_task_fields(str(task["id"]), release_tag=tag)
+                self.store.update_task_fields(str(task["id"]), lease_token=effective_lease, release_tag=tag)
 
             # Mandatory post-release launch/smoke verification (Amendment H / AGENT_PIPELINE §9.3)
             primary_published = next(
