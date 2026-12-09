@@ -939,7 +939,7 @@ async def test_g2_heartbeat_lease_loss_stops_active_phase_without_push(tmp_path:
         deliveries: list[Any] = []
         vcs.deliver_local_work = lambda *a, **k: deliveries.append(a) or (True, "ok")  # type: ignore[method-assign]
 
-        class _SlowRunner:
+        class _SlowRunner(FakeRunner):
             async def run(self, *_a: Any, **_k: Any) -> RunnerResult:
                 with store.connection:
                     store.connection.execute(
@@ -955,15 +955,19 @@ async def test_g2_heartbeat_lease_loss_stops_active_phase_without_push(tmp_path:
             EventBus(store),
             quota,
             vcs=vcs,
-            runners={"agy": _SlowRunner()},  # type: ignore[dict-item]
+            runners={"agy": _SlowRunner(name="agy")},
             login_checker=logins,
             lease_seconds=60,
             lease_heartbeat_interval=0.05,
         )
         with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
             with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
-                with pytest.raises(LeaseConflictError):
-                    await engine.execute_plan(project, [phase], plan_id="plan-1")
+                with patch(
+                    "nightshift.engine.state_machine.shutil.disk_usage",
+                    return_value=(20 * 1024**3, 10 * 1024**3, 10 * 1024**3),
+                ):
+                    with pytest.raises(LeaseConflictError):
+                        await engine.execute_plan(project, [phase], plan_id="plan-1")
         assert checkpoints == []
         assert deliveries == []
 
