@@ -911,8 +911,15 @@ class CiPipelineManager:
                                     value="invalid_review_output", excerpt="the first reviewer's output was invalid",
                                     phase_id=phase_id, task_id=task_id_val,
                                 )
-                                rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
-                                await asyncio.sleep(0)
+                                try:
+                                    rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                                    await asyncio.sleep(0)
+                                except BaseException:
+                                    # A pause cancels the phase task mid-review; close the attempt before propagating.
+                                    SafeRecorder(self.store).finish(
+                                        handoff_attempt, "INCONCLUSIVE", evidence="review cancelled by pause or stop",
+                                    )
+                                    raise
                                 rev_elapsed = round(rev_elapsed + (active_time() - rev_t2), 3)
                                 validated = parse_and_validate_review_output(
                                     rev_res.stdout or "",
