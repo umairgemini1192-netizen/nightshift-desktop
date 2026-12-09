@@ -159,13 +159,33 @@ async def test_main_moved_retry_updates_the_branch_first(tmp_path: Path) -> None
 def test_a_retried_park_keeps_its_task_blocked(tmp_path: Path) -> None:
     with Store(tmp_path / "blocked.db") as store:
         store.migrate()
+        store.create_project("proj", "P", "o/r", str(tmp_path))
+        store.create_plan("plan-pk", "proj", "Plan")
+        store.upsert_phase("pk", "plan-pk", "Kept phase", "feat/kept")
+        store.create_task_with_contract(
+            task_id="task-pk", phase_id="pk", plan_id="plan-pk", title="Kept phase", branch="feat/kept"
+        )
         engine = _engine(store, FakeGitGh(), FakeRunner(name="agy"))
+        tok = engine.task_orchestrator.acquire_lease("task-pk")
+        engine.task_orchestrator.transition(
+            "task-pk", "RUNNING", idempotency_key="pk-run", reason="start", lease_token=tok
+        )
+        engine.task_orchestrator.transition(
+            "task-pk",
+            "VERIFYING",
+            idempotency_key="pk-verify",
+            reason="verify",
+            updates={"block_reason": "ci_results_unreadable"},
+            lease_token=tok,
+        )
+        engine.task_orchestrator.release_lease("task-pk", tok)
         phase = PhaseDefinition(id="pk", title="Kept phase", branch="feat/kept")
-        updates: list[dict] = []
-        store.get_task_by_branch = lambda _b: {"id": "task-pk", "status": "VERIFYING", "block_reason": "ci_results_unreadable"}  # type: ignore[method-assign]
-        store.update_task_fields = lambda tid, **kw: updates.append({"id": tid, **kw})  # type: ignore[method-assign]
         engine._keep_retried_task_blocked(phase)
-        assert updates == [{"id": "task-pk", "status": "BLOCKED", "blocked_from_status": "VERIFYING"}]
+        updated = store.get_task("task-pk")
+        assert updated is not None
+        assert updated["status"] == "BLOCKED"
+        assert updated["blocked_from_status"] == "VERIFYING"
+        assert updated["block_reason"] == "ci_results_unreadable"
 
 
 @pytest.mark.asyncio

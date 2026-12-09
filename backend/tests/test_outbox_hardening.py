@@ -981,3 +981,257 @@ def test_g2_update_task_fields_rejects_direct_status_write(tmp_path: Path) -> No
             store.update_task_fields(task["id"], release_tag="v1.0.0", lease_token="wrong-token")
         updated = store.update_task_fields(task["id"], release_tag="v1.0.0", lease_token=tok)
         assert updated["release_tag"] == "v1.0.0"
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Idempotent retries across restart & concurrency (G8, G9)
+# ---------------------------------------------------------------------------
+
+
+def test_g8_resume_and_retry_keys_deterministic_and_idempotent(tmp_path: Path) -> None:
+    """G8a: resume_from_blocked and retry_failed_task use deterministic keys and replay idempotently."""
+    from nightshift.bridge import BridgeAPI
+    from nightshift.events import EventBus
+    from nightshift.modules.registry import ModuleRegistry
+
+    with Store(tmp_path / "g8_keys.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g8a")
+        orch = TaskOrchestrator(store)
+        tok = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(task["id"], "RUNNING", idempotency_key="g8-1", reason="start", lease_token=tok)
+        orch.transition(
+            task["id"],
+            "VERIFYING",
+            idempotency_key="g8-2",
+            reason="pr",
+            updates={"head_sha": "sha_g8", "pr_number": 80},
+            lease_token=tok,
+        )
+        contract = store.get_task_contract(task["contract_id"])
+        assert contract is not None
+        store.record_evidence(
+            task_id=task["id"],
+            contract_sha256=contract["contract_sha256"],
+            commit_sha="sha_g8",
+            kind="ci_check",
+            source="circleci:desktop-backend",
+            duration_seconds=25.0,
+            verified=True,
+        )
+        orch.transition(
+            task["id"],
+            "REVIEWING",
+            idempotency_key="g8-3",
+            reason="ci",
+            updates={"review_sha": "sha_g8"},
+            lease_token=tok,
+        )
+        orch.transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key="g8-4",
+            reason="awaiting_owner_approval",
+            lease_token=tok,
+        )
+        orch.release_lease(task["id"], tok)
+
+        # Deterministic default keys when called repeatedly on identical state
+        seen_keys: list[str] = []
+        orig_tx = orch.transition
+
+        def record_key_only(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            seen_keys.append(str(kwargs["idempotency_key"]))
+            return store.get_task(task["id"]) or {}
+
+        with patch.object(orch, "transition", side_effect=record_key_only):
+            orch.resume_from_blocked(task["id"], current_head_sha="sha_g8", owner_approved_by="owner")
+            orch.resume_from_blocked(task["id"], current_head_sha="sha_g8", owner_approved_by="owner")
+        assert len(seen_keys) == 2 and seen_keys[0] == seen_keys[1]
+
+        # Replaying resume_from_blocked (e.g. duplicate bridge approveTask) after status left BLOCKED must be idempotent
+        bridge = BridgeAPI(store, EventBus(store), ModuleRegistry())
+        r1 = bridge.call("pipeline.approveTask", {"taskId": task["id"], "headSha": "sha_g8", "resume": True})
+        r2 = bridge.call("pipeline.approveTask", {"taskId": task["id"], "headSha": "sha_g8", "resume": True})
+        assert r1["ok"] is True and r1["data"]["status"] == "APPROVED"
+        assert r2["ok"] is True and r2["data"]["status"] == "APPROVED"
+
+        # Deterministic default key for retry_failed_task as well
+        tok2 = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key="g8-5",
+            reason="hold",
+            lease_token=tok2,
+        )
+        orch.transition(task["id"], "QUEUED", idempotency_key="g8-6", reason="requeue", lease_token=tok2)
+        orch.transition(task["id"], "RUNNING", idempotency_key="g8-7", reason="run", lease_token=tok2)
+        orch.transition(task["id"], "FAILED", idempotency_key="g8-8", reason="budget", lease_token=tok2)
+        orch.release_lease(task["id"], tok2)
+
+        retry_keys: list[str] = []
+        with patch.object(
+            orch,
+            "transition",
+            side_effect=lambda *a, **kw: retry_keys.append(str(kw["idempotency_key"])) or (store.get_task(task["id"]) or {}),
+        ):
+            orch.retry_failed_task(task["id"])
+            orch.retry_failed_task(task["id"])
+        assert len(retry_keys) == 2 and retry_keys[0] == retry_keys[1]
+
+
+@pytest.mark.asyncio
+async def test_g8_second_failure_on_same_sha_reblocks_task(tmp_path: Path) -> None:
+    """G8b: a genuine second merge failure on the same head SHA must re-block the task, not no-op."""
+    with Store(tmp_path / "g8_reblock.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g8b")
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/g8b", number=808, head_sha="head_808")
+        vcs.commit_ci_checks["head_808"] = _valid_jobs("head_808", branch="feat/g8b")
+        # Force merge_pr to fail every time
+        vcs.merge_pr = lambda *_a, **_k: (False, "GitHub 500 merge error")  # type: ignore[method-assign]
+
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, '{"verdict":"APPROVE","summary":"OK","findings":[]}', "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                rows1 = await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert rows1[0]["status"] == "PARKED"
+        t1 = store.get_task(task["id"])
+        assert t1 is not None and t1["status"] == "BLOCKED"
+
+        # Simulate owner/recovery resuming back to APPROVED on the SAME head SHA, then hitting a 2nd merge failure
+        orch = TaskOrchestrator(store)
+        tok = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(task["id"], "VERIFYING", idempotency_key="g8b-unblock-v", reason="retry", lease_token=tok)
+        orch.transition(task["id"], "REVIEWING", idempotency_key="g8b-unblock-r", reason="retry", lease_token=tok)
+        orch.transition(
+            task["id"],
+            "APPROVED",
+            idempotency_key="g8b-unblock-a",
+            reason="retry",
+            updates={"approved_sha": "head_808"},
+            lease_token=tok,
+        )
+        orch.release_lease(task["id"], tok)
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                rows2 = await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert rows2[0]["status"] == "PARKED"
+        t2 = store.get_task(task["id"])
+        assert t2 is not None and t2["status"] == "BLOCKED", "second failure on same SHA must re-block task"
+
+
+def test_g9_single_instance_lock_atomic_and_exact_pid_match(tmp_path: Path) -> None:
+    """G9a: SingleInstanceLock uses atomic creation and exact PID matching (no substring false positives)."""
+    import threading
+    from types import SimpleNamespace
+    from nightshift.engine.state_machine import SingleInstanceLock
+
+    # 1. Substring PID collision (PID 12 vs 1234 in Windows tasklist output)
+    lock_pid = SingleInstanceLock("proj_pid", lock_dir=tmp_path)
+    lock_pid.lock_file.write_text("12\n", encoding="utf-8")
+    fake_csv = '"nightshift.exe","1234","Console","1","12,000 K"\n'
+    with patch("nightshift.engine.state_machine.sys.platform", "win32"):
+        with patch(
+            "nightshift.engine.state_machine.subprocess.run",
+            return_value=SimpleNamespace(returncode=0, stdout=fake_csv, stderr=""),
+        ):
+            assert lock_pid.acquire() is True, "PID 12 must not match substring 1234"
+    lock_pid.release()
+
+    # 2. Concurrent acquire race -> strictly 1 winner
+    race_dir = tmp_path / "race"
+    race_dir.mkdir()
+    barrier = threading.Barrier(8)
+    winners: list[bool] = []
+    locks: list[SingleInstanceLock] = []
+    res_lock = threading.Lock()
+
+    def _try_acquire() -> None:
+        lk = SingleInstanceLock("proj_race", lock_dir=race_dir)
+        barrier.wait(timeout=5)
+        ok = lk.acquire()
+        with res_lock:
+            winners.append(ok)
+            if ok:
+                locks.append(lk)
+
+    threads = [threading.Thread(target=_try_acquire) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    try:
+        assert winners.count(True) == 1, f"Expected strictly 1 lock winner, got {winners}"
+    finally:
+        for lk in locks:
+            lk.release()
+
+
+def test_g9_store_busy_timeout_and_concurrent_thread_transactions(tmp_path: Path) -> None:
+    """G9b: Store sets PRAGMA busy_timeout >= 5000 and serializes concurrent thread transactions."""
+    import threading
+
+    with Store(tmp_path / "g9_threads.db") as store:
+        store.migrate()
+        busy_ms = store.connection.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert int(busy_ms) >= 5000
+
+        store.create_project("proj-1", "P", "owner/repo", str(tmp_path))
+        store.create_plan("plan-1", "proj-1", "Plan")
+        for i in range(6):
+            store.upsert_phase(f"p{i}", "plan-1", f"P{i}", f"feat/p{i}")
+            store.create_task_with_contract(
+                task_id=f"task-p{i}", phase_id=f"p{i}", plan_id="plan-1", title=f"P{i}", branch=f"feat/p{i}"
+            )
+
+        orch = TaskOrchestrator(store)
+        barrier = threading.Barrier(6)
+        errors: list[BaseException] = []
+
+        def _worker(idx: int) -> None:
+            t_id = f"task-p{idx}"
+            try:
+                barrier.wait(timeout=5)
+                for round_i in range(5):
+                    tok = orch.acquire_lease(t_id, lease_seconds=600)
+                    store.update_task_fields(t_id, lease_token=tok, attempt_count=round_i + 1)
+                    orch.begin_remote_operation(
+                        task_id=t_id,
+                        op_kind="pr_create",
+                        idempotency_key=f"pr_create:{t_id}:{round_i}",
+                        lease_token=tok,
+                        target_ref=f"feat/p{idx}",
+                    )
+                    orch.complete_remote_operation(
+                        f"pr_create:{t_id}:{round_i}",
+                        status="succeeded",
+                        result={"number": idx * 10 + round_i},
+                        lease_token=tok,
+                    )
+                    orch.release_lease(t_id, tok)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+
+        assert errors == [], f"Concurrent store transactions raised errors: {errors}"
+

@@ -1941,6 +1941,7 @@ class BridgeAPI:
                         current_head_sha=head_sha,
                         owner_approved_by=approved_by,
                         actor=approved_by,
+                        idempotency_key=f"owner-approve-resume:{task_id}:{head_sha}",
                     )
                 except InvalidTransitionError as exc:
                     return {"ok": False, "error": str(exc)}

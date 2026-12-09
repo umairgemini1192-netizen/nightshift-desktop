@@ -5,6 +5,7 @@ from __future__ import annotations
 from nightshift.engine.ci_rerun import RerunError, job_name_for_project, rerun_ui_contract
 
 import asyncio
+import csv
 import uuid
 import ctypes
 import hashlib
@@ -13,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -229,6 +231,32 @@ class ProjectConfig:
         )
 
 
+def _pid_is_running(pid: int) -> bool:
+    """Return True if a process with exact ``pid`` currently exists."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        check = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if check.returncode != 0:
+            return True
+        for row in csv.reader(check.stdout.splitlines()):
+            if len(row) >= 2 and row[1].strip() == str(pid):
+                return True
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class SingleInstanceLock:
     """File lock preventing multiple engine instances on the same project (BLUEPRINT 5d)."""
 
@@ -240,42 +268,89 @@ class SingleInstanceLock:
         lock_key = hashlib.sha256(project_id.encode("utf-8")).hexdigest()
         self.lock_file = base_dir / f"{lock_key}.lock"
         self._acquired = False
+        self._nonce = uuid.uuid4().hex
+
+    @staticmethod
+    def _parse_lock_content(raw: str) -> tuple[int, str] | None:
+        text = raw.strip()
+        if not text:
+            return None
+        pid_part, _, nonce_part = text.partition(":")
+        try:
+            pid = int(pid_part.strip())
+        except ValueError:
+            return None
+        return pid, nonce_part.strip()
+
+    def _read_lock_owner(self) -> tuple[int, str] | None:
+        try:
+            raw = self.lock_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        parsed = self._parse_lock_content(raw)
+        if parsed is None:
+            # Another thread/process may have just created the file via O_EXCL before writing its PID.
+            time.sleep(0.02)
+            try:
+                raw = self.lock_file.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
+            parsed = self._parse_lock_content(raw)
+        return parsed
 
     def acquire(self) -> bool:
-        if self.lock_file.exists():
+        expected_content = f"{os.getpid()}:{self._nonce}\n"
+        for _ in range(3):
             try:
-                old_pid = int(self.lock_file.read_text(encoding="utf-8").strip())
-                # Check if process is still running on Windows
-                if sys.platform == "win32":
-                    import subprocess
-                    check = subprocess.run(["tasklist", "/FI", f"PID eq {old_pid}"], capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    if str(old_pid) in check.stdout:
-                        return False
-                else:
-                    # POSIX: signal 0 only tests whether the process exists.
-                    try:
-                        os.kill(old_pid, 0)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        return False
-                    else:
-                        return False
-            except Exception:
-                pass
-        try:
-            self.lock_file.write_text(str(os.getpid()), encoding="utf-8")
+                fd = os.open(
+                    str(self.lock_file),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                )
+            except FileExistsError:
+                owner = self._read_lock_owner()
+                if owner is None:
+                    return False
+                old_pid, _ = owner
+                if _pid_is_running(old_pid):
+                    return False
+                try:
+                    current_raw = self.lock_file.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    continue
+                current_owner = self._parse_lock_content(current_raw)
+                if current_owner is None or current_owner[0] != old_pid:
+                    continue
+                try:
+                    self.lock_file.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return False
+                continue
+            except OSError:
+                return False
+
+            try:
+                os.write(fd, expected_content.encode("utf-8"))
+            finally:
+                os.close(fd)
             self._acquired = True
             return True
-        except Exception:
-            return False
+        return False
 
     def release(self) -> None:
-        if self._acquired and self.lock_file.exists():
-            try:
+        if not self._acquired:
+            return
+        expected_content = f"{os.getpid()}:{self._nonce}"
+        try:
+            current = self.lock_file.read_text(encoding="utf-8").strip()
+            if current == expected_content:
                 self.lock_file.unlink()
-            except Exception:
-                pass
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        finally:
             self._acquired = False
 
 
@@ -1304,6 +1379,10 @@ class EngineStateMachine:
             f"write it will review instead. Contributors recorded: {', '.join(sorted(contributed))}."
         )
 
+    def _task_transition_epoch(self, task_id: str) -> int:
+        """Return a monotonic transition count for deterministic retry/block idempotency keys."""
+        return len(self.store.list_task_transitions(task_id))
+
     def _safe_task_transition(
         self,
         task_id: str,
@@ -1383,7 +1462,7 @@ class EngineStateMachine:
                     task_id,
                     restart_to_queued=True,
                     actor="engine",
-                    idempotency_key=f"owner-resume:{task_id}:{time.time_ns()}",
+                    idempotency_key=f"owner-resume:{task_id}:{self._task_transition_epoch(task_id)}",
                     lease_token=lease_token,
                 )
             with LeaseHeartbeat(
@@ -1436,7 +1515,7 @@ class EngineStateMachine:
                 logger.exception("Pause checkpoint failed for %s", phase.id)
             current = self.store.get_task(task_id)
             if current and current["status"] != "BLOCKED":
-                self._safe_task_transition(task_id, "BLOCKED", idempotency_key=f"owner-pause:{task_id}:{time.time_ns()}", reason="owner_pause", lease_token=lease_token,
+                self._safe_task_transition(task_id, "BLOCKED", idempotency_key=f"owner-pause:{task_id}:{self._task_transition_epoch(task_id)}", reason="owner_pause", lease_token=lease_token,
                                            updates={"blocked_from_status": current["status"], "block_reason": "owner_pause",
                                                     "block_detail": str((self.store.get_phase(phase.id) or {}).get("status") or "")})
             self._pause_reason = "owner_pause"
@@ -1495,7 +1574,7 @@ class EngineStateMachine:
             self._safe_task_transition(
                 task_id,
                 "BLOCKED",
-                idempotency_key=f"pr-reconcile-blocked:{task_id}:{block_reason}:{int(t0)}",
+                idempotency_key=f"pr-reconcile-blocked:{task_id}:{block_reason}:{self._task_transition_epoch(task_id)}",
                 reason=pr_reconcile.detail,
                 updates={"block_reason": block_reason, "block_detail": pr_reconcile.detail},
                 lease_token=lease_token,
@@ -1517,7 +1596,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "RUNNING",
-                    idempotency_key=f"adopt-open-pr-run:{task_id}:{pr_number}",
+                    idempotency_key=f"adopt-open-pr-run:{task_id}:{pr_number}:{self._task_transition_epoch(task_id)}",
                     reason=f"Adopting open PR #{pr_number}",
                     lease_token=lease_token,
                 )
@@ -1526,7 +1605,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "VERIFYING",
-                    idempotency_key=f"adopt-open-pr-verify:{task_id}:{pr_number}",
+                    idempotency_key=f"adopt-open-pr-verify:{task_id}:{pr_number}:{self._task_transition_epoch(task_id)}",
                     reason=f"Resumed open PR #{pr_number} at CI watch",
                     updates={"pr_number": pr_number, "head_sha": existing_pr.get("headRefOid")},
                     lease_token=lease_token,
@@ -1537,7 +1616,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "VERIFYING",
-                    idempotency_key=f"adopt-open-pr-unblock:{task_id}:{pr_number}:{int(t0)}",
+                    idempotency_key=f"adopt-open-pr-unblock:{task_id}:{pr_number}:{self._task_transition_epoch(task_id)}",
                     reason=f"Resumed parked PR #{pr_number} at CI watch",
                     updates={"pr_number": pr_number, "head_sha": existing_pr.get("headRefOid")},
                     lease_token=lease_token,
@@ -1555,7 +1634,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "RUNNING",
-                    idempotency_key=f"start-running:{task_id}:{int(t0)}",
+                    idempotency_key=f"start-running:{task_id}:{self._task_transition_epoch(task_id)}",
                     reason=f"Lease acquired and worktree ready for {phase.title}",
                     lease_token=lease_token,
                 )
@@ -1995,7 +2074,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "VERIFYING",
-                    idempotency_key=f"delivered-pr:{task_id}:{pr_number}:{pr_info.get('headRefOid') or ''}",
+                    idempotency_key=f"delivered-pr:{task_id}:{pr_number}:{pr_info.get('headRefOid') or ''}:{self._task_transition_epoch(task_id)}",
                     reason=f"Verified deliverable PR #{pr_number}",
                     updates={"pr_number": pr_number, "head_sha": pr_info.get("headRefOid")},
                     lease_token=lease_token,
@@ -2130,7 +2209,7 @@ class EngineStateMachine:
                     self._safe_task_transition(
                         task_id,
                         "BLOCKED",
-                        idempotency_key=f"review-blocked:{task_id}:{ci_res.checked_sha or 'none'}:{ci_res.block_reason}",
+                        idempotency_key=f"review-blocked:{task_id}:{ci_res.checked_sha or 'none'}:{ci_res.block_reason}:{self._task_transition_epoch(task_id)}",
                         reason=ci_res.detail,
                         updates={
                             "blocked_from_status": "REVIEWING" if cur_t["status"] == "REVIEWING" else "VERIFYING",
@@ -2192,7 +2271,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "BLOCKED",
-                    idempotency_key=f"ci-evidence-rejected:{task_id}:{ci_res.checked_sha}:{ci_ev.rejection_reason}",
+                    idempotency_key=f"ci-evidence-rejected:{task_id}:{ci_res.checked_sha}:{ci_ev.rejection_reason}:{self._task_transition_epoch(task_id)}",
                     reason=ev_reason,
                     updates={
                         "blocked_from_status": "VERIFYING",
@@ -2312,7 +2391,7 @@ class EngineStateMachine:
                     self._safe_task_transition(
                         task_id,
                         "BLOCKED",
-                        idempotency_key=f"screenshot-rejected:{task_id}:{ci_res.checked_sha}:{shot_ev.rejection_reason}",
+                        idempotency_key=f"screenshot-rejected:{task_id}:{ci_res.checked_sha}:{shot_ev.rejection_reason}:{self._task_transition_epoch(task_id)}",
                         reason=shot_reason,
                         updates={
                             "blocked_from_status": "VERIFYING",
@@ -2350,7 +2429,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "REVIEWING",
-                    idempotency_key=f"ci-verified:{task_id}:{ci_res.checked_sha}",
+                    idempotency_key=f"ci-verified:{task_id}:{ci_res.checked_sha}:{self._task_transition_epoch(task_id)}",
                     reason=f"CI and diff guards passed on {ci_res.checked_sha[:7]}",
                     updates=task_updates,
                     lease_token=lease_token,
@@ -2440,7 +2519,7 @@ class EngineStateMachine:
                     self._safe_task_transition(
                         task_id,
                         "BLOCKED",
-                        idempotency_key=f"merge-gate-blocked:{task_id}:{ci_res.checked_sha}:{auth.block_reason}",
+                        idempotency_key=f"merge-gate-blocked:{task_id}:{ci_res.checked_sha}:{auth.block_reason}:{self._task_transition_epoch(task_id)}",
                         reason=auth.reason,
                         updates={
                             "blocked_from_status": "REVIEWING",
@@ -2476,7 +2555,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "APPROVED",
-                    idempotency_key=f"merge-approved:{task_id}:{ci_res.checked_sha}",
+                    idempotency_key=f"merge-approved:{task_id}:{ci_res.checked_sha}:{self._task_transition_epoch(task_id)}",
                     reason=auth.reason,
                     updates={"approved_sha": ci_res.checked_sha},
                     lease_token=lease_token,
@@ -2496,7 +2575,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "VERIFYING",
-                    idempotency_key=f"base-moved:{task_id}:{ci_res.checked_sha}:{merge_reconcile.data.get('current_base_sha', '')}",
+                    idempotency_key=f"base-moved:{task_id}:{ci_res.checked_sha}:{merge_reconcile.data.get('current_base_sha', '')}:{self._task_transition_epoch(task_id)}",
                     reason=merge_reconcile.detail,
                     lease_token=lease_token,
                 )
@@ -2508,7 +2587,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "BLOCKED",
-                    idempotency_key=f"merge-reconcile-blocked:{task_id}:{ci_res.checked_sha}:{block_reason}",
+                    idempotency_key=f"merge-reconcile-blocked:{task_id}:{ci_res.checked_sha}:{block_reason}:{self._task_transition_epoch(task_id)}",
                     reason=merge_reconcile.detail,
                     updates={"block_reason": block_reason, "block_detail": merge_reconcile.detail},
                     lease_token=lease_token,
@@ -2561,7 +2640,7 @@ class EngineStateMachine:
                         self._safe_task_transition(
                             task_id,
                             "BLOCKED",
-                            idempotency_key=f"merge-failed:{task_id}:{ci_res.checked_sha}",
+                            idempotency_key=f"merge-failed:{task_id}:{ci_res.checked_sha}:{self._task_transition_epoch(task_id)}",
                             reason=f"Merge failed: {merge_msg}",
                             updates={"block_reason": str(post_reconcile.data.get("block_reason") or "merge_failed"), "block_detail": merge_msg},
                             lease_token=lease_token,
@@ -2591,7 +2670,7 @@ class EngineStateMachine:
                         self._safe_task_transition(
                             task_id,
                             "BLOCKED",
-                            idempotency_key=f"merge-unverified:{task_id}:{ci_res.checked_sha}",
+                            idempotency_key=f"merge-unverified:{task_id}:{ci_res.checked_sha}:{self._task_transition_epoch(task_id)}",
                             reason=err_detail,
                             updates={"block_reason": "ambiguous_remote_operation", "block_detail": err_detail},
                             lease_token=lease_token,
@@ -2622,7 +2701,7 @@ class EngineStateMachine:
                 self._safe_task_transition(
                     task_id,
                     "APPROVED",
-                    idempotency_key=f"merge-approved-fallback:{task_id}:{ci_res.checked_sha}",
+                    idempotency_key=f"merge-approved-fallback:{task_id}:{ci_res.checked_sha}:{self._task_transition_epoch(task_id)}",
                     reason=f"Approved PR #{pr_number} before merge transition",
                     updates={"approved_sha": ci_res.checked_sha},
                     lease_token=lease_token,
@@ -2959,7 +3038,7 @@ class EngineStateMachine:
                             self._safe_task_transition(
                                 str(task["id"]),
                                 "BLOCKED",
-                                idempotency_key=f"post-merge-failed:{task['id']}:{merge_sha}",
+                                idempotency_key=f"post-merge-failed:{task['id']}:{merge_sha}:{self._task_transition_epoch(task['id'])}",
                                 reason=revert_msg,
                                 updates=post_fail_updates,
                                 lease_token=effective_lease,
@@ -3006,7 +3085,7 @@ class EngineStateMachine:
                     self._safe_task_transition(
                         str(task["id"]),
                         "BLOCKED",
-                        idempotency_key=f"post-merge-evidence-rejected:{task['id']}:{merge_sha}:{post_ev.rejection_reason}",
+                        idempotency_key=f"post-merge-evidence-rejected:{task['id']}:{merge_sha}:{post_ev.rejection_reason}:{self._task_transition_epoch(task['id'])}",
                         reason=post_reason,
                         updates={
                             "blocked_from_status": "MERGED",
@@ -3122,7 +3201,7 @@ class EngineStateMachine:
                             self._safe_task_transition(
                                 t_id,
                                 "BLOCKED",
-                                idempotency_key=f"release-rolled-back:{t_id}:{adopted_tag}",
+                                idempotency_key=f"release-rolled-back:{t_id}:{adopted_tag}:{self._task_transition_epoch(t_id)}",
                                 reason=rb_detail,
                                 updates=rb_updates,
                                 lease_token=effective_lease,
@@ -3194,7 +3273,7 @@ class EngineStateMachine:
                                 self._safe_task_transition(
                                     t_id,
                                     "BLOCKED",
-                                    idempotency_key=f"smoke-blocked:{t_id}:{adopted_tag}:{smoke_block}",
+                                    idempotency_key=f"smoke-blocked:{t_id}:{adopted_tag}:{smoke_block}:{self._task_transition_epoch(t_id)}",
                                     reason=smoke_res.detail,
                                     updates=smoke_updates,
                                     lease_token=effective_lease,
@@ -3236,7 +3315,7 @@ class EngineStateMachine:
                                 t_id,
                                 current_merge_sha=str(merge_sha),
                                 actor="engine",
-                                idempotency_key=f"resume-smoke:{t_id}:{adopted_tag}:{merge_sha}",
+                                idempotency_key=f"resume-smoke:{t_id}:{adopted_tag}:{merge_sha}:{self._task_transition_epoch(t_id)}",
                                 lease_token=effective_lease,
                             )
                         except InvalidTransitionError as exc:
@@ -3304,7 +3383,7 @@ class EngineStateMachine:
                     self._safe_task_transition(
                         t_id,
                         "BLOCKED",
-                        idempotency_key=f"release-blocked:{t_id}:{merge_sha}:{block_reason}",
+                        idempotency_key=f"release-blocked:{t_id}:{merge_sha}:{block_reason}:{self._task_transition_epoch(t_id)}",
                         reason=rel_reconcile.detail,
                         updates={"block_reason": block_reason, "block_detail": rel_reconcile.detail},
                         lease_token=effective_lease,
@@ -3353,7 +3432,7 @@ class EngineStateMachine:
                             self._safe_task_transition(
                                 str(task["id"]),
                                 "BLOCKED",
-                                idempotency_key=f"release-ambiguous:{task['id']}:{merge_sha}",
+                                idempotency_key=f"release-ambiguous:{task['id']}:{merge_sha}:{self._task_transition_epoch(task['id'])}",
                                 reason=f"Release outcome ambiguous: {pub_err}",
                                 updates={
                                     "blocked_from_status": str(cur_pub["status"]),
@@ -3406,7 +3485,7 @@ class EngineStateMachine:
                     self._safe_task_transition(
                         str(task["id"]),
                         "BLOCKED",
-                        idempotency_key=f"smoke-blocked:{task['id']}:{tag}:{smoke_block}",
+                        idempotency_key=f"smoke-blocked:{task['id']}:{tag}:{smoke_block}:{self._task_transition_epoch(task['id'])}",
                         reason=smoke_res.detail,
                         updates={
                             "blocked_from_status": "MERGED",

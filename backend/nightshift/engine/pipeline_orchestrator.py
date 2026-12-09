@@ -328,79 +328,80 @@ class TaskOrchestrator:
         conn = self.store.connection
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            existing_tx = conn.execute(
-                "SELECT * FROM task_transitions WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
-            if existing_tx is not None:
-                if str(existing_tx["task_id"]) != task_id:
-                    raise InvalidTransitionError(
-                        f"Idempotency key '{idempotency_key}' already used by task {existing_tx['task_id']}."
-                    )
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing_tx = conn.execute(
+                    "SELECT * FROM task_transitions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing_tx is not None:
+                    if str(existing_tx["task_id"]) != task_id:
+                        raise InvalidTransitionError(
+                            f"Idempotency key '{idempotency_key}' already used by task {existing_tx['task_id']}."
+                        )
+                    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                    conn.commit()
+                    if row is None:
+                        raise KeyError(f"Unknown task: {task_id}")
+                    return dict(row)
+
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-                conn.commit()
                 if row is None:
                     raise KeyError(f"Unknown task: {task_id}")
-                return dict(row)
 
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"Unknown task: {task_id}")
+                if lease_token is not None:
+                    self._assert_active_lease_locked(row, task_id, lease_token, now_dt)
+                elif actor != "owner" and not allow_unleased:
+                    raise LeaseConflictError(
+                        f"Worker transition {to_status} for task {task_id} requires an active lease_token."
+                    )
 
-            if lease_token is not None:
-                self._assert_active_lease_locked(row, task_id, lease_token, now_dt)
-            elif actor != "owner" and not allow_unleased:
-                raise LeaseConflictError(
-                    f"Worker transition {to_status} for task {task_id} requires an active lease_token."
+                from_status = str(row["status"])
+                if to_status not in ALLOWED_TRANSITIONS.get(from_status, frozenset()):
+                    raise InvalidTransitionError(f"Illegal transition {from_status} -> {to_status} for task {task_id}")
+
+                extra["status"] = to_status
+                extra["updated_at"] = now
+
+                if to_status == "BLOCKED":
+                    extra.setdefault("blocked_from_status", from_status)
+                    extra.setdefault("block_reason", reason)
+                elif from_status == "BLOCKED":
+                    extra["blocked_from_status"] = ""
+                    extra["block_reason"] = ""
+                    extra["block_detail"] = ""
+                    extra["next_step"] = ""
+
+                if from_status == "FAILED" and to_status == "QUEUED":
+                    extra.setdefault("failure_reason", "")
+                    extra.setdefault("finished_at", None)
+
+                if to_status in ("FAILED", "RELEASED"):
+                    extra.setdefault("finished_at", now)
+                if to_status == "FAILED":
+                    extra.setdefault("failure_reason", reason)
+
+                set_clause = ", ".join(f"{k} = ?" for k in extra)
+                conn.execute(
+                    f"UPDATE tasks SET {set_clause} WHERE id = ?",
+                    list(extra.values()) + [task_id],
                 )
-
-            from_status = str(row["status"])
-            if to_status not in ALLOWED_TRANSITIONS.get(from_status, frozenset()):
-                raise InvalidTransitionError(f"Illegal transition {from_status} -> {to_status} for task {task_id}")
-
-            extra["status"] = to_status
-            extra["updated_at"] = now
-
-            if to_status == "BLOCKED":
-                extra.setdefault("blocked_from_status", from_status)
-                extra.setdefault("block_reason", reason)
-            elif from_status == "BLOCKED":
-                extra["blocked_from_status"] = ""
-                extra["block_reason"] = ""
-                extra["block_detail"] = ""
-                extra["next_step"] = ""
-
-            if from_status == "FAILED" and to_status == "QUEUED":
-                extra.setdefault("failure_reason", "")
-                extra.setdefault("finished_at", None)
-
-            if to_status in ("FAILED", "RELEASED"):
-                extra.setdefault("finished_at", now)
-            if to_status == "FAILED":
-                extra.setdefault("failure_reason", reason)
-
-            set_clause = ", ".join(f"{k} = ?" for k in extra)
-            conn.execute(
-                f"UPDATE tasks SET {set_clause} WHERE id = ?",
-                list(extra.values()) + [task_id],
-            )
-            conn.execute(
-                """
-                INSERT INTO task_transitions (
-                    task_id, from_status, to_status, idempotency_key, reason, actor, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (task_id, from_status, to_status, idempotency_key, reason, actor, now),
-            )
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            conn.commit()
-            assert updated is not None
-            return dict(updated)
-        except Exception:
-            conn.rollback()
-            raise
+                conn.execute(
+                    """
+                    INSERT INTO task_transitions (
+                        task_id, from_status, to_status, idempotency_key, reason, actor, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (task_id, from_status, to_status, idempotency_key, reason, actor, now),
+                )
+                updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                conn.commit()
+                assert updated is not None
+                return dict(updated)
+            except Exception:
+                conn.rollback()
+                raise
 
     def acquire_lease(
         self,
@@ -417,31 +418,32 @@ class TaskOrchestrator:
         token = str(uuid.uuid4())
         pid = worker_pid if worker_pid is not None else os.getpid()
 
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute(
-                "SELECT lease_token, lease_expires_at, worker_pid FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"Unknown task: {task_id}")
-            existing_token = row["lease_token"]
-            existing_exp = _parse_iso(row["lease_expires_at"])
-            if existing_token and existing_exp is not None and existing_exp > now:
-                raise LeaseConflictError(f"Task {task_id} already leased until {row['lease_expires_at']}")
-            conn.execute(
-                """
-                UPDATE tasks
-                SET lease_token = ?, lease_expires_at = ?, worker_pid = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (token, expires_iso, pid, now_iso, task_id),
-            )
-            conn.commit()
-            return token
-        except Exception:
-            conn.rollback()
-            raise
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT lease_token, lease_expires_at, worker_pid FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown task: {task_id}")
+                existing_token = row["lease_token"]
+                existing_exp = _parse_iso(row["lease_expires_at"])
+                if existing_token and existing_exp is not None and existing_exp > now:
+                    raise LeaseConflictError(f"Task {task_id} already leased until {row['lease_expires_at']}")
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET lease_token = ?, lease_expires_at = ?, worker_pid = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (token, expires_iso, pid, now_iso, task_id),
+                )
+                conn.commit()
+                return token
+            except Exception:
+                conn.rollback()
+                raise
 
     def renew_lease(
         self,
@@ -492,7 +494,7 @@ class TaskOrchestrator:
         try:
             if own_conn:
                 return _do_renew()
-            with self._memory_lock:
+            with self.store.lock:
                 return _do_renew()
         finally:
             if own_conn:
@@ -511,44 +513,46 @@ class TaskOrchestrator:
     def release_lease(self, task_id: str, lease_token: str) -> bool:
         """Release the lease only if ``lease_token`` still owns it."""
         conn = self.store.connection
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                SET lease_token = NULL, lease_expires_at = NULL, worker_pid = NULL, updated_at = ?
-                WHERE id = ? AND lease_token = ?
-                """,
-                (_utc_iso(), task_id, lease_token),
-            )
-            released = cur.rowcount > 0
-            conn.commit()
-            return released
-        except Exception:
-            conn.rollback()
-            raise
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET lease_token = NULL, lease_expires_at = NULL, worker_pid = NULL, updated_at = ?
+                    WHERE id = ? AND lease_token = ?
+                    """,
+                    (_utc_iso(), task_id, lease_token),
+                )
+                released = cur.rowcount > 0
+                conn.commit()
+                return released
+            except Exception:
+                conn.rollback()
+                raise
 
     def record_contributing_provider(self, task_id: str, provider: str) -> list[str]:
         """Persist ``provider`` in ``tasks.contributing_providers_json`` (idempotent set)."""
         norm = (provider or "").strip().lower()
         conn = self.store.connection
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute("SELECT contributing_providers_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"Unknown task: {task_id}")
-            providers = list(json.loads(str(row["contributing_providers_json"] or "[]")))
-            if norm and norm not in providers:
-                providers.append(norm)
-            conn.execute(
-                "UPDATE tasks SET contributing_providers_json = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(providers), _utc_iso(), task_id),
-            )
-            conn.commit()
-            return providers
-        except Exception:
-            conn.rollback()
-            raise
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT contributing_providers_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown task: {task_id}")
+                providers = list(json.loads(str(row["contributing_providers_json"] or "[]")))
+                if norm and norm not in providers:
+                    providers.append(norm)
+                conn.execute(
+                    "UPDATE tasks SET contributing_providers_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(providers), _utc_iso(), task_id),
+                )
+                conn.commit()
+                return providers
+            except Exception:
+                conn.rollback()
+                raise
 
     def resume_from_blocked(
         self,
@@ -579,6 +583,17 @@ class TaskOrchestrator:
             raise KeyError(f"Unknown task: {task_id}")
         if lease_token is None and actor != "owner" and not allow_unleased:
             raise LeaseConflictError(f"Worker resume_from_blocked for task {task_id} requires an active lease_token.")
+        if idempotency_key:
+            existing_tx = self.store.connection.execute(
+                "SELECT task_id FROM task_transitions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing_tx is not None:
+                if str(existing_tx["task_id"]) != task_id:
+                    raise InvalidTransitionError(
+                        f"Idempotency key '{idempotency_key}' already used by task {existing_tx['task_id']}."
+                    )
+                return task
         if task["status"] != "BLOCKED":
             raise InvalidTransitionError(f"Task {task_id} is {task['status']}, not BLOCKED")
 
@@ -594,8 +609,9 @@ class TaskOrchestrator:
             raise InvalidTransitionError(f"Cannot resume task {task_id}: {contract_msg}")
 
         blocked_from = str(task.get("blocked_from_status") or "")
+        block_marker = f"{task.get('block_reason') or ''}:{task.get('updated_at') or ''}"
         if restart_to_queued:
-            key = idempotency_key or f"resume:{task_id}:restart_queued:{_utc_iso()}"
+            key = idempotency_key or f"resume:{task_id}:restart_queued:{block_marker}"
             return self.transition(
                 task_id,
                 "QUEUED",
@@ -684,7 +700,7 @@ class TaskOrchestrator:
         else:
             target = "QUEUED"
 
-        key = idempotency_key or f"resume:{task_id}:{blocked_from or 'unknown'}:{target}:{_utc_iso()}"
+        key = idempotency_key or f"resume:{task_id}:{blocked_from or 'unknown'}:{target}:{block_marker}"
         return self.transition(
             task_id,
             target,
@@ -709,12 +725,27 @@ class TaskOrchestrator:
         """Explicitly retry a FAILED task with fresh budget (FAILED -> QUEUED)."""
         if lease_token is None and actor != "owner" and not allow_unleased:
             raise LeaseConflictError(f"Worker retry_failed_task for task {task_id} requires an active lease_token.")
+        task = self.store.get_task(task_id)
+        if task is None:
+            raise KeyError(f"Unknown task: {task_id}")
+        if idempotency_key:
+            existing_tx = self.store.connection.execute(
+                "SELECT task_id FROM task_transitions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing_tx is not None:
+                if str(existing_tx["task_id"]) != task_id:
+                    raise InvalidTransitionError(
+                        f"Idempotency key '{idempotency_key}' already used by task {existing_tx['task_id']}."
+                    )
+                return task
         updates: dict[str, Any] = {}
         if reset_counters:
             updates["attempt_count"] = 0
             updates["ci_fix_rounds"] = 0
             updates["review_fix_rounds"] = 0
-        key = idempotency_key or f"retry:{task_id}:{_utc_iso()}"
+        retry_marker = f"{task.get('failure_reason') or ''}:{task.get('finished_at') or task.get('updated_at') or ''}"
+        key = idempotency_key or f"retry:{task_id}:{retry_marker}"
         return self.transition(
             task_id,
             "QUEUED",
@@ -747,80 +778,81 @@ class TaskOrchestrator:
         conn = self.store.connection
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            task = conn.execute(
-                "SELECT lease_token, lease_expires_at FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-            if task is None:
-                raise KeyError(f"Unknown task: {task_id}")
-            self._assert_active_lease_locked(task, task_id, lease_token, now_dt)
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = conn.execute(
+                    "SELECT lease_token, lease_expires_at FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                if task is None:
+                    raise KeyError(f"Unknown task: {task_id}")
+                self._assert_active_lease_locked(task, task_id, lease_token, now_dt)
 
-            existing = conn.execute(
-                "SELECT * FROM remote_operations WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
-            if existing is not None:
-                if str(existing["task_id"]) != task_id:
-                    raise InvalidTransitionError(
-                        f"Remote operation key '{idempotency_key}' already belongs to task {existing['task_id']}."
-                    )
-                if str(existing["op_kind"]) != op_kind:
-                    raise InvalidTransitionError(
-                        f"Remote operation key '{idempotency_key}' has op_kind '{existing['op_kind']}', expected '{op_kind}'."
-                    )
-                existing_status = str(existing["status"])
-                if existing_status == "succeeded":
-                    conn.commit()
-                    return dict(existing)
-                if (
-                    existing_status in ("pending", "ambiguous")
-                    and str(existing["lease_token"]) != lease_token
-                    and not allow_takeover
-                ):
-                    raise LeaseConflictError(
-                        f"Remote operation '{idempotency_key}' ({existing_status}) belongs to another lease "
-                        "and must be reconciled before takeover."
-                    )
-                if existing_status == "failed":
-                    conn.execute(
-                        "UPDATE remote_operations SET lease_token = ?, status = 'pending', updated_at = ? "
-                        "WHERE idempotency_key = ?",
-                        (lease_token, now, idempotency_key),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE remote_operations SET lease_token = ?, updated_at = ? WHERE idempotency_key = ?",
-                        (lease_token, now, idempotency_key),
-                    )
                 existing = conn.execute(
                     "SELECT * FROM remote_operations WHERE idempotency_key = ?",
                     (idempotency_key,),
                 ).fetchone()
-                conn.commit()
-                assert existing is not None
-                return dict(existing)
+                if existing is not None:
+                    if str(existing["task_id"]) != task_id:
+                        raise InvalidTransitionError(
+                            f"Remote operation key '{idempotency_key}' already belongs to task {existing['task_id']}."
+                        )
+                    if str(existing["op_kind"]) != op_kind:
+                        raise InvalidTransitionError(
+                            f"Remote operation key '{idempotency_key}' has op_kind '{existing['op_kind']}', expected '{op_kind}'."
+                        )
+                    existing_status = str(existing["status"])
+                    if existing_status == "succeeded":
+                        conn.commit()
+                        return dict(existing)
+                    if (
+                        existing_status in ("pending", "ambiguous")
+                        and str(existing["lease_token"]) != lease_token
+                        and not allow_takeover
+                    ):
+                        raise LeaseConflictError(
+                            f"Remote operation '{idempotency_key}' ({existing_status}) belongs to another lease "
+                            "and must be reconciled before takeover."
+                        )
+                    if existing_status == "failed":
+                        conn.execute(
+                            "UPDATE remote_operations SET lease_token = ?, status = 'pending', updated_at = ? "
+                            "WHERE idempotency_key = ?",
+                            (lease_token, now, idempotency_key),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE remote_operations SET lease_token = ?, updated_at = ? WHERE idempotency_key = ?",
+                            (lease_token, now, idempotency_key),
+                        )
+                    existing = conn.execute(
+                        "SELECT * FROM remote_operations WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    conn.commit()
+                    assert existing is not None
+                    return dict(existing)
 
-            conn.execute(
-                """
-                INSERT INTO remote_operations (
-                    task_id, op_kind, idempotency_key, lease_token, target_ref,
-                    status, result_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', '{}', ?, ?)
-                """,
-                (task_id, op_kind, idempotency_key, lease_token, target_ref, now, now),
-            )
-            created = conn.execute(
-                "SELECT * FROM remote_operations WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
-            conn.commit()
-            assert created is not None
-            return dict(created)
-        except Exception:
-            conn.rollback()
-            raise
+                conn.execute(
+                    """
+                    INSERT INTO remote_operations (
+                        task_id, op_kind, idempotency_key, lease_token, target_ref,
+                        status, result_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', '{}', ?, ?)
+                    """,
+                    (task_id, op_kind, idempotency_key, lease_token, target_ref, now, now),
+                )
+                created = conn.execute(
+                    "SELECT * FROM remote_operations WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                conn.commit()
+                assert created is not None
+                return dict(created)
+            except Exception:
+                conn.rollback()
+                raise
 
     def complete_remote_operation(
         self,
@@ -839,51 +871,52 @@ class TaskOrchestrator:
         conn = self.store.connection
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            existing = conn.execute(
-                "SELECT * FROM remote_operations WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
-            if existing is None:
-                raise KeyError(f"Unknown remote operation: {idempotency_key}")
-            task = conn.execute(
-                "SELECT lease_token, lease_expires_at FROM tasks WHERE id = ?",
-                (existing["task_id"],),
-            ).fetchone()
-            if task is None:
-                raise KeyError(f"Unknown task: {existing['task_id']}")
-            self._assert_active_lease_locked(task, str(existing["task_id"]), lease_token, now_dt)
-            if str(existing["lease_token"]) != lease_token:
-                raise LeaseConflictError(
-                    f"Stale lease_token for remote operation '{idempotency_key}'; row belongs to {existing['lease_token']}."
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM remote_operations WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(f"Unknown remote operation: {idempotency_key}")
+                task = conn.execute(
+                    "SELECT lease_token, lease_expires_at FROM tasks WHERE id = ?",
+                    (existing["task_id"],),
+                ).fetchone()
+                if task is None:
+                    raise KeyError(f"Unknown task: {existing['task_id']}")
+                self._assert_active_lease_locked(task, str(existing["task_id"]), lease_token, now_dt)
+                if str(existing["lease_token"]) != lease_token:
+                    raise LeaseConflictError(
+                        f"Stale lease_token for remote operation '{idempotency_key}'; row belongs to {existing['lease_token']}."
+                    )
+                if str(existing["status"]) == "succeeded":
+                    raise InvalidTransitionError(
+                        f"Remote operation '{idempotency_key}' is already terminal ('succeeded') and cannot be updated."
+                    )
+                cur = conn.execute(
+                    """
+                    UPDATE remote_operations
+                    SET status = ?, result_json = ?, updated_at = ?
+                    WHERE idempotency_key = ? AND lease_token = ? AND status != 'succeeded'
+                    """,
+                    (status, json.dumps(result or {}, sort_keys=True), now, idempotency_key, lease_token),
                 )
-            if str(existing["status"]) == "succeeded":
-                raise InvalidTransitionError(
-                    f"Remote operation '{idempotency_key}' is already terminal ('succeeded') and cannot be updated."
-                )
-            cur = conn.execute(
-                """
-                UPDATE remote_operations
-                SET status = ?, result_json = ?, updated_at = ?
-                WHERE idempotency_key = ? AND lease_token = ? AND status != 'succeeded'
-                """,
-                (status, json.dumps(result or {}, sort_keys=True), now, idempotency_key, lease_token),
-            )
-            if cur.rowcount == 0:
-                raise LeaseConflictError(
-                    f"Failed fenced update for remote operation '{idempotency_key}'."
-                )
-            row = conn.execute(
-                "SELECT * FROM remote_operations WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
-            conn.commit()
-            assert row is not None
-            return dict(row)
-        except Exception:
-            conn.rollback()
-            raise
+                if cur.rowcount == 0:
+                    raise LeaseConflictError(
+                        f"Failed fenced update for remote operation '{idempotency_key}'."
+                    )
+                row = conn.execute(
+                    "SELECT * FROM remote_operations WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                conn.commit()
+                assert row is not None
+                return dict(row)
+            except Exception:
+                conn.rollback()
+                raise
 
     def _load_remote_op_for_reconcile(
         self,
@@ -1416,32 +1449,33 @@ class TaskOrchestrator:
                 checkpoint_fn(task)
 
             conn = self.store.connection
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if expected_token is None:
-                    cur = conn.execute(
-                        """
-                        UPDATE tasks
-                        SET lease_token = NULL, lease_expires_at = NULL, worker_pid = NULL, updated_at = ?
-                        WHERE id = ? AND status = ? AND lease_token IS NULL
-                        """,
-                        (_utc_iso(), task["id"], status),
-                    )
-                else:
-                    cur = conn.execute(
-                        """
-                        UPDATE tasks
-                        SET lease_token = NULL, lease_expires_at = NULL, worker_pid = NULL, updated_at = ?
-                        WHERE id = ? AND status = ? AND lease_token = ?
-                        """,
-                        (_utc_iso(), task["id"], status, expected_token),
-                    )
-                conn.commit()
-                if cur.rowcount > 0:
-                    recovered.append(str(task["id"]))
-            except Exception:
-                conn.rollback()
-                raise
+            with self.store.lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if expected_token is None:
+                        cur = conn.execute(
+                            """
+                            UPDATE tasks
+                            SET lease_token = NULL, lease_expires_at = NULL, worker_pid = NULL, updated_at = ?
+                            WHERE id = ? AND status = ? AND lease_token IS NULL
+                            """,
+                            (_utc_iso(), task["id"], status),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE tasks
+                            SET lease_token = NULL, lease_expires_at = NULL, worker_pid = NULL, updated_at = ?
+                            WHERE id = ? AND status = ? AND lease_token = ?
+                            """,
+                            (_utc_iso(), task["id"], status, expected_token),
+                        )
+                    conn.commit()
+                    if cur.rowcount > 0:
+                        recovered.append(str(task["id"]))
+                except Exception:
+                    conn.rollback()
+                    raise
         return recovered
 
 
