@@ -722,6 +722,7 @@ class TaskOrchestrator:
         idempotency_key: str,
         lease_token: str,
         target_ref: str,
+        allow_takeover: bool = False,
     ) -> dict[str, Any]:
         """Write-ahead intent into ``remote_operations`` fenced by active ``lease_token``."""
         if op_kind not in REMOTE_OP_KINDS:
@@ -745,15 +746,42 @@ class TaskOrchestrator:
                 (idempotency_key,),
             ).fetchone()
             if existing is not None:
-                if str(existing["status"]) != "succeeded":
+                if str(existing["task_id"]) != task_id:
+                    raise InvalidTransitionError(
+                        f"Remote operation key '{idempotency_key}' already belongs to task {existing['task_id']}."
+                    )
+                if str(existing["op_kind"]) != op_kind:
+                    raise InvalidTransitionError(
+                        f"Remote operation key '{idempotency_key}' has op_kind '{existing['op_kind']}', expected '{op_kind}'."
+                    )
+                existing_status = str(existing["status"])
+                if existing_status == "succeeded":
+                    conn.commit()
+                    return dict(existing)
+                if (
+                    existing_status in ("pending", "ambiguous")
+                    and str(existing["lease_token"]) != lease_token
+                    and not allow_takeover
+                ):
+                    raise LeaseConflictError(
+                        f"Remote operation '{idempotency_key}' ({existing_status}) belongs to another lease "
+                        "and must be reconciled before takeover."
+                    )
+                if existing_status == "failed":
+                    conn.execute(
+                        "UPDATE remote_operations SET lease_token = ?, status = 'pending', updated_at = ? "
+                        "WHERE idempotency_key = ?",
+                        (lease_token, now, idempotency_key),
+                    )
+                else:
                     conn.execute(
                         "UPDATE remote_operations SET lease_token = ?, updated_at = ? WHERE idempotency_key = ?",
                         (lease_token, now, idempotency_key),
                     )
-                    existing = conn.execute(
-                        "SELECT * FROM remote_operations WHERE idempotency_key = ?",
-                        (idempotency_key,),
-                    ).fetchone()
+                existing = conn.execute(
+                    "SELECT * FROM remote_operations WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
                 conn.commit()
                 assert existing is not None
                 return dict(existing)
@@ -828,6 +856,35 @@ class TaskOrchestrator:
             conn.rollback()
             raise
 
+    def _load_remote_op_for_reconcile(
+        self,
+        idempotency_key: str,
+        *,
+        task_id: str,
+        op_kind: str,
+        lease_token: str,
+    ) -> dict[str, Any] | None:
+        self.verify_lease(task_id, lease_token)
+        existing = self.store.get_remote_operation(idempotency_key)
+        if existing is not None:
+            if str(existing["task_id"]) != task_id:
+                raise InvalidTransitionError(
+                    f"Remote operation key '{idempotency_key}' already belongs to task {existing['task_id']}."
+                )
+            if str(existing["op_kind"]) != op_kind:
+                raise InvalidTransitionError(
+                    f"Remote operation key '{idempotency_key}' has op_kind '{existing['op_kind']}', expected '{op_kind}'."
+                )
+        return existing
+
+    @staticmethod
+    def _parse_result_json(row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            parsed = json.loads(str(row.get("result_json") or "{}"))
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
     def reconcile_pr_create(
         self,
         *,
@@ -836,22 +893,43 @@ class TaskOrchestrator:
         lease_token: str,
         existing_prs: list[dict[str, Any]] | None = None,
         pr_list_lookup: Callable[[], list[dict[str, Any]]] | None = None,
+        op_kind: str = "pr_create",
+        op_key: str | None = None,
     ) -> ReconcileResult:
         """Reconcile PR state (open/merged/closed) before creating a PR so crashes never duplicate PRs."""
-        op_key = f"pr_create:{task_id}:{branch}"
-        self.begin_remote_operation(
-            task_id=task_id,
-            op_kind="pr_create",
-            idempotency_key=op_key,
-            lease_token=lease_token,
-            target_ref=branch,
+        op_key = op_key or f"{op_kind}:{task_id}:{branch}"
+        existing = self._load_remote_op_for_reconcile(
+            op_key, task_id=task_id, op_kind=op_kind, lease_token=lease_token
         )
+        if existing is not None and str(existing["status"]) == "succeeded":
+            stored = self._parse_result_json(existing)
+            if str(stored.get("state", "")).upper() == "MERGED":
+                return ReconcileResult("adopted_merged_pr", f"Adopted already-merged PR #{stored.get('number')}", stored)
+            return ReconcileResult("adopted_open_pr", f"Adopted existing open PR #{stored.get('number')}", stored)
+
+        if existing is None:
+            self.begin_remote_operation(
+                task_id=task_id,
+                op_kind=op_kind,
+                idempotency_key=op_key,
+                lease_token=lease_token,
+                target_ref=branch,
+            )
+
         if existing_prs is None:
             if pr_list_lookup is None:
                 raise ValueError("Either existing_prs or pr_list_lookup must be provided")
             try:
                 prs = list(pr_list_lookup())
             except Exception as exc:
+                self.begin_remote_operation(
+                    task_id=task_id,
+                    op_kind=op_kind,
+                    idempotency_key=op_key,
+                    lease_token=lease_token,
+                    target_ref=branch,
+                    allow_takeover=True,
+                )
                 self.complete_remote_operation(
                     op_key,
                     status="ambiguous",
@@ -866,20 +944,29 @@ class TaskOrchestrator:
         else:
             prs = list(existing_prs)
 
+        self.begin_remote_operation(
+            task_id=task_id,
+            op_kind=op_kind,
+            idempotency_key=op_key,
+            lease_token=lease_token,
+            target_ref=branch,
+            allow_takeover=True,
+        )
+
         open_prs = [p for p in prs if str(p.get("state", "")).upper() == "OPEN"]
         merged_prs = [p for p in prs if str(p.get("state", "")).upper() == "MERGED"]
         closed_prs = [p for p in prs if str(p.get("state", "")).upper() == "CLOSED"]
 
         if open_prs:
-            pr = open_prs[0]
+            pr = dict(open_prs[0])
             self.complete_remote_operation(op_key, status="succeeded", result=pr, lease_token=lease_token)
-            return ReconcileResult("adopted_open_pr", f"Adopted existing open PR #{pr.get('number')}", pr)
+            return ReconcileResult("adopted_open_pr", f"Adopted existing open PR #{pr.get('number')}", {**pr, "op_key": op_key})
         if merged_prs:
-            pr = merged_prs[0]
+            pr = dict(merged_prs[0])
             self.complete_remote_operation(op_key, status="succeeded", result=pr, lease_token=lease_token)
-            return ReconcileResult("adopted_merged_pr", f"Adopted already-merged PR #{pr.get('number')}", pr)
+            return ReconcileResult("adopted_merged_pr", f"Adopted already-merged PR #{pr.get('number')}", {**pr, "op_key": op_key})
         if closed_prs:
-            pr = closed_prs[0]
+            pr = dict(closed_prs[0])
             self.complete_remote_operation(op_key, status="failed", result=pr, lease_token=lease_token)
             return ReconcileResult(
                 "blocked",
@@ -887,6 +974,24 @@ class TaskOrchestrator:
                 {"block_reason": "closed_pr_exists", "pr": pr, "op_key": op_key},
             )
         return ReconcileResult("proceed", f"No existing PR for {branch}; safe to create.", {"op_key": op_key})
+
+    def reconcile_revert_pr_create(
+        self,
+        *,
+        task_id: str,
+        merge_sha: str,
+        lease_token: str,
+        pr_list_lookup: Callable[[], list[dict[str, Any]]],
+    ) -> ReconcileResult:
+        """Reconcile revert PR state via ``remote_operations`` before creating a revert PR."""
+        return self.reconcile_pr_create(
+            task_id=task_id,
+            branch=f"nightshift/revert-{merge_sha}",
+            lease_token=lease_token,
+            pr_list_lookup=pr_list_lookup,
+            op_kind="revert_pr_create",
+            op_key=f"revert_pr_create:{task_id}:{merge_sha}",
+        )
 
     def reconcile_merge_outcome(
         self,
@@ -901,16 +1006,37 @@ class TaskOrchestrator:
     ) -> ReconcileResult:
         """Reconcile PR merge state & race-safe base branch check; fail closed on ambiguity."""
         op_key = f"pr_merge:{task_id}:{pr_number}:{approved_sha}"
-        self.begin_remote_operation(
-            task_id=task_id,
-            op_kind="pr_merge",
-            idempotency_key=op_key,
-            lease_token=lease_token,
-            target_ref=str(pr_number),
+        existing = self._load_remote_op_for_reconcile(
+            op_key, task_id=task_id, op_kind="pr_merge", lease_token=lease_token
         )
+        if existing is not None and str(existing["status"]) == "succeeded":
+            stored = self._parse_result_json(existing)
+            merge_sha = str(stored.get("merge_sha") or "")
+            return ReconcileResult(
+                "adopted_merged_pr",
+                f"PR #{pr_number} already merged ({merge_sha[:7]}).",
+                {"merge_sha": merge_sha, "op_key": op_key},
+            )
+
+        if existing is None:
+            self.begin_remote_operation(
+                task_id=task_id,
+                op_kind="pr_merge",
+                idempotency_key=op_key,
+                lease_token=lease_token,
+                target_ref=str(pr_number),
+            )
         try:
             pr = pr_state_lookup()
         except Exception as exc:
+            self.begin_remote_operation(
+                task_id=task_id,
+                op_kind="pr_merge",
+                idempotency_key=op_key,
+                lease_token=lease_token,
+                target_ref=str(pr_number),
+                allow_takeover=True,
+            )
             self.complete_remote_operation(
                 op_key,
                 status="ambiguous",
@@ -922,6 +1048,16 @@ class TaskOrchestrator:
                 f"Merge status ambiguous due to API error: {exc}",
                 {"block_reason": "ambiguous_remote_operation", "op_key": op_key},
             )
+
+        self.begin_remote_operation(
+            task_id=task_id,
+            op_kind="pr_merge",
+            idempotency_key=op_key,
+            lease_token=lease_token,
+            target_ref=str(pr_number),
+            allow_takeover=True,
+        )
+
         if pr is None:
             self.complete_remote_operation(
                 op_key,
@@ -937,6 +1073,18 @@ class TaskOrchestrator:
         state = str(pr.get("state", "")).upper()
         if state == "MERGED":
             merge_sha = str((pr.get("mergeCommit") or {}).get("oid") or pr.get("merge_sha") or "")
+            if not merge_sha:
+                self.complete_remote_operation(
+                    op_key,
+                    status="ambiguous",
+                    result={"error": "PR is MERGED but mergeCommit.oid is missing"},
+                    lease_token=lease_token,
+                )
+                return ReconcileResult(
+                    "blocked",
+                    f"Merge status ambiguous: PR #{pr_number} is MERGED without a verifiable merge commit SHA.",
+                    {"block_reason": "ambiguous_remote_operation", "op_key": op_key},
+                )
             self.complete_remote_operation(
                 op_key,
                 status="succeeded",
@@ -1007,20 +1155,43 @@ class TaskOrchestrator:
         """Reconcile release creation & asset upload keyed by ``merge_sha``; fail closed on partials."""
         create_op_key = f"release_create:{task_id}:{merge_sha}"
         asset_op_key = f"release_asset_upload:{task_id}:{merge_sha}"
-        self.begin_remote_operation(
-            task_id=task_id,
-            op_kind="release_create",
-            idempotency_key=create_op_key,
-            lease_token=lease_token,
-            target_ref=merge_sha,
+        existing_create = self._load_remote_op_for_reconcile(
+            create_op_key, task_id=task_id, op_kind="release_create", lease_token=lease_token
         )
-        self.begin_remote_operation(
-            task_id=task_id,
-            op_kind="release_asset_upload",
-            idempotency_key=asset_op_key,
-            lease_token=lease_token,
-            target_ref=merge_sha,
+        existing_asset = self._load_remote_op_for_reconcile(
+            asset_op_key, task_id=task_id, op_kind="release_asset_upload", lease_token=lease_token
         )
+        if (
+            existing_create is not None
+            and str(existing_create["status"]) == "succeeded"
+            and existing_asset is not None
+            and str(existing_asset["status"]) == "succeeded"
+        ):
+            stored_asset = self._parse_result_json(existing_asset)
+            stored_create = self._parse_result_json(existing_create)
+            tag = str(stored_asset.get("tag") or stored_create.get("tag") or "")
+            return ReconcileResult(
+                "adopted_release",
+                f"Adopted complete release {tag} for {merge_sha[:7]}.",
+                {"tag": tag, "op_key": create_op_key, "asset_op_key": asset_op_key},
+            )
+
+        if existing_create is None:
+            self.begin_remote_operation(
+                task_id=task_id,
+                op_kind="release_create",
+                idempotency_key=create_op_key,
+                lease_token=lease_token,
+                target_ref=merge_sha,
+            )
+        if existing_asset is None:
+            self.begin_remote_operation(
+                task_id=task_id,
+                op_kind="release_asset_upload",
+                idempotency_key=asset_op_key,
+                lease_token=lease_token,
+                target_ref=merge_sha,
+            )
 
         if existing_releases is None:
             if release_list_lookup is None:
@@ -1028,18 +1199,36 @@ class TaskOrchestrator:
             try:
                 releases = list(release_list_lookup())
             except Exception as exc:
-                self.complete_remote_operation(
-                    create_op_key,
-                    status="ambiguous",
-                    result={"error": str(exc)},
-                    lease_token=lease_token,
-                )
-                self.complete_remote_operation(
-                    asset_op_key,
-                    status="ambiguous",
-                    result={"error": str(exc)},
-                    lease_token=lease_token,
-                )
+                if existing_create is None or str(existing_create["status"]) != "succeeded":
+                    self.begin_remote_operation(
+                        task_id=task_id,
+                        op_kind="release_create",
+                        idempotency_key=create_op_key,
+                        lease_token=lease_token,
+                        target_ref=merge_sha,
+                        allow_takeover=True,
+                    )
+                    self.complete_remote_operation(
+                        create_op_key,
+                        status="ambiguous",
+                        result={"error": str(exc)},
+                        lease_token=lease_token,
+                    )
+                if existing_asset is None or str(existing_asset["status"]) != "succeeded":
+                    self.begin_remote_operation(
+                        task_id=task_id,
+                        op_kind="release_asset_upload",
+                        idempotency_key=asset_op_key,
+                        lease_token=lease_token,
+                        target_ref=merge_sha,
+                        allow_takeover=True,
+                    )
+                    self.complete_remote_operation(
+                        asset_op_key,
+                        status="ambiguous",
+                        result={"error": str(exc)},
+                        lease_token=lease_token,
+                    )
                 return ReconcileResult(
                     "blocked",
                     f"Release lookup ambiguous due to API error: {exc}",
@@ -1047,6 +1236,23 @@ class TaskOrchestrator:
                 )
         else:
             releases = list(existing_releases)
+
+        self.begin_remote_operation(
+            task_id=task_id,
+            op_kind="release_create",
+            idempotency_key=create_op_key,
+            lease_token=lease_token,
+            target_ref=merge_sha,
+            allow_takeover=True,
+        )
+        self.begin_remote_operation(
+            task_id=task_id,
+            op_kind="release_asset_upload",
+            idempotency_key=asset_op_key,
+            lease_token=lease_token,
+            target_ref=merge_sha,
+            allow_takeover=True,
+        )
 
         marker = f"<!-- nightshift-merge-sha: {merge_sha} -->"
         matching = [
@@ -1090,18 +1296,20 @@ class TaskOrchestrator:
                     checksum_mismatches.append(fname)
 
         if not missing and not checksum_mismatches:
-            self.complete_remote_operation(
-                create_op_key,
-                status="succeeded",
-                result={"tag": tag},
-                lease_token=lease_token,
-            )
-            self.complete_remote_operation(
-                asset_op_key,
-                status="succeeded",
-                result={"tag": tag, "assets": sorted(present_assets)},
-                lease_token=lease_token,
-            )
+            if existing_create is None or str(existing_create["status"]) != "succeeded":
+                self.complete_remote_operation(
+                    create_op_key,
+                    status="succeeded",
+                    result={"tag": tag},
+                    lease_token=lease_token,
+                )
+            if existing_asset is None or str(existing_asset["status"]) != "succeeded":
+                self.complete_remote_operation(
+                    asset_op_key,
+                    status="succeeded",
+                    result={"tag": tag, "assets": sorted(present_assets)},
+                    lease_token=lease_token,
+                )
             return ReconcileResult(
                 "adopted_release",
                 f"Adopted complete release {tag} for {merge_sha[:7]}.",
@@ -1109,18 +1317,20 @@ class TaskOrchestrator:
             )
 
         # Partial release or checksum mismatch: NEVER overwrite existing tag/assets; fail closed.
-        self.complete_remote_operation(
-            create_op_key,
-            status="succeeded",
-            result={"tag": tag, "partial": True},
-            lease_token=lease_token,
-        )
-        self.complete_remote_operation(
-            asset_op_key,
-            status="failed",
-            result={"tag": tag, "missing_assets": missing, "checksum_mismatches": checksum_mismatches},
-            lease_token=lease_token,
-        )
+        if existing_create is None or str(existing_create["status"]) != "succeeded":
+            self.complete_remote_operation(
+                create_op_key,
+                status="succeeded",
+                result={"tag": tag, "partial": True},
+                lease_token=lease_token,
+            )
+        if existing_asset is None or str(existing_asset["status"]) != "succeeded":
+            self.complete_remote_operation(
+                asset_op_key,
+                status="failed",
+                result={"tag": tag, "missing_assets": missing, "checksum_mismatches": checksum_mismatches},
+                lease_token=lease_token,
+            )
         return ReconcileResult(
             "blocked",
             f"Partial release {tag} is missing assets {missing} or failed checksum check {checksum_mismatches}; "

@@ -2105,9 +2105,8 @@ def test_open_revert_pr_leaves_pr_open_and_never_auto_merges(
 
     monkeypatch.setattr("nightshift.engine.vcs.run_subprocess_with_timeout", fake_run)
     monkeypatch.setattr(sub_vcs, "prepare_worktree", lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(sub_vcs, "find_merged_pr", lambda *args, **kwargs: None)
-    open_snapshots = iter([None, {"number": 77, "headRefOid": "sha_rev_1"}])
-    monkeypatch.setattr(sub_vcs, "find_open_pr", lambda *args, **kwargs: next(open_snapshots))
+    open_snapshots = iter([[], [{"number": 77, "state": "OPEN", "headRefOid": "sha_rev_1"}]])
+    monkeypatch.setattr(sub_vcs, "list_prs_for_branch", lambda *args, **kwargs: next(open_snapshots))
     monkeypatch.setattr(sub_vcs, "watch_pr_checks", lambda *args, **kwargs: pytest.fail("must not watch/auto-merge"))
     monkeypatch.setattr(sub_vcs, "merge_pr", lambda *args, **kwargs: pytest.fail("must not auto-merge revert PR"))
     monkeypatch.setattr(sub_vcs, "remove_worktree", lambda *args, **kwargs: None)

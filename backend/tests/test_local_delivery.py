@@ -81,7 +81,7 @@ def test_real_delivery_commits_uncommitted_work_pushes_and_skips_an_empty_branch
     _git(wt, "checkout", "-b", "feat/x")
 
     client = SubprocessGitGh()
-    with patch.object(client, "find_open_pr", return_value={"number": 7, "url": "u"}):
+    with patch.object(client, "list_prs_for_branch", return_value=[{"number": 7, "url": "u", "state": "OPEN"}]):
         ok, note = client.deliver_local_work("o/r", wt, "feat/x", "T", "B")
         assert ok is False and "No commits beyond main" in note
 

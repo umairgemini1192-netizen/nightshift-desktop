@@ -1192,8 +1192,18 @@ class Store:
             if p is None:
                 raise KeyError(f"Phase not found: {phase_id}")
             return p
-        fields = ", ".join(f"{k} = ?" for k in kwargs)
-        values = list(kwargs.values()) + [phase_id]
+        status_val = kwargs.get("status")
+        set_parts = [f"{k} = ?" for k in kwargs]
+        values = list(kwargs.values())
+        if (
+            status_val is not None
+            and status_val not in ("pending", "merged", "skipped", "paused")
+            and "started_at" not in kwargs
+        ):
+            set_parts.append("started_at = COALESCE(started_at, ?)")
+            values.append(_utc_now())
+        fields = ", ".join(set_parts)
+        values.append(phase_id)
         with self._conn:
             self._conn.execute(f"UPDATE phases SET {fields} WHERE id = ?", values)
         row = self._conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()

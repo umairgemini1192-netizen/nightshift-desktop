@@ -90,7 +90,6 @@ TRANSIENT_PARK_PREFIXES: tuple[str, ...] = (
 )
 TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "pr_reconcile_blocked",
-    "ambiguous_remote_operation",
     "ci_results_unreadable",
     "evidence_step_failed",
     "evidence_download_failed",
@@ -855,10 +854,20 @@ class EngineStateMachine:
             except Exception:
                 logger.warning("Could not record the morning digest warning.", exc_info=True)
 
+    def _has_ambiguous_remote_operation(self, task: dict[str, Any] | None) -> bool:
+        """True when the task is blocked on an ambiguous remote call or has any ambiguous outbox row."""
+        if not task or not task.get("id"):
+            return False
+        if str(task.get("block_reason") or "") == "ambiguous_remote_operation":
+            return True
+        ops = self.store.list_remote_operations(task_id=str(task["id"]))
+        return any(str(op.get("status") or "") == "ambiguous" for op in ops)
+
     def _is_transient_park(self, phase: PhaseDefinition) -> bool:
         """True when the phase is parked by a problem that can clear by itself (network, GitHub, CI, cooldown).
 
         Safety stops (diff guard, weakened tests, owner approval, governance, contract changes) never match.
+        Ambiguous remote operations fail closed and never auto-retry blindly.
         """
         parked = self.store.get_parked(phase.id) or {}
         if not parked or parked.get("dismissed_at"):
@@ -867,9 +876,11 @@ class EngineStateMachine:
         # A setup park never clears by itself, even when an older task block on the branch looks temporary.
         if reason == NO_REQUIRED_JOBS_REASON:
             return False
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+        if self._has_ambiguous_remote_operation(task):
+            return False
         if any(reason.startswith(prefix) for prefix in TRANSIENT_PARK_PREFIXES):
             return True
-        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
         return task.get("status") == "BLOCKED" and str(task.get("block_reason") or "") in TRANSIENT_BLOCK_REASONS
 
     async def _retry_transient_parks(
@@ -1010,10 +1021,12 @@ class EngineStateMachine:
 
     def _needs_main_refresh(self, phase: PhaseDefinition) -> bool:
         """True when the phase stopped because main moved, or its merge failed (often a conflict with main)."""
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
+        if self._has_ambiguous_remote_operation(task):
+            return False
         reason = str((self.store.get_parked(phase.id) or {}).get("reason") or "")
         if reason.startswith("Merge failed"):
             return True
-        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}") or {}
         return str(task.get("block_reason") or "") in REFRESH_FROM_MAIN_BLOCK_REASONS
 
     async def _refresh_branch_from_main(
@@ -1295,26 +1308,25 @@ class EngineStateMachine:
         active_runner_name = "unknown"
         t0 = time.time()
 
-        # Step 1: Prepare worktree
-        self.store.update_phase(phase.id, status="preparing_worktree")
-        self.events.emit(Event(
-            kind="phase.started",
-            plain_text=f"Preparing worktree for {phase.title} on branch {phase.branch} (base: {base_branch}).",
-            phase_id=phase.id,
-            payload={"project_id": project.id},
-        ))
-
-        try:
-            self.vcs.prepare_worktree(project.local_path, wt_dir, phase.branch, base_branch=base_branch)
-        except Exception as e:
-            self._park_phase(project.id, phase, reason=f"Worktree creation failed: {e}", next_step="Inspect repo / disk")
-            return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": str(e)}
-
-        # Ensure a durable pipeline task + frozen requirement contract exists before coding/merging (AGENT_PIPELINE §3.1)
+        # Ensure a durable pipeline task + frozen requirement contract + lease exist before any worktree/push (AGENT_PIPELINE §3.1)
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)
         task_id = str(pipeline_task["id"])
         lease_token = self.task_orchestrator.acquire_lease(task_id, lease_seconds=self._lease_seconds)
         try:
+            # Step 1: Prepare worktree
+            self.store.update_phase(phase.id, status="preparing_worktree")
+            self.events.emit(Event(
+                kind="phase.started",
+                plain_text=f"Preparing worktree for {phase.title} on branch {phase.branch} (base: {base_branch}).",
+                phase_id=phase.id,
+                payload={"project_id": project.id},
+            ))
+
+            try:
+                self.vcs.prepare_worktree(project.local_path, wt_dir, phase.branch, base_branch=base_branch)
+            except Exception as e:
+                self._park_phase(project.id, phase, reason=f"Worktree creation failed: {e}", next_step="Inspect repo / disk")
+                return {"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": str(e)}
             if pipeline_task["status"] == "BLOCKED" and pipeline_task.get("block_reason") == "owner_pause":
                 pipeline_task = self.task_orchestrator.resume_from_blocked(
                     task_id, restart_to_queued=True,
@@ -1408,6 +1420,7 @@ class EngineStateMachine:
             lease_token=lease_token,
             pr_list_lookup=_active_prs_for_branch,
         )
+        pr_op_key = str(pr_reconcile.data.get("op_key") or f"pr_create:{task_id}:{phase.branch}")
         pr_number: int | None = None
         pr_url: str | None = None
 
@@ -1901,6 +1914,14 @@ class EngineStateMachine:
                 return {"phase_id": phase.id, "title": phase.title, "runner": active_runner_name, "status": "PARKED", "detail": "No open PR found"}
             pr_number = int(pr_info["number"])
             pr_url = str(pr_info["url"])
+            existing_pr_op = self.store.get_remote_operation(pr_op_key)
+            if existing_pr_op is None or str(existing_pr_op.get("status") or "") != "succeeded":
+                self.task_orchestrator.complete_remote_operation(
+                    pr_op_key,
+                    status="succeeded",
+                    result=dict(pr_info),
+                    lease_token=lease_token,
+                )
             self.store.update_phase(phase.id, pr_number=pr_number)
             cur_task = self.store.get_task(task_id)
             if cur_task and cur_task["status"] == "RUNNING":
@@ -2429,6 +2450,7 @@ class EngineStateMachine:
 
             self.store.update_phase(phase.id, status="merging")
             merge_sha_adopted = str(merge_reconcile.data.get("merge_sha") or "")
+            pr_after: dict[str, Any] | None = None
             if merge_reconcile.action != "adopted_merged_pr":
                 op_key = str(merge_reconcile.data.get("op_key") or f"pr_merge:{task_id}:{pr_number}:{ci_res.checked_sha}")
                 self.events.emit(Event(
@@ -2478,8 +2500,46 @@ class EngineStateMachine:
                         self._park_phase(project.id, phase, reason=f"Merge failed: {merge_msg}", next_step="Resolve merge conflict or checks")
                         return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": f"Merge failed: {merge_msg}"}
                 else:
-                    merged_info = self.vcs.find_merged_pr(project.repo, phase.branch) or {}
-                    merge_sha_adopted = str((merged_info.get("mergeCommit") or {}).get("oid") or "")
+                    try:
+                        pr_after = self.vcs.get_pr_state(project.repo, pr_number)
+                    except Exception as post_err:
+                        pr_after = None
+                        post_err_msg = str(post_err)
+                    else:
+                        post_err_msg = ""
+                    merge_sha_adopted = str(((pr_after or {}).get("mergeCommit") or {}).get("oid") or "")
+                    pr_state_after = str((pr_after or {}).get("state") or "").upper()
+                    if pr_state_after != "MERGED" or not merge_sha_adopted:
+                        err_detail = post_err_msg or (
+                            f"PR #{pr_number} merge commit could not be verified (state={pr_state_after or 'missing'})"
+                        )
+                        self.task_orchestrator.complete_remote_operation(
+                            op_key,
+                            status="ambiguous",
+                            result={"error": err_detail},
+                            lease_token=lease_token,
+                        )
+                        self._safe_task_transition(
+                            task_id,
+                            "BLOCKED",
+                            idempotency_key=f"merge-unverified:{task_id}:{ci_res.checked_sha}",
+                            reason=err_detail,
+                            updates={"block_reason": "ambiguous_remote_operation", "block_detail": err_detail},
+                            lease_token=lease_token,
+                        )
+                        self._park_phase(
+                            project.id,
+                            phase,
+                            reason=err_detail,
+                            next_step="Reconcile PR merge commit SHA on GitHub",
+                        )
+                        return {
+                            "phase_id": phase.id,
+                            "title": phase.title,
+                            "runner": ci_res.last_engine,
+                            "status": "PARKED",
+                            "detail": err_detail,
+                        }
                     self.task_orchestrator.complete_remote_operation(
                         op_key,
                         status="succeeded",
@@ -2520,7 +2580,12 @@ class EngineStateMachine:
             ))
             detail = f"Merged PR #{pr_number}"
 
-            merged_pr = self.vcs.find_merged_pr(project.repo, phase.branch) or {}
+            merged_pr = pr_after if pr_after is not None else {
+                "number": pr_number,
+                "url": pr_url or "",
+                "state": "MERGED",
+                "mergeCommit": {"oid": merge_sha_adopted},
+            }
             result = self._finish_merged_delivery(project, phase, merged_pr, ci_res.last_engine, lease_token=lease_token)
             if result["status"] != "COMPLETED":
                 return result
@@ -2649,7 +2714,7 @@ class EngineStateMachine:
         has_merge_intent = False
         if task is not None:
             ops = self.store.list_remote_operations(task_id=str(task["id"]))
-            has_merge_intent = any(op.get("op_type") in ("pr_merge", "pr_create") for op in ops)
+            has_merge_intent = any(op.get("op_kind") in ("pr_merge", "pr_create") for op in ops)
 
         is_historic_merge = (
             bool(merged_pr.get("historic"))
@@ -2706,6 +2771,41 @@ class EngineStateMachine:
                     interval_seconds=self._lease_heartbeat_interval,
                 ).start()
 
+            if task is not None and effective_lease:
+                t_id = str(task["id"])
+                pr_num_val = merged_pr.get("number")
+                for op in self.store.list_remote_operations(task_id=t_id, op_kind="pr_merge"):
+                    if str(op.get("status") or "") in ("pending", "ambiguous") and (
+                        pr_num_val is None or str(op.get("target_ref") or "") == str(pr_num_val)
+                    ):
+                        self.task_orchestrator.begin_remote_operation(
+                            task_id=t_id,
+                            op_kind="pr_merge",
+                            idempotency_key=str(op["idempotency_key"]),
+                            lease_token=effective_lease,
+                            target_ref=str(op["target_ref"]),
+                            allow_takeover=True,
+                        )
+                        self.task_orchestrator.complete_remote_operation(
+                            str(op["idempotency_key"]),
+                            status="succeeded",
+                            result={"merge_sha": str(merge_sha)},
+                            lease_token=effective_lease,
+                        )
+                cur_after_merge = self.store.get_task(t_id)
+                if cur_after_merge and cur_after_merge["status"] == "APPROVED":
+                    self._safe_task_transition(
+                        t_id,
+                        "MERGED",
+                        idempotency_key=f"merged:{t_id}:{pr_num_val or 'pr'}:{merge_sha}",
+                        reason=f"Reconciled merged PR #{pr_num_val or '?'}",
+                        updates={
+                            "merge_sha": str(merge_sha),
+                            "merged_at": merged_at or datetime.now(timezone.utc).isoformat(),
+                        },
+                        lease_token=effective_lease,
+                    )
+
             circleci_main = self._uses_circleci_main_check(project)
             with timed_activity(self.events, "ci_wait", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):
                 if circleci_main:
@@ -2714,7 +2814,46 @@ class EngineStateMachine:
                 else:
                     ok, msg, run_id = self.vcs.watch_workflow_run(project.repo, branch="main", workflow=project.release_workflow, timeout_seconds=3600, commit_sha=merge_sha)
             if ok is False:
-                reverted, revert_msg = self.ci_pipeline.handle_post_merge_failure(project.local_path, merge_sha, phase.id, msg, project.repo)
+                if task is not None and effective_lease:
+                    revert_op_key = f"revert_pr_create:{task['id']}:{merge_sha}"
+                    rev_reconcile = self.task_orchestrator.reconcile_revert_pr_create(
+                        task_id=str(task["id"]),
+                        merge_sha=str(merge_sha),
+                        lease_token=effective_lease,
+                        pr_list_lookup=lambda: self.vcs.list_prs_for_branch(
+                            project.repo, f"nightshift/revert-{merge_sha}"
+                        ),
+                    )
+                    if rev_reconcile.action in ("adopted_open_pr", "adopted_merged_pr"):
+                        reverted, revert_msg = (
+                            True,
+                            f"Reverted {str(merge_sha)[:7]} via existing revert PR #{rev_reconcile.data.get('number')}.",
+                        )
+                    elif rev_reconcile.action == "blocked":
+                        reverted, revert_msg = False, rev_reconcile.detail
+                    else:
+                        try:
+                            reverted, revert_msg = self.ci_pipeline.handle_post_merge_failure(
+                                project.local_path, merge_sha, phase.id, msg, project.repo
+                            )
+                        except Exception as rev_exc:
+                            self.task_orchestrator.complete_remote_operation(
+                                revert_op_key,
+                                status="ambiguous",
+                                result={"error": str(rev_exc)},
+                                lease_token=effective_lease,
+                            )
+                            raise
+                        self.task_orchestrator.complete_remote_operation(
+                            revert_op_key,
+                            status="succeeded" if reverted else "ambiguous",
+                            result={"detail": revert_msg} if reverted else {"error": revert_msg},
+                            lease_token=effective_lease,
+                        )
+                else:
+                    reverted, revert_msg = self.ci_pipeline.handle_post_merge_failure(
+                        project.local_path, merge_sha, phase.id, msg, project.repo
+                    )
                 if reverted:
                     if task is not None:
                         self.economics.record_task_terminal_outcome(
@@ -2846,6 +2985,8 @@ class EngineStateMachine:
                     work_tmp=rel_work_tmp,
                     artifact_glob=project.artifact_glob,
                 )
+            if task is None:
+                raise RuntimeError("Cannot publish release without a durable pipeline task for outbox reconciliation")
             if task is not None:
                 t_id = str(task["id"])
                 assert effective_lease is not None
@@ -3105,7 +3246,39 @@ class EngineStateMachine:
             if ci_reference:
                 publish_kwargs["ci_reference"] = ci_reference
             with timed_activity(self.events, "release", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):
-                tag, files = self.release_mgr.publish_verified_release(**publish_kwargs)
+                try:
+                    tag, files = self.release_mgr.publish_verified_release(**publish_kwargs)
+                except Exception as pub_err:
+                    if task is not None and effective_lease and rel_op_key and asset_op_key:
+                        self.task_orchestrator.complete_remote_operation(
+                            rel_op_key,
+                            status="ambiguous",
+                            result={"error": str(pub_err)},
+                            lease_token=effective_lease,
+                        )
+                        self.task_orchestrator.complete_remote_operation(
+                            asset_op_key,
+                            status="ambiguous",
+                            result={"error": str(pub_err)},
+                            lease_token=effective_lease,
+                        )
+                        cur_pub = self.store.get_task(str(task["id"]))
+                        if cur_pub and cur_pub["status"] != "BLOCKED":
+                            self._safe_task_transition(
+                                str(task["id"]),
+                                "BLOCKED",
+                                idempotency_key=f"release-ambiguous:{task['id']}:{merge_sha}",
+                                reason=f"Release outcome ambiguous: {pub_err}",
+                                updates={
+                                    "blocked_from_status": str(cur_pub["status"]),
+                                    "merge_sha": str(merge_sha),
+                                    "block_reason": "ambiguous_remote_operation",
+                                    "block_detail": str(pub_err),
+                                    "next_step": "Reconcile GitHub release state before retrying release",
+                                },
+                                lease_token=effective_lease,
+                            )
+                    raise
             if task is not None and rel_op_key and asset_op_key:
                 self.task_orchestrator.complete_remote_operation(
                     rel_op_key,

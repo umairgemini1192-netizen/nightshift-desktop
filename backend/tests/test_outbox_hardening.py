@@ -1,0 +1,676 @@
+"""Regression tests for outbox hardening (G1-G10, issue #115)."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from nightshift.engine.logins import LoginHealthChecker
+from nightshift.engine.pipeline_contracts import MergeGate
+from nightshift.engine.pipeline_evidence import CiArtifact, CiJobCheck
+from nightshift.engine.pipeline_orchestrator import (
+    InvalidTransitionError,
+    LeaseConflictError,
+    TaskOrchestrator,
+)
+from nightshift.engine.planner import PhaseDefinition
+from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+from nightshift.engine.vcs import FakeGitGh, SubprocessGitGh
+from nightshift.events import EventBus
+from nightshift.quota.ledger import QuotaLedger
+from nightshift.runners.base import RunnerResult
+from nightshift.runners.fake import FakeRunner
+from nightshift.store import Store
+
+
+def _ok_login_runner(cmd: list[str], timeout: int) -> tuple[int, str, str, bool]:
+    return (0, '{"loggedIn": true}\nLogged in to github.com\nOK', "", False)
+
+
+def _setup_project_plan_phase_task(
+    store: Store,
+    tmp_path: Path,
+    *,
+    phase_id: str = "p1",
+    task_id: str = "task-p1",
+    branch: str = "feat/p1",
+    phase_status: str = "pending",
+    release_after_merge: int = 0,
+    pr_number: int | None = None,
+    plan_id: str = "plan-1",
+    project_id: str = "proj-1",
+    repo: str = "owner/repo",
+) -> tuple[ProjectConfig, PhaseDefinition, dict[str, Any]]:
+    if store.get_project(project_id) is None:
+        store.create_project(project_id, "Test Project", repo, str(tmp_path), output_dir=str(tmp_path / "out"))
+    if store.get_plan(plan_id) is None:
+        store.create_plan(plan_id, project_id, "Plan 1")
+    store.upsert_phase(
+        phase_id=phase_id,
+        plan_id=plan_id,
+        title=f"Phase {phase_id}",
+        branch=branch,
+        status=phase_status,
+        pr_number=pr_number,
+        release_after_merge=release_after_merge,
+    )
+    task, _ = store.create_task_with_contract(
+        task_id=task_id,
+        phase_id=phase_id,
+        plan_id=plan_id,
+        title=f"Task {phase_id}",
+        branch=branch,
+    )
+    project = ProjectConfig(
+        id=project_id,
+        name="Test Project",
+        repo=repo,
+        local_path=tmp_path,
+        output_dir=tmp_path / "out",
+        required_ci_jobs=["desktop-gates", "desktop-backend"],
+        artifact_glob="*.zip",
+        smoke_command="nightshift-desktop-selftest",
+    )
+    phase = PhaseDefinition(
+        id=phase_id,
+        title=f"Phase {phase_id}",
+        branch=branch,
+        auto_merge=True,
+        release_after_merge=bool(release_after_merge),
+    )
+    return project, phase, task
+
+
+def _valid_jobs(sha: str, *, branch: str = "main", with_artifact: bool = False) -> list[CiJobCheck]:
+    arts = [CiArtifact(path="out/NightShift-v1.zip", size_bytes=512, build_id="b-2")] if with_artifact else []
+    return [
+        CiJobCheck(
+            name="desktop-gates",
+            status="success",
+            commit_sha=sha,
+            build_id="b-1",
+            duration_seconds=8.0,
+            is_gate_job=True,
+            branch=branch,
+        ),
+        CiJobCheck(
+            name="desktop-backend",
+            status="success",
+            commit_sha=sha,
+            build_id="b-2",
+            duration_seconds=25.0,
+            artifacts=arts,
+            branch=branch,
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Reconcile before retry (G1, G3, G10, G4, G6, G5, G7)
+# ---------------------------------------------------------------------------
+
+
+def test_g1_merge_intent_reads_op_kind_and_stamps_started_at(tmp_path: Path) -> None:
+    """G1: _finish_merged_delivery must check op_kind (not op_type) and update_phase stamps started_at."""
+    with Store(tmp_path / "g1.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, release_after_merge=0)
+        orch = TaskOrchestrator(store)
+        tok = orch.acquire_lease(task["id"])
+        orch.begin_remote_operation(
+            task_id=task["id"],
+            op_kind="pr_merge",
+            idempotency_key=f"pr_merge:{task['id']}:10:sha10",
+            lease_token=tok,
+            target_ref="10",
+        )
+        orch.release_lease(task["id"], tok)
+
+        vcs = FakeGitGh()
+        vcs.commit_ci_checks["merge_g1"] = _valid_jobs("merge_g1", branch="main")
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=vcs)
+
+        # Phase was pending with started_at=None, but remote_operations has pr_merge -> NOT historic!
+        res = engine._finish_merged_delivery(
+            project,
+            phase,
+            {"number": 10, "mergeCommit": {"oid": "merge_g1"}},
+            "none",
+        )
+        assert res["status"] == "COMPLETED", res
+
+        # update_phase transitioning out of pending must stamp started_at
+        store.upsert_phase("p2", "plan-1", "P2", "feat/p2", status="pending")
+        updated = store.update_phase("p2", status="preparing_worktree")
+        assert updated.get("started_at"), "started_at must be stamped when phase leaves pending"
+
+
+@pytest.mark.asyncio
+async def test_g3_ambiguous_remote_op_stays_blocked_without_retry_or_main_refresh(tmp_path: Path) -> None:
+    """G3: ambiguous_remote_operation must not auto-retry or trigger _refresh_branch_from_main."""
+    with Store(tmp_path / "g3.db") as store:
+        store.migrate()
+        project, phase1, task1 = _setup_project_plan_phase_task(
+            store, tmp_path, phase_id="p1", task_id="task-p1", branch="feat/p1"
+        )
+        _, phase2, task2 = _setup_project_plan_phase_task(
+            store, tmp_path, phase_id="p2", task_id="task-p2", branch="feat/p2"
+        )
+        orch = TaskOrchestrator(store)
+        tok1 = orch.acquire_lease(task1["id"])
+        orch.transition(
+            task1["id"],
+            "BLOCKED",
+            idempotency_key="g3-blk-1",
+            reason="ambiguous merge",
+            updates={"block_reason": "ambiguous_remote_operation"},
+            lease_token=tok1,
+        )
+        orch.release_lease(task1["id"], tok1)
+        store.park_phase("p1", "Merge failed: timeout", "Reconcile manually")
+
+        # Second phase has an ambiguous remote_operations row even if block_reason is merge_failed
+        tok2 = orch.acquire_lease(task2["id"])
+        orch.begin_remote_operation(
+            task_id=task2["id"],
+            op_kind="pr_merge",
+            idempotency_key="pr_merge:task-p2:22:sha22",
+            lease_token=tok2,
+            target_ref="22",
+        )
+        orch.complete_remote_operation(
+            "pr_merge:task-p2:22:sha22",
+            status="ambiguous",
+            result={"error": "502"},
+            lease_token=tok2,
+        )
+        orch.transition(
+            task2["id"],
+            "BLOCKED",
+            idempotency_key="g3-blk-2",
+            reason="merge_failed",
+            updates={"block_reason": "merge_failed"},
+            lease_token=tok2,
+        )
+        orch.release_lease(task2["id"], tok2)
+        store.park_phase("p2", "Merge failed: 502", "Reconcile manually")
+
+        vcs = FakeGitGh()
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=vcs)
+        engine._park_retry_delays = (0.01,)
+
+        assert engine._is_transient_park(phase1) is False
+        assert engine._needs_main_refresh(phase1) is False
+        assert engine._is_transient_park(phase2) is False
+        assert engine._needs_main_refresh(phase2) is False
+
+        executed: list[str] = []
+
+        async def _forbid_exec(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            executed.append("called")
+            return {"status": "PARKED"}
+
+        with patch.object(engine, "_execute_phase", side_effect=_forbid_exec):
+            stopped = await engine._retry_transient_parks(
+                project,
+                [phase1, phase2],
+                {"p1": phase1, "p2": phase2},
+                "plan-1",
+                {"p1", "p2"},
+                set(),
+                [],
+            )
+        assert stopped is False
+        assert executed == []
+        assert vcs.main_merges == []
+
+
+@pytest.mark.asyncio
+async def test_g10_post_merge_uses_get_pr_state_and_blocks_ambiguous_on_missing_sha(tmp_path: Path) -> None:
+    """G10: post-merge lookup must use get_pr_state(pr_number), not find_merged_pr, and mark ambiguous if unverifiable."""
+
+    class _BranchDeletingFakeVcs(FakeGitGh):
+        def __init__(self, *, pr_state_mode: str = "ok") -> None:
+            super().__init__()
+            self.pr_state_mode = pr_state_mode
+
+        def find_merged_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
+            # Simulate deleted remote branch after merge where head lookup returns None
+            return None
+
+        def get_pr_state(self, repo: str, pr_number: int) -> dict[str, Any] | None:
+            current = super().get_pr_state(repo, pr_number)
+            if current and str(current.get("state", "")).upper() == "OPEN":
+                return current
+            if self.pr_state_mode == "error":
+                raise RuntimeError("502 Bad Gateway")
+            if self.pr_state_mode == "missing_sha":
+                return {"number": pr_number, "state": "MERGED", "mergeCommit": {}}
+            return {
+                "number": pr_number,
+                "url": f"https://github.com/{repo}/pull/{pr_number}",
+                "state": "MERGED",
+                "mergeCommit": {"oid": "sha_verified_g10"},
+            }
+
+    # Case A: deleted branch still resolves merge_sha via get_pr_state
+    with Store(tmp_path / "g10a.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g10a")
+        vcs = _BranchDeletingFakeVcs(pr_state_mode="ok")
+        vcs.add_pr("feat/g10a", number=101, head_sha="head_101")
+        vcs.commit_ci_checks["head_101"] = _valid_jobs("head_101", branch="feat/g10a")
+        vcs.commit_ci_checks["sha_verified_g10"] = _valid_jobs("sha_verified_g10", branch="main")
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, '{"verdict":"APPROVE","summary":"OK","findings":[]}', "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                rows = await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert rows[0]["status"] == "COMPLETED", rows[0]
+        assert store.get_task(task["id"])["merge_sha"] == "sha_verified_g10"
+        op = store.get_remote_operation(f"pr_merge:{task['id']}:101:head_101")
+        assert op is not None and op["status"] == "succeeded"
+
+    # Case B: get_pr_state error or missing mergeCommit.oid must fail closed to ambiguous
+    with Store(tmp_path / "g10b.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g10b")
+        vcs = _BranchDeletingFakeVcs(pr_state_mode="missing_sha")
+        vcs.add_pr("feat/g10b", number=102, head_sha="head_102")
+        vcs.commit_ci_checks["head_102"] = _valid_jobs("head_102", branch="feat/g10b")
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, '{"verdict":"APPROVE","summary":"OK","findings":[]}', "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                rows = await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert rows[0]["status"] == "PARKED", rows[0]
+        op = store.get_remote_operation(f"pr_merge:{task['id']}:102:head_102")
+        assert op is not None and op["status"] == "ambiguous"
+        t_after = store.get_task(task["id"])
+        assert t_after["status"] == "BLOCKED" and t_after["block_reason"] == "ambiguous_remote_operation"
+
+
+@pytest.mark.parametrize("initial_op_status", ["pending", "ambiguous"])
+def test_g4_crash_after_merge_reconciles_pr_merge_and_advances_approved_to_merged(
+    tmp_path: Path, initial_op_status: str
+) -> None:
+    """G4: crash between merge_pr success and DB update must converge pr_merge and APPROVED -> MERGED -> RELEASED."""
+    with Store(tmp_path / f"g4_{initial_op_status}.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(
+            store, tmp_path, phase_status="merging", pr_number=44, release_after_merge=1
+        )
+        orch = TaskOrchestrator(store)
+        tok = orch.acquire_lease(task["id"])
+        orch.transition(task["id"], "RUNNING", idempotency_key="g4-1", reason="run", lease_token=tok)
+        orch.transition(
+            task["id"],
+            "VERIFYING",
+            idempotency_key="g4-2",
+            reason="pr",
+            updates={"pr_number": 44, "head_sha": "head_44"},
+            lease_token=tok,
+        )
+        orch.transition(task["id"], "REVIEWING", idempotency_key="g4-3", reason="rev", lease_token=tok)
+        orch.transition(
+            task["id"],
+            "APPROVED",
+            idempotency_key="g4-4",
+            reason="ok",
+            updates={"approved_sha": "head_44"},
+            lease_token=tok,
+        )
+        op_key = f"pr_merge:{task['id']}:44:head_44"
+        orch.begin_remote_operation(
+            task_id=task["id"],
+            op_kind="pr_merge",
+            idempotency_key=op_key,
+            lease_token=tok,
+            target_ref="44",
+        )
+        if initial_op_status == "ambiguous":
+            orch.complete_remote_operation(op_key, status="ambiguous", result={"error": "crash"}, lease_token=tok)
+        orch.release_lease(task["id"], tok)
+
+        vcs = FakeGitGh()
+        vcs.artifacts_to_create = ["NightShift-v1.zip"]
+        vcs.commit_ci_checks["merge_44"] = _valid_jobs("merge_44", branch="main", with_artifact=True)
+        # Seed an already-complete release for merge_44 so adopted_release path runs
+        import hashlib
+
+        art_bytes = b"PK\x03\x04mock_zip_content"
+        art_sha = hashlib.sha256(art_bytes).hexdigest()
+        vcs.releases.append(
+            {
+                "repo": "owner/repo",
+                "tag": "v1.0.0-preview.9",
+                "body": f"Notes\n<!-- nightshift-merge-sha: merge_44 -->\n{art_sha}  NightShift-v1.zip\n",
+                "notes": f"Notes\n<!-- nightshift-merge-sha: merge_44 -->\n{art_sha}  NightShift-v1.zip\n",
+                "assets": [{"name": "NightShift-v1.zip"}, {"name": "SHA256SUMS.txt"}],
+            }
+        )
+        from nightshift.engine.release import SmokeTestResult
+
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            QuotaLedger(store),
+            vcs=vcs,
+            smoke_runner=lambda cmd, art, tag, to: SmokeTestResult(
+                passed=True, status="passed", detail="OK", command=cmd, verified_at="2026-12-09T01:00:00Z"
+            ),
+        )
+        res = engine._finish_merged_delivery(
+            project,
+            phase,
+            {"number": 44, "state": "MERGED", "mergeCommit": {"oid": "merge_44"}},
+            "none",
+        )
+        assert res["status"] == "COMPLETED", res
+        op_after = store.get_remote_operation(op_key)
+        assert op_after is not None and op_after["status"] == "succeeded"
+        t_after = store.get_task(task["id"])
+        assert t_after is not None and t_after["status"] == "RELEASED"
+        assert t_after["merge_sha"] == "merge_44"
+
+
+def test_g6_cross_task_rejection_preserved_success_and_reconcile_before_takeover(tmp_path: Path) -> None:
+    """G6: reject key hijack across tasks/kinds, preserve terminal succeeded, and reconcile before takeover."""
+    with Store(tmp_path / "g6.db") as store:
+        store.migrate()
+        _, _, task_a = _setup_project_plan_phase_task(store, tmp_path, phase_id="pa", task_id="task-a", branch="feat/a")
+        _, _, task_b = _setup_project_plan_phase_task(store, tmp_path, phase_id="pb", task_id="task-b", branch="feat/b")
+        orch = TaskOrchestrator(store)
+        tok_a = orch.acquire_lease("task-a", worker_pid=101, lease_seconds=600)
+        tok_b = orch.acquire_lease("task-b", worker_pid=102, lease_seconds=600)
+
+        key_a = "pr_merge:shared:77:sha77"
+        orch.begin_remote_operation(
+            task_id="task-a",
+            op_kind="pr_merge",
+            idempotency_key=key_a,
+            lease_token=tok_a,
+            target_ref="77",
+        )
+
+        # Cross-task hijack must fail
+        with pytest.raises(InvalidTransitionError):
+            orch.begin_remote_operation(
+                task_id="task-b",
+                op_kind="pr_merge",
+                idempotency_key=key_a,
+                lease_token=tok_b,
+                target_ref="77",
+            )
+        # Cross-op_kind mismatch must fail
+        with pytest.raises(InvalidTransitionError):
+            orch.begin_remote_operation(
+                task_id="task-a",
+                op_kind="pr_create",
+                idempotency_key=key_a,
+                lease_token=tok_a,
+                target_ref="feat/a",
+            )
+
+        # A replacement worker cannot steal a pending row via begin_remote_operation without reconciliation
+        past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, "task-a"))
+        tok_a2 = orch.acquire_lease("task-a", worker_pid=201, lease_seconds=600)
+
+        with pytest.raises(LeaseConflictError):
+            orch.begin_remote_operation(
+                task_id="task-a",
+                op_kind="pr_merge",
+                idempotency_key=key_a,
+                lease_token=tok_a2,
+                target_ref="77",
+            )
+
+        # Reconcile pending row with remote lookup -> if OPEN, takes over and returns proceed
+        res_open = orch.reconcile_merge_outcome(
+            task_id="task-a",
+            pr_number=77,
+            approved_sha="sha77",
+            lease_token=tok_a2,
+            pr_state_lookup=lambda: {"number": 77, "state": "OPEN", "headRefOid": "sha77"},
+        )
+        # Note: reconcile_merge_outcome uses key f"pr_merge:{task_id}:{pr_number}:{approved_sha}"
+        # Now test the exact key used by reconcile_merge_outcome with takeover + succeeded preservation:
+        rec_key = "pr_merge:task-a:77:sha77"
+        assert res_open.action == "proceed"
+
+        # Expire tok_a2 while rec_key is pending -> tok_a3 reconciles and discovers MERGED
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, "task-a"))
+        tok_a3 = orch.acquire_lease("task-a", worker_pid=202, lease_seconds=600)
+
+        with pytest.raises(LeaseConflictError):
+            orch.begin_remote_operation(
+                task_id="task-a",
+                op_kind="pr_merge",
+                idempotency_key=rec_key,
+                lease_token=tok_a3,
+                target_ref="77",
+            )
+
+        res_merged = orch.reconcile_merge_outcome(
+            task_id="task-a",
+            pr_number=77,
+            approved_sha="sha77",
+            lease_token=tok_a3,
+            pr_state_lookup=lambda: {"number": 77, "state": "MERGED", "mergeCommit": {"oid": "merge_77"}},
+        )
+        assert res_merged.action == "adopted_merged_pr"
+        assert store.get_remote_operation(rec_key)["status"] == "succeeded"
+
+        # Terminal succeeded row must NEVER be downgraded on a later remote API failure
+        res_after_err = orch.reconcile_merge_outcome(
+            task_id="task-a",
+            pr_number=77,
+            approved_sha="sha77",
+            lease_token=tok_a3,
+            pr_state_lookup=lambda: (_ for _ in ()).throw(RuntimeError("503 Service Unavailable")),
+        )
+        assert res_after_err.action == "adopted_merged_pr"
+        assert res_after_err.data["merge_sha"] == "merge_77"
+        assert store.get_remote_operation(rec_key)["status"] == "succeeded"
+
+
+def test_g5_list_releases_paginates_next_preview_tag_fails_loud(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G5a: list_releases must paginate (>40) and next_preview_tag must fail loudly on error."""
+    sub = SubprocessGitGh()
+    page1 = [{"tag_name": f"v1.0.0-preview.{i}", "name": f"r{i}", "body": "", "assets": []} for i in range(1, 41)]
+    page2 = [{"tag_name": f"v1.0.0-preview.{i}", "name": f"r{i}", "body": "", "assets": []} for i in range(41, 46)]
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> tuple[int, str, str, bool]:
+        seen_cmds.append(list(cmd))
+        return 0, json.dumps(page1) + json.dumps(page2), "", False
+
+    monkeypatch.setattr("nightshift.engine.vcs.run_subprocess_with_timeout", fake_run)
+    releases = sub.list_releases("owner/repo")
+    assert len(releases) == 45
+    assert "--paginate" in seen_cmds[0]
+    assert "per_page=100" in " ".join(seen_cmds[0])
+    assert sub.next_preview_tag("owner/repo") == "v1.0.0-preview.46"
+
+    monkeypatch.setattr(
+        "nightshift.engine.vcs.run_subprocess_with_timeout",
+        lambda *_a, **_k: (1, "", "502 Bad Gateway", False),
+    )
+    with pytest.raises(RuntimeError):
+        sub.next_preview_tag("owner/repo")
+
+
+def test_g5_publish_exception_marks_release_ambiguous_and_refuses_when_task_is_none(tmp_path: Path) -> None:
+    """G5b/c: publish_verified_release exception marks release rows ambiguous & blocks task; task is None refuses publish."""
+    # Exception during publish -> rows ambiguous + task BLOCKED
+    with Store(tmp_path / "g5_err.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(
+            store, tmp_path, phase_status="merging", pr_number=55, release_after_merge=1
+        )
+        orch = TaskOrchestrator(store)
+        tok = orch.acquire_lease(task["id"])
+        orch.transition(task["id"], "RUNNING", idempotency_key="g5-1", reason="r", lease_token=tok)
+        orch.transition(task["id"], "VERIFYING", idempotency_key="g5-2", reason="v", updates={"pr_number": 55, "head_sha": "h55"}, lease_token=tok)
+        orch.transition(task["id"], "REVIEWING", idempotency_key="g5-3", reason="rv", lease_token=tok)
+        orch.transition(task["id"], "APPROVED", idempotency_key="g5-4", reason="a", updates={"approved_sha": "h55"}, lease_token=tok)
+        orch.transition(task["id"], "MERGED", idempotency_key="g5-5", reason="m", updates={"merge_sha": "merge_55"}, lease_token=tok)
+        orch.release_lease(task["id"], tok)
+
+        vcs = FakeGitGh()
+        vcs.artifacts_to_create = ["NightShift-v1.zip"]
+        vcs.commit_ci_checks["merge_55"] = _valid_jobs("merge_55", branch="main", with_artifact=True)
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=vcs)
+
+        with patch.object(engine.release_mgr, "publish_verified_release", side_effect=RuntimeError("timeout after tag")):
+            res = engine._finish_merged_delivery(
+                project, phase, {"number": 55, "mergeCommit": {"oid": "merge_55"}}, "none"
+            )
+        assert res["status"] == "PARKED"
+        rel_op = store.get_remote_operation(f"release_create:{task['id']}:merge_55")
+        asset_op = store.get_remote_operation(f"release_asset_upload:{task['id']}:merge_55")
+        assert rel_op is not None and rel_op["status"] == "ambiguous"
+        assert asset_op is not None and asset_op["status"] == "ambiguous"
+        t_after = store.get_task(task["id"])
+        assert t_after is not None and t_after["status"] == "BLOCKED"
+        assert t_after["block_reason"] == "ambiguous_remote_operation"
+
+    # task is None -> refuse to publish
+    with Store(tmp_path / "g5_notask.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test", "owner/repo", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Plan")
+        store.upsert_phase("p-notask", "plan-1", "No Task", "feat/notask", status="merging", release_after_merge=1)
+        vcs = FakeGitGh()
+        vcs.artifacts_to_create = ["NightShift-v1.zip"]
+        vcs.commit_ci_checks["merge_nt"] = _valid_jobs("merge_nt", branch="main", with_artifact=True)
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=vcs)
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test",
+            repo="owner/repo",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["desktop-gates", "desktop-backend"],
+            artifact_glob="*.zip",
+        )
+        phase = PhaseDefinition(id="p-notask", title="No Task", branch="feat/notask", release_after_merge=True)
+        res = engine._finish_merged_delivery(project, phase, {"number": 56, "mergeCommit": {"oid": "merge_nt"}}, "none")
+        assert res["status"] == "PARKED"
+        assert len(vcs.releases) == 0
+
+
+@pytest.mark.asyncio
+async def test_g7_pr_create_completed_revert_recorded_lease_before_worktree_and_strict_pr_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G7: mark pr_create succeeded, record revert_pr_create, acquire lease before prepare_worktree, raise on PR lookup API error."""
+    # (a) & (c): lease held during prepare_worktree, and pr_create marked succeeded after open PR verified
+    with Store(tmp_path / "g7a.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g7a")
+        vcs = FakeGitGh()
+        seen_lease_in_prepare: list[str | None] = []
+        orig_prepare = vcs.prepare_worktree
+
+        def wrapped_prepare(*args: Any, **kwargs: Any) -> Path:
+            row = store.get_task(task["id"])
+            seen_lease_in_prepare.append(row.get("lease_token") if row else None)
+            return orig_prepare(*args, **kwargs)
+
+        vcs.prepare_worktree = wrapped_prepare  # type: ignore[method-assign]
+
+        def on_call(*_a: Any, **_k: Any) -> None:
+            vcs.local_commits["feat/g7a"] = "head_g7a"
+            vcs.commit_ci_checks["head_g7a"] = _valid_jobs("head_g7a", branch="feat/g7a")
+
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, '{"verdict":"APPROVE","summary":"OK","findings":[]}', "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner(name="agy", on_call=on_call), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        vcs.commit_ci_checks["sha_merge_123"] = _valid_jobs("sha_merge_123", branch="main")
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                rows = await engine.execute_plan(project, [phase], plan_id="plan-1")
+        assert rows[0]["status"] == "COMPLETED", rows[0]
+        assert seen_lease_in_prepare and seen_lease_in_prepare[0], "lease must be acquired before prepare_worktree"
+        pr_op = store.get_remote_operation(f"pr_create:{task['id']}:feat/g7a")
+        assert pr_op is not None and pr_op["status"] == "succeeded"
+
+    # (b): revert_pr_create recorded in remote_operations on post-merge failure
+    with Store(tmp_path / "g7b.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(
+            store, tmp_path, branch="feat/g7b", phase_status="merging", pr_number=70
+        )
+        vcs = FakeGitGh()
+        vcs.watch_workflow_run = lambda *_a, **_k: (False, "Main failed", 70)  # type: ignore[method-assign]
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=vcs)
+        res = engine._finish_merged_delivery(project, phase, {"number": 70, "mergeCommit": {"oid": "merge_70"}}, "none")
+        assert res["status"] == "PARKED"
+        rev_ops = [op for op in store.list_remote_operations(task_id=task["id"]) if op["op_kind"] == "revert_pr_create"]
+        assert rev_ops and rev_ops[0]["status"] == "succeeded"
+
+    # (d): deliver_local_work and open_revert_pr must not swallow PR lookup errors and create duplicates
+    sub = SubprocessGitGh()
+    calls: list[list[str]] = []
+
+    def fail_gh_list(cmd: list[str], **kwargs: Any) -> tuple[int, str, str, bool]:
+        calls.append(list(cmd))
+        if cmd[:2] == ["git", "branch"]:
+            return 0, "feat/g7d", "", False
+        if cmd[:2] == ["git", "status"]:
+            return 0, "", "", False
+        if cmd[:2] == ["git", "rev-list"]:
+            return 0, "1", "", False
+        if cmd[:2] == ["git", "push"]:
+            return 0, "ok", "", False
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return 1, "", "502 Bad Gateway", False
+        if cmd[:3] == ["gh", "pr", "create"]:
+            raise AssertionError("gh pr create must NOT run when PR lookup fails")
+        return 0, "", "", False
+
+    monkeypatch.setattr("nightshift.engine.vcs.run_subprocess_with_timeout", fail_gh_list)
+    ok_deliv, msg_deliv = sub.deliver_local_work("owner/repo", tmp_path, "feat/g7d", "T", "B")
+    assert ok_deliv is False and "502" in msg_deliv
+
+    monkeypatch.setattr(sub, "prepare_worktree", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not prepare worktree before PR lookup")))
+    ok_rev, msg_rev = sub.open_revert_pr("owner/repo", tmp_path, "deadbeef")
+    assert ok_rev is False and "502" in msg_rev
