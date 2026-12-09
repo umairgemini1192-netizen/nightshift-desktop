@@ -753,6 +753,58 @@ def _migration_016_project_gate_ci_jobs(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE projects ADD COLUMN gate_ci_jobs_json TEXT NOT NULL DEFAULT '[]'")
 
 
+def _migration_017_incidents_and_recovery_attempts(conn: sqlite3.Connection) -> None:
+    """Durable incident groups and recovery attempts (instrumentation only; nothing reads them to act).
+
+    ``incidents`` groups raw ``lesson_occurrences`` by failure signature; ``incident_occurrences`` links the two
+    so no fact is stored twice. ``recovery_attempts`` records what NightShift tried, with an outcome that only
+    ``VERIFIED`` evidence may mark successful. Free-text excerpts are stored as untrusted data columns.
+    """
+    conn.executescript("""
+        CREATE TABLE incidents (
+            id TEXT PRIMARY KEY,
+            signature TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            occurrence_count INTEGER NOT NULL DEFAULT 0,
+            project_id TEXT, phase_id TEXT, task_id TEXT,
+            untrusted_excerpt TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE incident_occurrences (
+            occurrence_id TEXT PRIMARY KEY REFERENCES lesson_occurrences(id),
+            incident_id TEXT NOT NULL REFERENCES incidents(id)
+        );
+        CREATE INDEX idx_incident_occurrences_incident ON incident_occurrences(incident_id);
+        CREATE TABLE recovery_attempts (
+            id TEXT PRIMARY KEY,
+            incident_id TEXT REFERENCES incidents(id),
+            mechanism TEXT NOT NULL,
+            remedy TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('STARTED', 'VERIFIED', 'FAILED', 'INCONCLUSIVE')),
+            idempotency_key TEXT NOT NULL UNIQUE,
+            project_id TEXT, phase_id TEXT, task_id TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            verification_method TEXT,
+            untrusted_evidence TEXT NOT NULL DEFAULT '',
+            CHECK(status <> 'VERIFIED' OR (verification_method IS NOT NULL AND verification_method <> ''))
+        );
+        CREATE INDEX idx_recovery_attempts_incident ON recovery_attempts(incident_id);
+        CREATE INDEX idx_recovery_attempts_status ON recovery_attempts(status);
+        CREATE TRIGGER incidents_no_delete BEFORE DELETE ON incidents BEGIN
+            SELECT RAISE(ABORT, 'incidents cannot be deleted');
+        END;
+        CREATE TRIGGER recovery_attempts_no_delete BEFORE DELETE ON recovery_attempts BEGIN
+            SELECT RAISE(ABORT, 'recovery attempts cannot be deleted');
+        END;
+        CREATE TRIGGER recovery_attempts_final_status BEFORE UPDATE OF status ON recovery_attempts
+        WHEN OLD.status <> 'STARTED' BEGIN
+            SELECT RAISE(ABORT, 'a finished recovery attempt cannot change outcome');
+        END;
+    """)
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -770,6 +822,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
     (15, "015_ci_observations", _migration_015_ci_observations),
     (16, "016_project_gate_ci_jobs", _migration_016_project_gate_ci_jobs),
+    (17, "017_incidents_and_recovery_attempts", _migration_017_incidents_and_recovery_attempts),
 ]
 
 

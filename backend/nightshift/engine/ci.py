@@ -22,6 +22,7 @@ from nightshift.engine.ci_recovery import (
     failure_signature,
 )
 from nightshift.engine.lesson_prompts import append_lessons, reviewer_standards, task_context
+from nightshift.incidents import SafeRecorder
 from nightshift.events import Event, EventBus, timed_activity
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
@@ -364,19 +365,23 @@ class CiPipelineManager:
         """Remember a failure that several fix rounds and engines could not fix, for later prompts."""
         lesson_id = f"ci-stall-{phase_id}-{signature}"
         try:
+            from nightshift.incidents import sanitize_excerpt
             from nightshift.lessons import LessonsLibrary
 
             tried = ", ".join(engines) or "the fixers"
             LessonsLibrary(self.store).upsert(
                 id=lesson_id,
                 kind="lesson",
+                # The prompt text is fixed wording from NightShift. The failing log line is untrusted data: it is
+                # kept in ``replay`` (never rendered into prompts), not in the text.
                 text=(
-                    f"CI fixes for '{phase_title}' stalled on the same failure ({_first_error(failed_log)}); "
+                    f"CI fixes for '{phase_title}' stalled on the same failure; "
                     f"{tried} could not fix it by changing code. Read the failing test and the code under test "
                     "together before editing: the test setup or the plan itself may be wrong."
                 )[:600],
                 tags={"stage": ["ci_fix"]},
-                replay={"phase": phase_id, "signature": signature},
+                replay={"phase": phase_id, "signature": signature,
+                        "untrusted_excerpt": sanitize_excerpt(_first_error(failed_log))},
             )
         except Exception as exc:
             logger.warning("Could not save the stall lesson %s: %s", lesson_id, exc)
@@ -901,8 +906,20 @@ class CiPipelineManager:
                                 rev_provider = provider_for_engine(alt_name)
                                 rev_tier = tier_for_engine(alt_name, explicit_tier=engine_tiers_lookup.get(alt_name) or None)
                                 rev_t2 = active_time()
-                                rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
-                                await asyncio.sleep(0)
+                                handoff_attempt = SafeRecorder(self.store).begin(
+                                    "M3_reviewer_handoff", f"hand the review to {alt_name}", category="invalid_output",
+                                    value="invalid_review_output", excerpt="the first reviewer's output was invalid",
+                                    phase_id=phase_id, task_id=task_id_val,
+                                )
+                                try:
+                                    rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                                    await asyncio.sleep(0)
+                                except BaseException:
+                                    # A pause cancels the phase task mid-review; close the attempt before propagating.
+                                    SafeRecorder(self.store).finish(
+                                        handoff_attempt, "INCONCLUSIVE", evidence="review cancelled by pause or stop",
+                                    )
+                                    raise
                                 rev_elapsed = round(rev_elapsed + (active_time() - rev_t2), 3)
                                 validated = parse_and_validate_review_output(
                                     rev_res.stdout or "",
@@ -911,6 +928,15 @@ class CiPipelineManager:
                                     reviewer_engine=rev_engine_name,
                                     reviewer_provider=rev_provider,
                                     reviewer_tier=rev_tier,
+                                )
+                                # A valid review from another AI is delivery, not proof the phase is fixed: the
+                                # downstream gates still decide, so the attempt stays INCONCLUSIVE until a verifier exists.
+                                handoff_ok = rev_res.rc == 0 and not rev_res.timed_out and validated.valid
+                                SafeRecorder(self.store).finish(
+                                    handoff_attempt,
+                                    "INCONCLUSIVE" if handoff_ok else "FAILED",
+                                    evidence=("valid review output; downstream verdict not yet verified" if handoff_ok
+                                              else "the second reviewer's output was also unusable"),
                                 )
                                 if task_id_val:
                                     alt_raw = rev_res.stdout if rev_res.rc == 0 else rev_res.stderr

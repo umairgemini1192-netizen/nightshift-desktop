@@ -12,7 +12,9 @@ from nightshift.store import Store
 
 ERROR_TAXONOMY = ('ci_test_failure', 'build_failure', 'review_p1', 'review_p2',
                   'timeout', 'quota', 'login', 'internet', 'merge_conflict',
-                  'flaky', 'gate_blocked', 'owner_rejected', 'unclassified')
+                  'flaky', 'gate_blocked', 'owner_rejected', 'unclassified',
+                  # Added with the failure log; every earlier value keeps its meaning.
+                  'invalid_output', 'recovery', 'parked', 'circuit_breaker', 'configuration')
 
 DIMENSIONS = frozenset({'project', 'language', 'file_area', 'stage', 'error_type',
                         'role', 'platform', 'task', 'severity', 'standard'})

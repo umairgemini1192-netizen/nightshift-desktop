@@ -516,6 +516,45 @@ async def test_invalid_review_hands_off_to_another_independent_reviewer(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_pause_during_reviewer_handoff_finalizes_the_recorded_attempt(tmp_path: Path) -> None:
+    """A pause cancels the review mid-handoff; the M3 attempt must not stay STARTED."""
+    import asyncio
+
+    class CancellingRunner(FakeRunner):
+        async def run(self, *args: Any, **kwargs: Any) -> RunnerResult:
+            raise asyncio.CancelledError()
+
+    with Store(tmp_path / "rev_handoff_cancel.db") as store:
+        store.migrate()
+        _, contract = _seed_task(store, task_id="t-hc", branch="feat/hc")
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/hc", number=203, head_sha="sha_203")
+        wt = tmp_path / "wt"
+        (wt / "src").mkdir(parents=True)
+        (wt / "src" / "main.ts").write_text("export const x = 1;" + chr(10), encoding="utf-8")
+        vcs.worktrees["feat/hc"] = wt
+        vcs.changed_files["feat/hc"] = ["src/main.ts"]
+        codex_bad = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout="not json", stderr=""), RunnerResult(rc=0, stdout="still not json", stderr="")],
+        )
+        ci_mgr = CiPipelineManager(
+            vcs, store, Scheduler(store, QuotaLedger(store)),
+            {"agy": FakeRunner.success("agy"), "codex": codex_bad, "claude": CancellingRunner(name="claude")},
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await ci_mgr.watch_and_heal(
+                repo="owner/repo", local_repo=tmp_path, worktree_dir=wt, phase_id="p1", phase_title="P1",
+                branch="feat/hc", pr_number=203, initial_engine="agy", risk=RiskAssessment(level="low"),
+                task_contract=contract, contributing_providers={"google"},
+            )
+        from nightshift.incidents import IncidentLog
+
+        rows = [a for a in IncidentLog(store).list_attempts() if a["mechanism"] == "M3_reviewer_handoff"]
+        assert [r["status"] for r in rows] == ["INCONCLUSIVE"]
+
+
+@pytest.mark.asyncio
 async def test_ci_review_fixer_provider_excluded_from_re_review(tmp_path: Path) -> None:
     """If agy (google) coded and codex (openai) fixed a P1, re-review MUST exclude both google and openai."""
     with Store(tmp_path / "rev_fixer.db") as store:
