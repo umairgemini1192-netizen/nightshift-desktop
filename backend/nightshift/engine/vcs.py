@@ -26,6 +26,28 @@ RUNNER_STOPPED_MESSAGE = "Runner stopped"
 CI_WATCH_POLL_SECONDS: float = 20.0
 
 
+def _parse_paginated_json_array(raw: str) -> list[Any]:
+    """Parse one or more concatenated JSON arrays returned by ``gh api --paginate``."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    idx = 0
+    items: list[Any] = []
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        parsed, end_idx = decoder.raw_decode(text, idx)
+        if not isinstance(parsed, list):
+            raise RuntimeError("Expected JSON array from paginated GitHub API output")
+        items.extend(parsed)
+        idx = end_idx
+    return items
+
+
 def _parse_check_buckets(text: str) -> list[tuple[str, str]] | None:
     """``(name, bucket)`` pairs from ``gh pr checks --json name,bucket`` output, or None when unreadable."""
     try:
@@ -1819,8 +1841,19 @@ class SubprocessGitGh:
         rc, out, err, _ = git(["push", "-u", "origin", branch], timeout=120)
         if rc != 0:
             return False, f"Push failed: {err or out}"
-        if self.find_open_pr(repo, branch) is not None:
+        try:
+            existing_prs = self.list_prs_for_branch(repo, branch)
+        except Exception as exc:
+            return False, f"Pushed {branch} but could not verify PR state: {exc}"
+        open_prs = [p for p in existing_prs if str(p.get("state", "")).upper() == "OPEN"]
+        if open_prs:
             return True, f"Pushed {branch}; its PR was already open."
+        merged_prs = [p for p in existing_prs if str(p.get("state", "")).upper() == "MERGED"]
+        if merged_prs:
+            return False, f"PR #{merged_prs[0].get('number')} for {branch} is already merged; refusing to duplicate."
+        closed_prs = [p for p in existing_prs if str(p.get("state", "")).upper() == "CLOSED"]
+        if closed_prs:
+            return False, f"Closed PR #{closed_prs[0].get('number')} exists for {branch}; refusing to duplicate."
         rc, out, err, _ = run_subprocess_with_timeout(
             ["gh", "pr", "create", "--repo", repo, "--base", "main", "--head", branch, "--title", title, "--body", body],
             cwd=worktree_dir,
@@ -1897,11 +1930,16 @@ class SubprocessGitGh:
         branch = f"nightshift/revert-{commit_sha}"
         if branch.strip().lower() in ("main", "master"):
             raise ValueError(f"Hard guard violation: direct push to protected branch '{branch}' is forbidden.")
-        if self.find_merged_pr(repo, branch):
+        try:
+            existing_prs = self.list_prs_for_branch(repo, branch)
+        except Exception as exc:
+            return False, f"Could not verify revert PR state for {branch}: {exc}"
+        merged_rev = [p for p in existing_prs if str(p.get("state", "")).upper() == "MERGED"]
+        if merged_rev:
             return True, f"Revert PR for {commit_sha[:7]} is already merged."
-        existing_open = self.find_open_pr(repo, branch)
-        if existing_open:
-            return True, f"Revert PR #{existing_open['number']} is already open for review."
+        open_rev = [p for p in existing_prs if str(p.get("state", "")).upper() == "OPEN"]
+        if open_rev:
+            return True, f"Revert PR #{open_rev[0]['number']} is already open for review."
         worktree = local_repo.parent / f"nightshift-revert-{commit_sha}"
         try:
             self.prepare_worktree(local_repo, worktree, branch)
@@ -1949,7 +1987,12 @@ class SubprocessGitGh:
             )
             if rc != 0:
                 return False, out or err
-            pr = self.find_open_pr(repo, branch)
+            try:
+                post_prs = self.list_prs_for_branch(repo, branch)
+            except Exception as exc:
+                return False, f"Could not verify opened revert PR: {exc}"
+            open_after = [p for p in post_prs if str(p.get("state", "")).upper() == "OPEN"]
+            pr = open_after[0] if open_after else None
             if not pr or not pr.get("headRefOid"):
                 return False, "Could not verify opened revert PR"
             return True, f"Opened revert PR #{pr['number']} on branch {branch} for review."
@@ -2103,35 +2146,28 @@ class SubprocessGitGh:
         repo: str,
         tag_prefix: str = "v1.0.0-preview.",
     ) -> str:
-        rc, out, _, _ = run_subprocess_with_timeout(
-            ["gh", "release", "list", "--repo", repo, "--limit", "40", "--json", "tagName"],
-            timeout_seconds=60,
-        )
+        releases = self.list_releases(repo)
         max_num = 0
         escaped_prefix = re.escape(tag_prefix)
         pattern = re.compile(rf"^{escaped_prefix}(\d+)$")
-        if rc == 0 and out:
-            try:
-                for item in json.loads(out):
-                    m = pattern.match(item.get("tagName", ""))
-                    if m:
-                        max_num = max(max_num, int(m.group(1)))
-            except Exception:
-                pass
+        for item in releases:
+            m = pattern.match(str(item.get("tag") or item.get("tag_name") or ""))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
         return f"{tag_prefix}{max_num + 1}"
 
     def list_releases(self, repo: str) -> list[dict[str, Any]]:
         rc, out, err, _ = run_subprocess_with_timeout(
-            ["gh", "api", f"repos/{repo}/releases?per_page=40"],
+            ["gh", "api", "--paginate", f"repos/{repo}/releases?per_page=100"],
             timeout_seconds=60,
         )
         if rc != 0:
             raise RuntimeError(f"gh api releases failed for {repo}: {err or out}")
-        if not out:
-            return []
-        raw_items = json.loads(out)
+        raw_items = _parse_paginated_json_array(out)
         results: list[dict[str, Any]] = []
         for item in raw_items:
+            if not isinstance(item, dict):
+                continue
             results.append(
                 {
                     "tag": item.get("tag_name") or item.get("tagName") or "",

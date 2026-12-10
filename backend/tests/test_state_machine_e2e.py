@@ -416,9 +416,11 @@ async def test_merged_phase_resumes_pending_release(tmp_path: Path) -> None:
         store.create_project("resume", "Resume", "o/r", str(tmp_path))
         store.create_plan("plan_default", "resume", "Plan")
         store.upsert_phase("p1", "plan_default", "P1", "feat/p1", status="parked", pr_number=502)
+        store.create_task_with_contract(task_id="task-p1", phase_id="p1", plan_id="plan_default", title="P1", branch="feat/p1")
         store.park_phase("p1", "release failed", "resume")
         quota = QuotaLedger(store)
         vcs = FakeGitGh()
+        vcs.artifacts_to_create = ["NightShift-test.apk"]
         vcs.merged_prs["feat/p1"] = {"number": 502, "mergeCommit": {"oid": "merge-sha"}}
         from nightshift.engine.release import SmokeTestResult
         engine = EngineStateMachine(

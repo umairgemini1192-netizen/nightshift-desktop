@@ -1936,11 +1936,14 @@ class BridgeAPI:
                 from nightshift.engine.pipeline_orchestrator import InvalidTransitionError, TaskOrchestrator
 
                 try:
-                    updated = TaskOrchestrator(self._store).resume_from_blocked(
+                    orch = TaskOrchestrator(self._store)
+                    block_tx_id = orch.latest_status_transition_id(task_id, "BLOCKED")
+                    updated = orch.resume_from_blocked(
                         task_id,
                         current_head_sha=head_sha,
                         owner_approved_by=approved_by,
                         actor=approved_by,
+                        idempotency_key=f"owner-approve-resume:{task_id}:{head_sha}:b{block_tx_id}",
                     )
                 except InvalidTransitionError as exc:
                     return {"ok": False, "error": str(exc)}

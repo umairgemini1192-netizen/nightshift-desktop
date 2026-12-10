@@ -140,7 +140,7 @@ def test_retry_eligibility_and_budget_constants_are_pinned() -> None:
         "Merge failed", "No eligible engine available", "Hard guard: PR #",
     )
     assert _source_constant("TRANSIENT_BLOCK_REASONS") == frozenset({
-        "pr_reconcile_blocked", "ambiguous_remote_operation", "ci_results_unreadable", "evidence_step_failed",
+        "pr_reconcile_blocked", "ci_results_unreadable", "evidence_step_failed",
         "evidence_download_failed", "evidence_publish_failed", "evidence_body_failed", "evidence_rerun_failed",
         "look_review_failed", "no_look_reviewer", "no_independent_reviewer", "no_fixer_available",
         "invalid_review_output", "base_branch_moved",

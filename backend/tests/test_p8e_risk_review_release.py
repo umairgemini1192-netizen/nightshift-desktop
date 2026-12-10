@@ -1028,9 +1028,10 @@ def test_bridge_pipeline_approve_task_and_rollback_release(tmp_path: Path) -> No
             branch="feat/gov",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-gov",))
         store.update_task_fields(
             "t-gov",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_gov_1",
             review_sha="sha_gov_1",
@@ -1610,9 +1611,10 @@ def test_deck_governance_actions_map_to_working_bridge_methods(tmp_path: Path) -
             branch="feat/gov-deck",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-gov-deck",))
         store.update_task_fields(
             "t-gov-deck",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_gov_deck_1",
             review_sha="sha_gov_deck_1",
@@ -1742,9 +1744,10 @@ def test_two_projects_deck_and_store_isolation(tmp_path: Path) -> None:
             branch="feat/a-smoke",
             risk_class="business_logic",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-a-smoke",))
         store.update_task_fields(
             "t-a-smoke",
-            status="BLOCKED",
             blocked_from_status="MERGED",
             block_reason="smoke_test_failed",
             block_detail="Project A smoke test crashed.",
@@ -1758,9 +1761,10 @@ def test_two_projects_deck_and_store_isolation(tmp_path: Path) -> None:
             branch="feat/a-gov",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-a-gov",))
         store.update_task_fields(
             "t-a-gov",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_a_gov",
             block_reason="awaiting_owner_approval",
@@ -1861,9 +1865,10 @@ def test_two_projects_governance_bridge_methods_fail_closed(tmp_path: Path) -> N
             branch="feat/a",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-a",))
         store.update_task_fields(
             "t-a",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_a",
             review_sha="sha_a",
@@ -1888,9 +1893,10 @@ def test_two_projects_governance_bridge_methods_fail_closed(tmp_path: Path) -> N
             branch="feat/b",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-b",))
         store.update_task_fields(
             "t-b",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_b",
             review_sha="sha_b",
@@ -2105,9 +2111,8 @@ def test_open_revert_pr_leaves_pr_open_and_never_auto_merges(
 
     monkeypatch.setattr("nightshift.engine.vcs.run_subprocess_with_timeout", fake_run)
     monkeypatch.setattr(sub_vcs, "prepare_worktree", lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(sub_vcs, "find_merged_pr", lambda *args, **kwargs: None)
-    open_snapshots = iter([None, {"number": 77, "headRefOid": "sha_rev_1"}])
-    monkeypatch.setattr(sub_vcs, "find_open_pr", lambda *args, **kwargs: next(open_snapshots))
+    open_snapshots = iter([[], [{"number": 77, "state": "OPEN", "headRefOid": "sha_rev_1"}]])
+    monkeypatch.setattr(sub_vcs, "list_prs_for_branch", lambda *args, **kwargs: next(open_snapshots))
     monkeypatch.setattr(sub_vcs, "watch_pr_checks", lambda *args, **kwargs: pytest.fail("must not watch/auto-merge"))
     monkeypatch.setattr(sub_vcs, "merge_pr", lambda *args, **kwargs: pytest.fail("must not auto-merge revert PR"))
     monkeypatch.setattr(sub_vcs, "remove_worktree", lambda *args, **kwargs: None)
@@ -2314,9 +2319,10 @@ async def test_e2e_delivery_reconciliation_preserves_rolled_back_release(tmp_pat
             branch=phase.branch,
             risk_class="business_logic",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'MERGED' WHERE id = ?", ("task-p-rb",))
         store.update_task_fields(
             "task-p-rb",
-            status="MERGED",
             head_sha="sha_head_v2",
             merge_sha="sha_merge_v2",
             pr_number=202,
