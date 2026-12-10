@@ -1239,3 +1239,241 @@ def test_g9_store_busy_timeout_and_concurrent_thread_transactions(tmp_path: Path
 
         assert errors == [], f"Concurrent store transactions raised errors: {errors}"
 
+
+def test_g9_single_instance_lock_replaces_stale_empty_or_unparsable_file(tmp_path: Path) -> None:
+    """PR #116 finding 1: stale empty/unparsable lock files are cleaned up, fresh ones are not."""
+    import os
+    import time
+    from nightshift.engine.state_machine import SingleInstanceLock
+
+    # 1. Stale empty lock file (e.g., crash right after O_EXCL before os.write)
+    lk_empty = SingleInstanceLock("proj_empty", lock_dir=tmp_path)
+    lk_empty.lock_file.write_text("", encoding="utf-8")
+    stale_ts = time.time() - 10.0
+    os.utime(lk_empty.lock_file, (stale_ts, stale_ts))
+    assert lk_empty.acquire() is True
+    assert str(os.getpid()) in lk_empty.lock_file.read_text(encoding="utf-8")
+    lk_empty.release()
+
+    # 2. Stale unparsable lock file
+    lk_corrupt = SingleInstanceLock("proj_corrupt", lock_dir=tmp_path)
+    lk_corrupt.lock_file.write_text("not-a-pid\n", encoding="utf-8")
+    os.utime(lk_corrupt.lock_file, (stale_ts, stale_ts))
+    assert lk_corrupt.acquire() is True
+    lk_corrupt.release()
+
+    # 3. Fresh empty lock file must NOT be stolen before stale_empty_seconds elapses
+    lk_fresh = SingleInstanceLock("proj_fresh", lock_dir=tmp_path, stale_empty_seconds=5.0)
+    lk_fresh.lock_file.write_text("", encoding="utf-8")
+    assert lk_fresh.acquire() is False
+    assert lk_fresh.lock_file.exists() and lk_fresh.lock_file.read_text(encoding="utf-8") == ""
+
+
+def test_g8_second_owner_approval_after_reblock_at_same_head_resumes_and_unparks(tmp_path: Path) -> None:
+    """PR #116 finding 2: a second owner approval after re-blocking at the same head SHA must resume and unpark."""
+    from nightshift.bridge import BridgeAPI
+    from nightshift.modules.registry import ModuleRegistry
+
+    with Store(tmp_path / "g8_reapprove.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g8-reapprove")
+        orch = TaskOrchestrator(store)
+        tok = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(task["id"], "RUNNING", idempotency_key="ra-run", reason="start", lease_token=tok)
+        orch.transition(
+            task["id"],
+            "VERIFYING",
+            idempotency_key="ra-ver",
+            reason="pr",
+            updates={"head_sha": "sha_same", "pr_number": 90},
+            lease_token=tok,
+        )
+        contract = store.get_task_contract(task["contract_id"])
+        assert contract is not None
+        store.record_evidence(
+            task_id=task["id"],
+            contract_sha256=contract["contract_sha256"],
+            commit_sha="sha_same",
+            kind="ci_check",
+            source="circleci:desktop-backend",
+            duration_seconds=20.0,
+            verified=True,
+        )
+        orch.transition(
+            task["id"],
+            "REVIEWING",
+            idempotency_key="ra-rev",
+            reason="ci",
+            updates={"review_sha": "sha_same"},
+            lease_token=tok,
+        )
+        orch.transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key="ra-blk-1",
+            reason="awaiting_owner_approval",
+            updates={"blocked_from_status": "REVIEWING", "block_reason": "awaiting_owner_approval"},
+            lease_token=tok,
+        )
+        orch.release_lease(task["id"], tok)
+        store.park_phase(phase.id, "awaiting owner approval", "approve")
+
+        bridge = BridgeAPI(store, EventBus(store), ModuleRegistry())
+        res1 = bridge.call("pipeline.approveTask", {"taskId": task["id"], "headSha": "sha_same", "resume": True})
+        assert res1["ok"] is True and res1["data"]["status"] == "APPROVED"
+        assert store.get_parked(phase.id) is None
+
+        # Duplicate call while APPROVED remains an idempotent no-op
+        tx_count_before_dup = len(store.list_task_transitions(task["id"]))
+        res_dup = bridge.call("pipeline.approveTask", {"taskId": task["id"], "headSha": "sha_same", "resume": True})
+        assert res_dup["ok"] is True and res_dup["data"]["status"] == "APPROVED"
+        assert len(store.list_task_transitions(task["id"])) == tx_count_before_dup
+
+        # Re-block at the SAME head_sha -> second approval must resume and unpark
+        tok2 = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key="ra-blk-2",
+            reason="second_block_same_head",
+            updates={"blocked_from_status": "APPROVED", "block_reason": "awaiting_owner_approval"},
+            lease_token=tok2,
+        )
+        orch.release_lease(task["id"], tok2)
+        store.park_phase(phase.id, "re-blocked at same sha", "approve again")
+
+        res2 = bridge.call("pipeline.approveTask", {"taskId": task["id"], "headSha": "sha_same", "resume": True})
+        assert res2["ok"] is True and res2["data"]["status"] == "APPROVED"
+        assert store.get_parked(phase.id) is None
+
+        # Also verify direct resume_from_blocked with a reused fixed idempotency_key resumes across re-blocks
+        tok3 = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key="ra-blk-3",
+            reason="third_block_same_head",
+            updates={"blocked_from_status": "APPROVED", "block_reason": "awaiting_owner_approval"},
+            lease_token=tok3,
+        )
+        orch.release_lease(task["id"], tok3)
+        r_fixed1 = orch.resume_from_blocked(
+            task["id"],
+            current_head_sha="sha_same",
+            owner_approved_by="owner",
+            idempotency_key="fixed-resume-key",
+        )
+        assert r_fixed1["status"] == "APPROVED"
+
+        tok4 = orch.acquire_lease(task["id"], lease_seconds=600)
+        orch.transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key="ra-blk-4",
+            reason="fourth_block_same_head",
+            updates={"blocked_from_status": "APPROVED", "block_reason": "awaiting_owner_approval"},
+            lease_token=tok4,
+        )
+        orch.release_lease(task["id"], tok4)
+        r_fixed2 = orch.resume_from_blocked(
+            task["id"],
+            current_head_sha="sha_same",
+            owner_approved_by="owner",
+            idempotency_key="fixed-resume-key",
+        )
+        assert r_fixed2["status"] == "APPROVED"
+
+
+def test_g8_restart_replay_after_task_moved_on_is_noop(tmp_path: Path) -> None:
+    """PR #116 finding 3: replaying a committed forward step after moving on (e.g. ci-verified at APPROVED) is a no-op."""
+    with Store(tmp_path / "g8_replay.db") as store:
+        store.migrate()
+        project, phase, task = _setup_project_plan_phase_task(store, tmp_path, branch="feat/g8-replay")
+        engine = EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=FakeGitGh())
+        orch = engine.task_orchestrator
+        tok = orch.acquire_lease(task["id"], lease_seconds=600)
+
+        engine._safe_task_transition(
+            task["id"],
+            "RUNNING",
+            idempotency_key=f"start-running:{task['id']}:{engine._task_transition_epoch(task['id'])}",
+            reason="start",
+            lease_token=tok,
+        )
+        engine._safe_task_transition(
+            task["id"],
+            "VERIFYING",
+            idempotency_key=f"delivered-pr:{task['id']}:91:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="pr opened",
+            updates={"head_sha": "sha_r1", "pr_number": 91},
+            lease_token=tok,
+        )
+        engine._safe_task_transition(
+            task["id"],
+            "REVIEWING",
+            idempotency_key=f"ci-verified:{task['id']}:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="ci passed",
+            lease_token=tok,
+        )
+        engine._safe_task_transition(
+            task["id"],
+            "APPROVED",
+            idempotency_key=f"merge-approved:{task['id']}:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="approved",
+            updates={"approved_sha": "sha_r1"},
+            lease_token=tok,
+        )
+
+        tx_count_before = len(store.list_task_transitions(task["id"]))
+        # Simulate restart replay after task already reached APPROVED: must NOT raise InvalidTransitionError
+        replayed_ci = engine._safe_task_transition(
+            task["id"],
+            "REVIEWING",
+            idempotency_key=f"ci-verified:{task['id']}:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="ci passed",
+            lease_token=tok,
+        )
+        replayed_start = engine._safe_task_transition(
+            task["id"],
+            "RUNNING",
+            idempotency_key=f"start-running:{task['id']}:{engine._task_transition_epoch(task['id'])}",
+            reason="start",
+            lease_token=tok,
+        )
+        replayed_pr = engine._safe_task_transition(
+            task["id"],
+            "VERIFYING",
+            idempotency_key=f"delivered-pr:{task['id']}:91:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="pr opened",
+            lease_token=tok,
+        )
+        assert replayed_ci is not None and replayed_ci["status"] == "APPROVED"
+        assert replayed_start is not None and replayed_start["status"] == "APPROVED"
+        assert replayed_pr is not None and replayed_pr["status"] == "APPROVED"
+        assert len(store.list_task_transitions(task["id"])) == tx_count_before
+
+        # After a genuine cycle boundary (APPROVED -> BLOCKED -> VERIFYING), ci-verified gets a new epoch and advances
+        engine._safe_task_transition(
+            task["id"],
+            "BLOCKED",
+            idempotency_key=f"merge-failed:{task['id']}:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="merge failed",
+            lease_token=tok,
+        )
+        engine._safe_task_transition(
+            task["id"],
+            "VERIFYING",
+            idempotency_key=f"adopt-open-pr-unblock:{task['id']}:91:{engine._task_transition_epoch(task['id'])}",
+            reason="retry",
+            lease_token=tok,
+        )
+        after_retry_ci = engine._safe_task_transition(
+            task["id"],
+            "REVIEWING",
+            idempotency_key=f"ci-verified:{task['id']}:sha_r1:{engine._task_transition_epoch(task['id'])}",
+            reason="ci re-verified",
+            lease_token=tok,
+        )
+        assert after_retry_ci is not None and after_retry_ci["status"] == "REVIEWING"
+        orch.release_lease(task["id"], tok)
+

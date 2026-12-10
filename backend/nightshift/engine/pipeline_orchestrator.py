@@ -554,6 +554,15 @@ class TaskOrchestrator:
                 conn.rollback()
                 raise
 
+    def latest_status_transition_id(self, task_id: str, to_status: str) -> int:
+        """Return the latest ``task_transitions.id`` reaching ``to_status``, or 0 if none."""
+        with self.store.lock:
+            row = self.store.connection.execute(
+                "SELECT MAX(id) AS max_id FROM task_transitions WHERE task_id = ? AND to_status = ?",
+                (task_id, to_status),
+            ).fetchone()
+            return int(row["max_id"]) if row is not None and row["max_id"] is not None else 0
+
     def resume_from_blocked(
         self,
         task_id: str,
@@ -583,6 +592,8 @@ class TaskOrchestrator:
             raise KeyError(f"Unknown task: {task_id}")
         if lease_token is None and actor != "owner" and not allow_unleased:
             raise LeaseConflictError(f"Worker resume_from_blocked for task {task_id} requires an active lease_token.")
+        block_tx_id = self.latest_status_transition_id(task_id, "BLOCKED")
+        effective_idempotency_key = idempotency_key
         if idempotency_key:
             existing_tx = self.store.connection.execute(
                 "SELECT task_id FROM task_transitions WHERE idempotency_key = ?",
@@ -593,7 +604,9 @@ class TaskOrchestrator:
                     raise InvalidTransitionError(
                         f"Idempotency key '{idempotency_key}' already used by task {existing_tx['task_id']}."
                     )
-                return task
+                if task["status"] != "BLOCKED":
+                    return task
+                effective_idempotency_key = f"{idempotency_key}:b{block_tx_id}"
         if task["status"] != "BLOCKED":
             raise InvalidTransitionError(f"Task {task_id} is {task['status']}, not BLOCKED")
 
@@ -609,9 +622,9 @@ class TaskOrchestrator:
             raise InvalidTransitionError(f"Cannot resume task {task_id}: {contract_msg}")
 
         blocked_from = str(task.get("blocked_from_status") or "")
-        block_marker = f"{task.get('block_reason') or ''}:{task.get('updated_at') or ''}"
+        block_marker = f"b{block_tx_id}:{task.get('block_reason') or ''}"
         if restart_to_queued:
-            key = idempotency_key or f"resume:{task_id}:restart_queued:{block_marker}"
+            key = effective_idempotency_key or f"resume:{task_id}:restart_queued:{block_marker}"
             return self.transition(
                 task_id,
                 "QUEUED",
@@ -700,7 +713,7 @@ class TaskOrchestrator:
         else:
             target = "QUEUED"
 
-        key = idempotency_key or f"resume:{task_id}:{blocked_from or 'unknown'}:{target}:{block_marker}"
+        key = effective_idempotency_key or f"resume:{task_id}:{blocked_from or 'unknown'}:{target}:{block_marker}"
         return self.transition(
             task_id,
             target,
@@ -728,6 +741,8 @@ class TaskOrchestrator:
         task = self.store.get_task(task_id)
         if task is None:
             raise KeyError(f"Unknown task: {task_id}")
+        fail_tx_id = self.latest_status_transition_id(task_id, "FAILED")
+        effective_idempotency_key = idempotency_key
         if idempotency_key:
             existing_tx = self.store.connection.execute(
                 "SELECT task_id FROM task_transitions WHERE idempotency_key = ?",
@@ -738,14 +753,16 @@ class TaskOrchestrator:
                     raise InvalidTransitionError(
                         f"Idempotency key '{idempotency_key}' already used by task {existing_tx['task_id']}."
                     )
-                return task
+                if task["status"] != "FAILED":
+                    return task
+                effective_idempotency_key = f"{idempotency_key}:f{fail_tx_id}"
         updates: dict[str, Any] = {}
         if reset_counters:
             updates["attempt_count"] = 0
             updates["ci_fix_rounds"] = 0
             updates["review_fix_rounds"] = 0
-        retry_marker = f"{task.get('failure_reason') or ''}:{task.get('finished_at') or task.get('updated_at') or ''}"
-        key = idempotency_key or f"retry:{task_id}:{retry_marker}"
+        retry_marker = f"f{fail_tx_id}:{task.get('failure_reason') or ''}"
+        key = effective_idempotency_key or f"retry:{task_id}:{retry_marker}"
         return self.transition(
             task_id,
             "QUEUED",

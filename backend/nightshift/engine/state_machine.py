@@ -260,7 +260,12 @@ def _pid_is_running(pid: int) -> bool:
 class SingleInstanceLock:
     """File lock preventing multiple engine instances on the same project (BLUEPRINT 5d)."""
 
-    def __init__(self, project_id: str, lock_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        project_id: str,
+        lock_dir: Path | None = None,
+        stale_empty_seconds: float = 5.0,
+    ) -> None:
         self.project_id = project_id
         base_dir = lock_dir or (Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "NightShift" / "locks")
         base_dir.mkdir(parents=True, exist_ok=True)
@@ -269,6 +274,7 @@ class SingleInstanceLock:
         self.lock_file = base_dir / f"{lock_key}.lock"
         self._acquired = False
         self._nonce = uuid.uuid4().hex
+        self._stale_empty_seconds = float(stale_empty_seconds)
 
     @staticmethod
     def _parse_lock_content(raw: str) -> tuple[int, str] | None:
@@ -300,7 +306,7 @@ class SingleInstanceLock:
 
     def acquire(self) -> bool:
         expected_content = f"{os.getpid()}:{self._nonce}\n"
-        for _ in range(3):
+        for _ in range(5):
             try:
                 fd = os.open(
                     str(self.lock_file),
@@ -309,7 +315,34 @@ class SingleInstanceLock:
             except FileExistsError:
                 owner = self._read_lock_owner()
                 if owner is None:
-                    return False
+                    try:
+                        st = self.lock_file.stat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+                    if time.time() - st.st_mtime < self._stale_empty_seconds:
+                        return False
+                    try:
+                        st2 = self.lock_file.stat()
+                        current_raw = self.lock_file.read_text(encoding="utf-8")
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+                    if (
+                        st2.st_mtime != st.st_mtime
+                        or st2.st_size != st.st_size
+                        or self._parse_lock_content(current_raw) is not None
+                    ):
+                        continue
+                    try:
+                        self.lock_file.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+                    continue
                 old_pid, _ = owner
                 if _pid_is_running(old_pid):
                     return False
@@ -332,8 +365,14 @@ class SingleInstanceLock:
 
             try:
                 os.write(fd, expected_content.encode("utf-8"))
-            finally:
+            except BaseException:
                 os.close(fd)
+                try:
+                    self.lock_file.unlink()
+                except OSError:
+                    pass
+                return False
+            os.close(fd)
             self._acquired = True
             return True
         return False
@@ -1158,7 +1197,7 @@ class EngineStateMachine:
             t_id = str(task["id"])
             tok = self.task_orchestrator.acquire_lease(t_id, lease_seconds=self._lease_seconds)
             try:
-                epoch = len(self.store.list_task_transitions(t_id))
+                epoch = self._task_transition_epoch(t_id)
                 self._safe_task_transition(
                     t_id,
                     "BLOCKED",
@@ -1380,8 +1419,14 @@ class EngineStateMachine:
         )
 
     def _task_transition_epoch(self, task_id: str) -> int:
-        """Return a monotonic transition count for deterministic retry/block idempotency keys."""
-        return len(self.store.list_task_transitions(task_id))
+        """Return the count of completed retry/block cycles so same-cycle replays reuse keys."""
+        transitions = self.store.list_task_transitions(task_id)
+        return sum(
+            1
+            for tx in transitions
+            if tx.get("to_status") in ("BLOCKED", "FAILED")
+            or (tx.get("from_status") == "APPROVED" and tx.get("to_status") == "VERIFYING")
+        )
 
     def _safe_task_transition(
         self,
