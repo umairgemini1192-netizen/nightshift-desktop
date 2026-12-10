@@ -1477,3 +1477,87 @@ def test_g8_restart_replay_after_task_moved_on_is_noop(tmp_path: Path) -> None:
         assert after_retry_ci is not None and after_retry_ci["status"] == "REVIEWING"
         orch.release_lease(task["id"], tok)
 
+
+def _expire_and_retake(store: Store, orch: TaskOrchestrator, task_id: str, pid: int) -> str:
+    past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+    with store.connection:
+        store.connection.execute("UPDATE tasks SET lease_expires_at = ? WHERE id = ?", (past, task_id))
+    return orch.acquire_lease(task_id, worker_pid=pid, lease_seconds=600)
+
+
+@pytest.mark.parametrize("prior_status", ["pending", "ambiguous"])
+def test_release_prior_intent_invisible_blocks_second_publish_then_adopts(
+    tmp_path: Path, prior_status: str
+) -> None:
+    """A prior create intent with no visible release must not authorize a second publish across a
+    lease takeover; once the delayed release becomes visible it is adopted, never re-published."""
+    with Store(tmp_path / f"rel_delay_{prior_status}.db") as store:
+        store.migrate()
+        _, _, task = _setup_project_plan_phase_task(store, tmp_path)
+        orch = TaskOrchestrator(store)
+        tid = task["id"]
+        sha = "merge_delay"
+        create_key = f"release_create:{tid}:{sha}"
+        asset_key = f"release_asset_upload:{tid}:{sha}"
+        common: dict[str, Any] = {
+            "task_id": tid,
+            "merge_sha": sha,
+            "expected_asset_names": ["App.zip"],
+            "expected_checksums": {"App.zip": "abc"},
+        }
+
+        tok1 = orch.acquire_lease(tid, worker_pid=111, lease_seconds=600)
+        first = orch.reconcile_release_for_merge_sha(**common, lease_token=tok1, existing_releases=[])
+        assert first.action == "proceed"  # first worker may publish; the request is then in flight
+        if prior_status == "ambiguous":
+            for key in (create_key, asset_key):
+                orch.complete_remote_operation(key, status="ambiguous", result={}, lease_token=tok1)
+
+        tok2 = _expire_and_retake(store, orch, tid, 222)
+        second = orch.reconcile_release_for_merge_sha(**common, lease_token=tok2, existing_releases=[])
+        assert second.action == "blocked"
+        assert second.data["block_reason"] == "ambiguous_remote_operation"
+        assert store.get_remote_operation(create_key)["status"] == "ambiguous"
+        assert store.get_remote_operation(asset_key)["status"] == "ambiguous"
+
+        # Still invisible on a later reconcile: stays blocked, never proceeds.
+        again = orch.reconcile_release_for_merge_sha(**common, lease_token=tok2, existing_releases=[])
+        assert again.action == "blocked"
+
+        # Delayed visibility: the original request completes; reconcile adopts exactly that release.
+        visible = [
+            {
+                "tag": "v1.0.0-preview.9",
+                "body": f"Notes\n<!-- nightshift-merge-sha: {sha} -->",
+                "assets": [{"name": "App.zip"}, {"name": "SHA256SUMS.txt"}],
+                "checksums": {"App.zip": "abc"},
+            }
+        ]
+        adopted = orch.reconcile_release_for_merge_sha(**common, lease_token=tok2, existing_releases=visible)
+        assert adopted.action == "adopted_release"
+        assert adopted.data["tag"] == "v1.0.0-preview.9"
+        assert store.get_remote_operation(create_key)["status"] == "succeeded"
+        assert store.get_remote_operation(asset_key)["status"] == "succeeded"
+
+
+def test_release_prior_intent_lookup_error_then_invisible_stays_blocked(tmp_path: Path) -> None:
+    """An ambiguous lookup failure followed by an empty list on a new lease still blocks."""
+    with Store(tmp_path / "rel_delay_err.db") as store:
+        store.migrate()
+        _, _, task = _setup_project_plan_phase_task(store, tmp_path)
+        orch = TaskOrchestrator(store)
+        tid = task["id"]
+        common: dict[str, Any] = {"task_id": tid, "merge_sha": "m_err", "expected_asset_names": ["App.zip"]}
+        tok1 = orch.acquire_lease(tid, worker_pid=111, lease_seconds=600)
+        orch.reconcile_release_for_merge_sha(**common, lease_token=tok1, existing_releases=[])
+
+        def boom() -> list[dict[str, Any]]:
+            raise RuntimeError("api down")
+
+        r1 = orch.reconcile_release_for_merge_sha(**common, lease_token=tok1, release_list_lookup=boom)
+        assert r1.action == "blocked"
+        tok2 = _expire_and_retake(store, orch, tid, 222)
+        r2 = orch.reconcile_release_for_merge_sha(**common, lease_token=tok2, release_list_lookup=lambda: [])
+        assert r2.action == "blocked"
+        assert r2.data["block_reason"] == "ambiguous_remote_operation"
+

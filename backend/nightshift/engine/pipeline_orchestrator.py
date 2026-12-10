@@ -1340,6 +1340,38 @@ class TaskOrchestrator:
             if marker in str(r.get("body") or r.get("notes") or "") or r.get("merge_sha") == merge_sha
         ]
         if not matching:
+            # A pending/ambiguous row from an earlier attempt or lease means a publish request may
+            # still be in flight (or its result not yet visible). Absence of a visible release is not
+            # proof it never happened, so never authorize a second publish: stay blocked and let a
+            # later reconcile adopt the release once it becomes visible.
+            prior_intent = [
+                (key, row)
+                for key, row in ((create_op_key, existing_create), (asset_op_key, existing_asset))
+                if row is not None and str(row["status"]) in ("pending", "ambiguous")
+            ]
+            if prior_intent:
+                for key, row in (
+                    (create_op_key, existing_create),
+                    (asset_op_key, existing_asset),
+                ):
+                    if row is not None and str(row["status"]) == "succeeded":
+                        continue
+                    self.complete_remote_operation(
+                        key,
+                        status="ambiguous",
+                        result={"error": "prior release intent has no visible matching release yet"},
+                        lease_token=lease_token,
+                    )
+                return ReconcileResult(
+                    "blocked",
+                    f"An earlier release attempt for {merge_sha[:7]} may still complete and no matching "
+                    "release is visible yet; refusing to publish a second time.",
+                    {
+                        "block_reason": "ambiguous_remote_operation",
+                        "op_key": create_op_key,
+                        "asset_op_key": asset_op_key,
+                    },
+                )
             return ReconcileResult(
                 "proceed",
                 f"No release exists for {merge_sha[:7]}; safe to create.",

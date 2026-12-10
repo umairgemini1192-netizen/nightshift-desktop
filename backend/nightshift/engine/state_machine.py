@@ -3433,7 +3433,16 @@ class EngineStateMachine:
                         updates={"block_reason": block_reason, "block_detail": rel_reconcile.detail},
                         lease_token=effective_lease,
                     )
-                    self._park_phase(project.id, phase, reason=rel_reconcile.detail, next_step="Repair partial release with a fresh incremented tag")
+                    self._park_phase(
+                        project.id,
+                        phase,
+                        reason=rel_reconcile.detail,
+                        next_step=(
+                            "Reconcile GitHub release state before retrying release"
+                            if block_reason == "ambiguous_remote_operation"
+                            else "Repair partial release with a fresh incremented tag"
+                        ),
+                    )
                     return {"phase_id": phase.id, "title": phase.title, "runner": runner, "status": "PARKED", "detail": rel_reconcile.detail}
                 rel_op_key = str(rel_reconcile.data.get("op_key") or "")
                 asset_op_key = str(rel_reconcile.data.get("asset_op_key") or "")
