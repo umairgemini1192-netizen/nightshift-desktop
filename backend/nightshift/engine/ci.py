@@ -968,6 +968,23 @@ class CiPipelineManager:
                                         outcome="ok" if (rev_res.rc == 0 and not rev_res.timed_out and validated.valid) else "retry",
                                     )
 
+                        if rev_res.rc == 0 and not rev_res.timed_out and not validated.valid:
+                            # A line number past the end of a real file is a reviewer slip, not a reason to stop:
+                            # keep the finding with the line moved to the file's end and say so in its message.
+                            salvaged = parse_and_validate_review_output(
+                                rev_res.stdout or "",
+                                worktree_dir=worktree_dir,
+                                contract=task_contract,
+                                reviewer_engine=rev_engine_name,
+                                reviewer_provider=rev_provider,
+                                reviewer_tier=rev_tier,
+                                clamp_stale_lines=True,
+                            )
+                            if salvaged.valid:
+                                logger.warning("%s cited lines past the end of files; kept them at the file end",
+                                               rev_engine_name)
+                                validated = salvaged
+
                         if rev_res.rc != 0 or rev_res.timed_out or not validated.valid:
                             err_detail = "; ".join(validated.errors) if validated.errors else f"rc={rev_res.rc}"
                             return CiWatchResult(

@@ -816,8 +816,14 @@ def parse_and_validate_review_output(
     reviewer_engine: str = "",
     reviewer_provider: str = "",
     reviewer_tier: str = "",
+    clamp_stale_lines: bool = False,
 ) -> ValidatedReviewResult:
-    """Parse structured reviewer JSON and validate every ``file:line`` and ``omission`` citation."""
+    """Parse structured reviewer JSON and validate every ``file:line`` and ``omission`` citation.
+
+    With ``clamp_stale_lines`` a citation whose file exists but whose line is past the end of the file is not an
+    error: the line is moved to the file's last line and the message says what the reviewer originally cited.
+    The finding is kept, so a reviewer's slip in a line number can never stop a phase by itself.
+    """
     parsed = _extract_json_object(raw_output)
     if parsed is None:
         return ValidatedReviewResult(
@@ -904,11 +910,14 @@ def parse_and_validate_review_output(
                     errors.append(f"Omission finding #{idx + 1} cited line {raw_line} but {err}")
                     continue
                 if raw_line > line_count:
-                    errors.append(
-                        f"Omission finding #{idx + 1} cites {file_path}:{raw_line}, "
-                        f"but file has only {line_count} line(s)."
-                    )
-                    continue
+                    if not clamp_stale_lines:
+                        errors.append(
+                            f"Omission finding #{idx + 1} cites {file_path}:{raw_line}, "
+                            f"but file has only {line_count} line(s)."
+                        )
+                        continue
+                    message = f"(Reviewer cited line {raw_line}; the file has {line_count} lines.) {message}"
+                    raw_line = line_count
                 line_num = raw_line
             validated_findings.append(
                 ValidatedReviewFinding(
@@ -933,10 +942,13 @@ def parse_and_validate_review_output(
                 errors.append(f"Finding #{idx + 1}: {err}")
                 continue
             if raw_line > line_count:
-                errors.append(
-                    f"Finding #{idx + 1} cites {file_path}:{raw_line}, but file has only {line_count} line(s)."
-                )
-                continue
+                if not clamp_stale_lines:
+                    errors.append(
+                        f"Finding #{idx + 1} cites {file_path}:{raw_line}, but file has only {line_count} line(s)."
+                    )
+                    continue
+                message = f"(Reviewer cited line {raw_line}; the file has {line_count} lines.) {message}"
+                raw_line = line_count
             validated_findings.append(
                 ValidatedReviewFinding(
                     priority=priority,
