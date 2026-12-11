@@ -27,7 +27,7 @@ def save_stop_lesson(store: Store, phase_id: str, reason: str, next_step: str) -
         phase = store.get_phase(phase_id) or {}
         title = sanitize_excerpt(phase.get('title') or phase_id, 80)
         fix = sanitize_excerpt(next_step or 'Inspect the phase and resume', 160)
-        tags: dict[str, list[str]] = {'stage': ['stopped'], 'error_type': [category]}
+        tags: dict[str, list[str]] = {'stage': ['implement', 'ci_fix', 'review_fix'], 'error_type': [category]}
         project_id = phase.get('project_id')
         if project_id:
             tags['project'] = [str(project_id)]

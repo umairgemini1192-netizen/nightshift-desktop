@@ -35,3 +35,11 @@ def test_a_lesson_failure_never_blocks_the_park(tmp_path, monkeypatch):
         monkeypatch.setattr("nightshift.stop_lessons.LessonsLibrary.upsert", lambda *a, **k: 1 / 0)
         store.park_phase("p18", reason="x", next_step="y")
         assert store.get_parked("p18")
+
+
+def test_stop_lessons_reach_the_stages_that_read_lessons(tmp_path):
+    with _store(tmp_path) as store:
+        store.park_phase("p18", reason="Merge failed: conflict", next_step="Resolve merge conflict or checks")
+        library = LessonsLibrary(store)
+        for stage in ("implement", "ci_fix", "review_fix"):
+            assert library.select_relevant_lessons({"stage": [stage]}, 2000)
