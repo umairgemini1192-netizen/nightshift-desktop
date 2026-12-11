@@ -1434,6 +1434,9 @@ class Store:
                 (phase_id, reason, next_step, stacked_json, now),
             )
             self._conn.execute("UPDATE phases SET status = 'parked' WHERE id = ?", (phase_id,))
+        # Every stop leaves a lesson (what stopped, cause, fix). Best effort: never blocks the park.
+        from nightshift.stop_lessons import save_stop_lesson
+        save_stop_lesson(self, phase_id, reason, next_step)
 
     def unpark_phase(self, phase_id: str) -> None:
         with self._conn:

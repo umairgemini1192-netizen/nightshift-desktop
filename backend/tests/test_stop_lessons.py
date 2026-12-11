@@ -1,0 +1,37 @@
+from nightshift.lessons import LessonsLibrary
+from nightshift.store import Store
+
+
+def _store(tmp_path):
+    store = Store(tmp_path / "stop.db")
+    store.migrate()
+    store.create_project("project", "Project", "owner/repo", str(tmp_path))
+    store.create_plan("plan", "project", "Plan")
+    store.upsert_phase("p18", "plan", "Widget", "feat/widget", status="running", position=0)
+    return store
+
+
+def test_every_park_saves_a_lesson_with_cause_and_fix(tmp_path):
+    with _store(tmp_path) as store:
+        store.park_phase("p18", reason="Merge failed: conflict in app/x.py", next_step="Resolve merge conflict or checks")
+        lessons = LessonsLibrary(store).list_lessons()
+        assert len(lessons) == 1
+        lesson = lessons[0]
+        assert lesson["id"].startswith("stop-p18-")
+        assert "Resolve merge conflict or checks" in lesson["text"]
+        assert "conflict in app/x.py" in lesson["replay"]["untrusted_reason"]
+        assert "conflict in app/x.py" not in lesson["text"]
+
+
+def test_same_stop_twice_keeps_one_lesson(tmp_path):
+    with _store(tmp_path) as store:
+        for _ in range(3):
+            store.park_phase("p18", reason="No open PR found after implementation delivery", next_step="Open PR manually")
+        assert len(LessonsLibrary(store).list_lessons()) == 1
+
+
+def test_a_lesson_failure_never_blocks_the_park(tmp_path, monkeypatch):
+    with _store(tmp_path) as store:
+        monkeypatch.setattr("nightshift.stop_lessons.LessonsLibrary.upsert", lambda *a, **k: 1 / 0)
+        store.park_phase("p18", reason="x", next_step="y")
+        assert store.get_parked("p18")
