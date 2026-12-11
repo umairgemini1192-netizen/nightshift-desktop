@@ -43,3 +43,12 @@ def test_stop_lessons_reach_the_stages_that_read_lessons(tmp_path):
         library = LessonsLibrary(store)
         for stage in ("implement", "ci_fix", "review_fix"):
             assert library.select_relevant_lessons({"stage": [stage]}, 2000)
+
+
+def test_stop_lessons_carry_their_project(tmp_path):
+    with _store(tmp_path) as store:
+        store.park_phase("p18", reason="Merge failed: conflict", next_step="Resolve")
+        lesson = LessonsLibrary(store).list_lessons()[0]
+        assert lesson["tags"]["project"] == ["project"]
+        other = {"stage": ["implement"], "project": ["someone-else"]}
+        assert not LessonsLibrary(store).select_relevant_lessons(other, 2000)
