@@ -1,0 +1,45 @@
+"""Save a lesson whenever a phase stops, so the library learns from every park."""
+from __future__ import annotations
+
+import hashlib
+import logging
+
+from nightshift.lessons import ERROR_TAXONOMY, LessonsLibrary
+from nightshift.store import Store
+
+
+def save_stop_lesson(store: Store, phase_id: str, reason: str, next_step: str) -> str | None:
+    """Remember why a phase stopped: what stopped, the cause and the fix. Best effort; never raises.
+
+    The prompt text is fixed wording. The reason is untrusted data and lives only in ``replay``.
+    Returns the lesson id, or None when nothing could be saved.
+    """
+    try:
+        from nightshift.incidents import normalize_signature, sanitize_excerpt
+        from nightshift.ledger import classify_error
+
+        category = classify_error(str(reason or ''), detail=str(reason or ''))
+        if category not in ERROR_TAXONOMY or category == 'unclassified':
+            category = 'parked'
+        signature = normalize_signature(category, reason)
+        digest = hashlib.sha256(signature.encode('utf-8')).hexdigest()[:12]
+        lesson_id = f'stop-{phase_id}-{digest}'[:160]
+        phase = store.get_phase(phase_id) or {}
+        title = sanitize_excerpt(phase.get('title') or phase_id, 80)
+        fix = sanitize_excerpt(next_step or 'Inspect the phase and resume', 160)
+        tags: dict[str, list[str]] = {'stage': ['implement', 'ci_fix', 'review_fix'], 'error_type': [category]}
+        project_id = (store.get_plan(str(phase['plan_id'])) or {}).get('project_id') if phase.get('plan_id') else None
+        if project_id:
+            tags['project'] = [str(project_id)]
+        LessonsLibrary(store).upsert(
+            id=lesson_id,
+            kind='lesson',
+            text=f"'{title}' stopped ({category.replace('_', ' ')}). Suggested fix: {fix}."[:600],
+            tags=tags,
+            replay={'phase': phase_id, 'category': category, 'next_step': fix,
+                    'untrusted_reason': sanitize_excerpt(reason, 400)},
+        )
+        return lesson_id
+    except Exception:
+        logging.getLogger(__name__).warning('Could not save the stop lesson for %s.', phase_id, exc_info=True)
+        return None
