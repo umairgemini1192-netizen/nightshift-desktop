@@ -1334,3 +1334,33 @@ def test_existing_task_takes_the_phase_codex_review_setting(tmp_path: Path) -> N
         on = PhaseDefinition(id="p1", title="P1", branch="feat/sync", require_codex_review=True)
         task, _ = engine._ensure_pipeline_task(project, on, "plan_default")
         assert int(task["require_codex_review"]) == 1
+
+
+def test_stored_open_pr_is_rechecked_live_and_found_merged(tmp_path: Path) -> None:
+    """A PR stored as open that was merged later must be adopted as merged, not resumed at CI watch."""
+    with Store(tmp_path / "pr_stale.db") as store:
+        store.migrate()
+        orch = TaskOrchestrator(store)
+        _setup_task(store, task_id="t-stale", branch="feat/stale")
+        tok = orch.acquire_lease("t-stale")
+        first = orch.reconcile_pr_create(
+            task_id="t-stale", branch="feat/stale", lease_token=tok,
+            existing_prs=[{"number": 30, "state": "OPEN", "url": "https://gh/30", "headRefOid": "s30"}],
+        )
+        assert first.action == "adopted_open_pr"
+        merged_live = [{"number": 30, "state": "MERGED", "mergeCommit": {"oid": "m30"}}]
+        again = orch.reconcile_pr_create(
+            task_id="t-stale", branch="feat/stale", lease_token=tok, pr_list_lookup=lambda: merged_live,
+        )
+        assert again.action == "adopted_merged_pr"
+        # Still open live, or a failed lookup: the stored answer stands.
+        still = orch.reconcile_pr_create(
+            task_id="t-stale", branch="feat/stale", lease_token=tok,
+            pr_list_lookup=lambda: [{"number": 30, "state": "OPEN"}],
+        )
+        assert still.action == "adopted_open_pr"
+        def boom():
+            raise RuntimeError("offline")
+        assert orch.reconcile_pr_create(
+            task_id="t-stale", branch="feat/stale", lease_token=tok, pr_list_lookup=boom,
+        ).action == "adopted_open_pr"
