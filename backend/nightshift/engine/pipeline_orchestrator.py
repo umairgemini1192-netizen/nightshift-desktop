@@ -984,6 +984,16 @@ class TaskOrchestrator:
             stored = self._parse_result_json(existing)
             if str(stored.get("state", "")).upper() == "MERGED":
                 return ReconcileResult("adopted_merged_pr", f"Adopted already-merged PR #{stored.get('number')}", stored)
+            # The stored result is a snapshot from when the PR was created. The PR may have been merged since
+            # (by hand or by another tool), so check it live before treating it as still open.
+            if pr_list_lookup is not None:
+                try:
+                    for live in pr_list_lookup():
+                        if (str(live.get("state", "")).upper() == "MERGED"
+                                and str(live.get("number")) == str(stored.get("number"))):
+                            return ReconcileResult("adopted_merged_pr", f"Adopted already-merged PR #{live.get('number')}", dict(live))
+                except Exception:
+                    pass  # A failed lookup keeps the stored answer.
             return ReconcileResult("adopted_open_pr", f"Adopted existing open PR #{stored.get('number')}", stored)
 
         if existing is None:
