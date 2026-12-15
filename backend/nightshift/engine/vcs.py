@@ -2138,7 +2138,15 @@ class SubprocessGitGh:
         cmd.extend(["--repo", repo, "--title", title, "--notes", notes])
         if prerelease:
             cmd.append("--prerelease")
-        rc, out, err, _ = run_subprocess_with_timeout(cmd, timeout_seconds=180)
+        # An APK is far larger than 180 s allows on a home connection (a 187 MB debug APK timed out and left a
+        # draft release with only the checksum file). Allow time in proportion to what is uploaded.
+        total_mb = 0.0
+        for f in files:
+            try:
+                total_mb += Path(f).stat().st_size / (1024 * 1024)
+            except OSError:
+                pass
+        rc, out, err, _ = run_subprocess_with_timeout(cmd, timeout_seconds=max(600, int(180 + total_mb * 10)))
         return (rc == 0, out or err)
 
     def next_preview_tag(
