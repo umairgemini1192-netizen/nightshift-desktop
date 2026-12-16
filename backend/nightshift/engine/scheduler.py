@@ -390,7 +390,7 @@ class Scheduler:
             is_sb = bool(current_engine and current_engine != preferred_engine)
             reason = "Preferred engine available" + (" (fast switch-back)" if is_sb else "")
             if has_explicit_assignment:
-                self.store.record_router_decision(chosen=preferred_engine, reason=reason)
+                self.store.record_router_decision(chosen=preferred_engine, reason=reason, role="implementer", model=pref_model or "")
                 return EngineChoice(
                     engine=preferred_engine,
                     model=pref_model,
@@ -434,7 +434,7 @@ class Scheduler:
                 continue
             if self.is_engine_available(eng, mod):
                 reason = f"Priority list choice: {preferred_engine} unavailable or cooling down"
-                self.store.record_router_decision(chosen=eng, reason=reason)
+                self.store.record_router_decision(chosen=eng, reason=reason, role="implementer", model=mod or "")
                 return EngineChoice(
                     engine=eng,
                     model=mod,

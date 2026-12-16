@@ -11,7 +11,9 @@ import {
   Select,
   TextField,
 } from "../../design";
-import type { EngineItem, RouterDecision } from "../../bridge/types";
+import type { EngineInventoryRow, EngineItem, RouterDecision } from "../../bridge/types";
+import { InventoryTable } from "./InventoryTable";
+import { decisionRoleText } from "./decisionRole";
 import { dailyLimitText } from "./dailyLimit";
 import { useAppStore } from "../../app/store";
 
@@ -109,6 +111,7 @@ export default function EnginesQuotaPage() {
     "Claude is pinned last due to token cost; reserved for complex failovers.",
   );
   const [decisions, setDecisions] = useState<RouterDecision[]>([]);
+  const [inventory, setInventory] = useState<EngineInventoryRow[]>([]);
   const [chartData, setChartData] = useState<LedgerChartItem[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -147,11 +150,13 @@ export default function EnginesQuotaPage() {
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
-      const [engRes, ladderRes, ledgerRes] = await Promise.all([
+      const [engRes, ladderRes, ledgerRes, inventoryRes] = await Promise.all([
         bridge.call<EngineItem[]>("engines.list"),
         bridge.call<{ ladders: Record<string, LadderEntry[]>; pinnedNote: string }>("engines.getLadders"),
         bridge.call<{ routerDecisions: RouterDecision[]; chartData: LedgerChartItem[] }>("engines.getLedger"),
+        bridge.call<EngineInventoryRow[]>("engines.inventory").catch(() => [] as EngineInventoryRow[]),
       ]);
+      setInventory(inventoryRes ?? []);
 
       setEngines(engRes ?? []);
       setBudgets(
@@ -228,9 +233,16 @@ export default function EnginesQuotaPage() {
     try {
       await saveBudgetField(engineId, "weekly_percent", value);
       // A runner-wide row's cap changes the limit shown on its sibling rows: refresh the server's allowances.
-      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      const [fresh, freshInventory] = await Promise.all([
+        bridge.call<EngineItem[]>("engines.list"),
+        bridge.call<EngineInventoryRow[]>("engines.inventory").catch(() => null),
+      ]);
       if (fresh) {
         setEngines(fresh);
+      }
+      // A new budget can open or close roles in the "Who can do what" table, on sibling rows too.
+      if (freshInventory) {
+        setInventory(freshInventory);
       }
       pushToast({
         title: "Budget limit saved",
@@ -248,9 +260,16 @@ export default function EnginesQuotaPage() {
     setRunsErrors((prev) => ({ ...prev, [engineId]: "" }));
     try {
       await saveBudgetField(engineId, "max_runs_today", runs);
-      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      const [fresh, freshInventory] = await Promise.all([
+        bridge.call<EngineItem[]>("engines.list"),
+        bridge.call<EngineInventoryRow[]>("engines.inventory").catch(() => null),
+      ]);
       if (fresh) {
         setEngines(fresh);
+      }
+      // A new daily limit can open or close roles in the "Who can do what" table, on sibling rows too.
+      if (freshInventory) {
+        setInventory(freshInventory);
       }
       // Re-mount the field so it shows the saved (clamped, rounded) value, even if the server value is unchanged.
       setRunsRevision((prev) => ({ ...prev, [engineId]: (prev[engineId] ?? 0) + 1 }));
@@ -576,6 +595,14 @@ export default function EnginesQuotaPage() {
         </div>
       </section>
 
+      {/* Issue 96: who can do what, and why not */}
+      <section aria-label="Who can do what">
+        <InventoryTable
+          rows={inventory}
+          names={Object.fromEntries(engines.map((e) => [e.id, e.name]))}
+        />
+      </section>
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Failover Ladder Editor per category */}
         <section aria-labelledby="ladder-heading" className="lg:col-span-6">
@@ -681,6 +708,9 @@ export default function EnginesQuotaPage() {
                       <span className="font-semibold text-text-primary">{dec.step}</span>
                       <span className="font-mono text-text-muted">{dec.timestamp}</span>
                     </div>
+                    {decisionRoleText(dec) && (
+                      <span className="font-mono text-text-muted">{decisionRoleText(dec)}</span>
+                    )}
                     <div className="flex items-center gap-2">
                       <Badge tone="info">{dec.chosen}</Badge>
                       <span className="text-text-secondary line-clamp-2">{dec.reason}</span>
