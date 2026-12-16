@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,94 @@ from typing import Any
 MigrationFn = Callable[[sqlite3.Connection], None]
 
 GENESIS_HASH = "0" * 64
+
+
+class LeaseConflictError(RuntimeError):
+    """Raised when a task lease is missing, expired, or held by another worker."""
+
+
+class _LockedCursor:
+    """Thread-safe proxy around a ``sqlite3.Cursor`` serialized by ``Store._lock``."""
+
+    def __init__(self, cursor: sqlite3.Cursor, lock: threading.RLock) -> None:
+        self._cursor = cursor
+        self._lock = lock
+
+    def fetchone(self) -> Any:
+        with self._lock:
+            return self._cursor.fetchone()
+
+    def fetchmany(self, size: int | None = None) -> list[Any]:
+        with self._lock:
+            return self._cursor.fetchmany() if size is None else self._cursor.fetchmany(size)
+
+    def fetchall(self) -> list[Any]:
+        with self._lock:
+            return self._cursor.fetchall()
+
+    def __iter__(self) -> _LockedCursor:
+        return self
+
+    def __next__(self) -> Any:
+        with self._lock:
+            return next(self._cursor)
+
+    def close(self) -> None:
+        with self._lock:
+            self._cursor.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class _LockedConnection:
+    """Thread-safe proxy around a shared ``sqlite3.Connection`` serialized by an ``RLock``."""
+
+    def __init__(self, raw: sqlite3.Connection, lock: threading.RLock) -> None:
+        self._raw = raw
+        self._lock = lock
+
+    def __enter__(self) -> _LockedConnection:
+        self._lock.acquire()
+        try:
+            self._raw.__enter__()
+            return self
+        except BaseException:
+            self._lock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            return self._raw.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._lock.release()
+
+    def execute(self, sql: str, parameters: Any = ()) -> _LockedCursor:
+        with self._lock:
+            return _LockedCursor(self._raw.execute(sql, parameters), self._lock)
+
+    def executemany(self, sql: str, seq_of_parameters: Any) -> _LockedCursor:
+        with self._lock:
+            return _LockedCursor(self._raw.executemany(sql, seq_of_parameters), self._lock)
+
+    def executescript(self, sql_script: str) -> _LockedCursor:
+        with self._lock:
+            return _LockedCursor(self._raw.executescript(sql_script), self._lock)
+
+    def commit(self) -> None:
+        with self._lock:
+            self._raw.commit()
+
+    def rollback(self) -> None:
+        with self._lock:
+            self._raw.rollback()
+
+    def close(self) -> None:
+        with self._lock:
+            self._raw.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
 
 
 def _utc_now() -> str:
@@ -746,7 +835,66 @@ def _migration_015_ci_observations(conn: sqlite3.Connection) -> None:
     )""")
 
 
-def _migration_016_router_decision_roles(conn: sqlite3.Connection) -> None:
+def _migration_016_project_gate_ci_jobs(conn: sqlite3.Connection) -> None:
+    """Per-project quick check jobs that use the shorter gate minimum duration instead of the build one."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+    if columns and "gate_ci_jobs_json" not in columns:
+        conn.execute("ALTER TABLE projects ADD COLUMN gate_ci_jobs_json TEXT NOT NULL DEFAULT '[]'")
+
+
+def _migration_017_incidents_and_recovery_attempts(conn: sqlite3.Connection) -> None:
+    """Durable incident groups and recovery attempts (instrumentation only; nothing reads them to act).
+
+    ``incidents`` groups raw ``lesson_occurrences`` by failure signature; ``incident_occurrences`` links the two
+    so no fact is stored twice. ``recovery_attempts`` records what NightShift tried, with an outcome that only
+    ``VERIFIED`` evidence may mark successful. Free-text excerpts are stored as untrusted data columns.
+    """
+    conn.executescript("""
+        CREATE TABLE incidents (
+            id TEXT PRIMARY KEY,
+            signature TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            occurrence_count INTEGER NOT NULL DEFAULT 0,
+            project_id TEXT, phase_id TEXT, task_id TEXT,
+            untrusted_excerpt TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE incident_occurrences (
+            occurrence_id TEXT PRIMARY KEY REFERENCES lesson_occurrences(id),
+            incident_id TEXT NOT NULL REFERENCES incidents(id)
+        );
+        CREATE INDEX idx_incident_occurrences_incident ON incident_occurrences(incident_id);
+        CREATE TABLE recovery_attempts (
+            id TEXT PRIMARY KEY,
+            incident_id TEXT REFERENCES incidents(id),
+            mechanism TEXT NOT NULL,
+            remedy TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('STARTED', 'VERIFIED', 'FAILED', 'INCONCLUSIVE')),
+            idempotency_key TEXT NOT NULL UNIQUE,
+            project_id TEXT, phase_id TEXT, task_id TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            verification_method TEXT,
+            untrusted_evidence TEXT NOT NULL DEFAULT '',
+            CHECK(status <> 'VERIFIED' OR (verification_method IS NOT NULL AND verification_method <> ''))
+        );
+        CREATE INDEX idx_recovery_attempts_incident ON recovery_attempts(incident_id);
+        CREATE INDEX idx_recovery_attempts_status ON recovery_attempts(status);
+        CREATE TRIGGER incidents_no_delete BEFORE DELETE ON incidents BEGIN
+            SELECT RAISE(ABORT, 'incidents cannot be deleted');
+        END;
+        CREATE TRIGGER recovery_attempts_no_delete BEFORE DELETE ON recovery_attempts BEGIN
+            SELECT RAISE(ABORT, 'recovery attempts cannot be deleted');
+        END;
+        CREATE TRIGGER recovery_attempts_final_status BEFORE UPDATE OF status ON recovery_attempts
+        WHEN OLD.status <> 'STARTED' BEGIN
+            SELECT RAISE(ABORT, 'a finished recovery attempt cannot change outcome');
+        END;
+    """)
+
+
+def _migration_018_router_decision_roles(conn: sqlite3.Connection) -> None:
     """Record which role, provider and model each routing decision was for, so the app can show it."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='router_decisions'").fetchone():
         return
@@ -772,7 +920,9 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (13, "013_archive_request_reason", _migration_013_archive_request_reason),
     (14, "014_retire_and_dismiss", _migration_014_retire_and_dismiss),
     (15, "015_ci_observations", _migration_015_ci_observations),
-    (16, "016_router_decision_roles", _migration_016_router_decision_roles),
+    (16, "016_project_gate_ci_jobs", _migration_016_project_gate_ci_jobs),
+    (17, "017_incidents_and_recovery_attempts", _migration_017_incidents_and_recovery_attempts),
+    (18, "018_router_decision_roles", _migration_018_router_decision_roles),
 ]
 
 
@@ -783,14 +933,21 @@ class Store:
         self.db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._conn.execute("PRAGMA synchronous = NORMAL;")
+        self._lock = threading.RLock()
+        raw_conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
+        raw_conn.row_factory = sqlite3.Row
+        raw_conn.execute("PRAGMA busy_timeout = 5000;")
+        raw_conn.execute("PRAGMA foreign_keys = ON;")
+        raw_conn.execute("PRAGMA journal_mode = WAL;")
+        raw_conn.execute("PRAGMA synchronous = NORMAL;")
+        self._conn = _LockedConnection(raw_conn, self._lock)
 
     @property
-    def connection(self) -> sqlite3.Connection:
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    @property
+    def connection(self) -> Any:
         return self._conn
 
     def close(self) -> None:
@@ -881,6 +1038,7 @@ class Store:
         screenshot_manifest_path: str = "",
         screenshot_job_name: str = "",
         smoke_command: str = "",
+        gate_ci_jobs_json: str = "[]",
         smoke_timeout_seconds: int = 120,
         ladders_json: str = "{}",
         require_codex_review: bool = True,
@@ -898,8 +1056,8 @@ class Store:
                     min_gate_duration_seconds, min_build_duration_seconds,
                     screenshot_manifest_path, screenshot_job_name,
                     smoke_command, smoke_timeout_seconds, ladders_json, require_codex_review,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gate_ci_jobs_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id,
@@ -925,6 +1083,7 @@ class Store:
                     int(smoke_timeout_seconds),
                     ladders_json,
                     1 if require_codex_review else 0,
+                    gate_ci_jobs_json or "[]",
                     now,
                     now,
                 ),
@@ -1140,8 +1299,18 @@ class Store:
             if p is None:
                 raise KeyError(f"Phase not found: {phase_id}")
             return p
-        fields = ", ".join(f"{k} = ?" for k in kwargs)
-        values = list(kwargs.values()) + [phase_id]
+        status_val = kwargs.get("status")
+        set_parts = [f"{k} = ?" for k in kwargs]
+        values = list(kwargs.values())
+        if (
+            status_val is not None
+            and status_val not in ("pending", "merged", "skipped", "paused")
+            and "started_at" not in kwargs
+        ):
+            set_parts.append("started_at = COALESCE(started_at, ?)")
+            values.append(_utc_now())
+        fields = ", ".join(set_parts)
+        values.append(phase_id)
         with self._conn:
             self._conn.execute(f"UPDATE phases SET {fields} WHERE id = ?", values)
         row = self._conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
@@ -1276,6 +1445,9 @@ class Store:
                 (phase_id, reason, next_step, stacked_json, now),
             )
             self._conn.execute("UPDATE phases SET status = 'parked' WHERE id = ?", (phase_id,))
+        # Every stop leaves a lesson (what stopped, cause, fix). Best effort: never blocks the park.
+        from nightshift.stop_lessons import save_stop_lesson
+        save_stop_lesson(self, phase_id, reason, next_step)
 
     def unpark_phase(self, phase_id: str) -> None:
         with self._conn:
@@ -2011,12 +2183,14 @@ class Store:
         return task, contract
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return dict(row) if row is not None else None
 
     def get_task_by_branch(self, branch: str) -> dict[str, Any] | None:
-        row = self._conn.execute("SELECT * FROM tasks WHERE branch = ?", (branch,)).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE branch = ?", (branch,)).fetchone()
+            return dict(row) if row is not None else None
 
     def list_tasks_for_phase(self, phase_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -2074,18 +2248,20 @@ class Store:
         return [dict(r) for r in rows]
 
     def list_task_transitions(self, task_id: str) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM task_transitions WHERE task_id = ? ORDER BY id ASC",
-            (task_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM task_transitions WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_remote_operation(self, idempotency_key: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM remote_operations WHERE idempotency_key = ?",
-            (idempotency_key,),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM remote_operations WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def list_remote_operations(
         self,
@@ -2102,22 +2278,25 @@ class Store:
             clauses.append("op_kind = ?")
             params.append(op_kind)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM remote_operations {where} ORDER BY id ASC",
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM remote_operations {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_task_contract(self, contract_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute("SELECT * FROM task_contracts WHERE id = ?", (contract_id,)).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM task_contracts WHERE id = ?", (contract_id,)).fetchone()
+            return dict(row) if row is not None else None
 
     def get_latest_task_contract(self, task_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM task_contracts WHERE task_id = ? ORDER BY version DESC LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM task_contracts WHERE task_id = ? ORDER BY version DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def revise_task_contract(
         self,
@@ -2316,10 +2495,15 @@ class Store:
             raise KeyError(f"Unknown task_id: {task_id}")
         return updated
 
-    def update_task_fields(self, task_id: str, **fields: Any) -> dict[str, Any]:
-        """Update allowed mutable columns on a task row."""
+    def update_task_fields(
+        self,
+        task_id: str,
+        *,
+        lease_token: str | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Update allowed mutable non-status columns on a task row (status must use TaskOrchestrator.transition)."""
         allowed_cols = {
-            "status",
             "blocked_from_status",
             "risk_class",
             "require_codex_review",
@@ -2352,10 +2536,22 @@ class Store:
                 raise ValueError(f"Disallowed task column update: {key}")
             updates.append(f"{key} = ?")
             values.append(val)
-        values.append(task_id)
-        with self._conn:
-            self._conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", values)
-        updated = self.get_task(task_id)
+        with self._lock:
+            with self._conn:
+                if lease_token is not None:
+                    if not lease_token:
+                        raise LeaseConflictError(f"Missing lease_token for task {task_id}.")
+                    cur = self._conn.execute(
+                        f"UPDATE tasks SET {', '.join(updates)} WHERE id = ? AND lease_token = ?",
+                        values + [task_id, lease_token],
+                    )
+                    if cur.rowcount == 0:
+                        if self.get_task(task_id) is None:
+                            raise KeyError(f"Unknown task_id: {task_id}")
+                        raise LeaseConflictError(f"Stale or missing lease_token for task {task_id}.")
+                else:
+                    self._conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", values + [task_id])
+            updated = self.get_task(task_id)
         if updated is None:
             raise KeyError(f"Unknown task_id: {task_id}")
         return updated

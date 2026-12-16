@@ -22,12 +22,15 @@ from nightshift.engine.ci_recovery import (
     failure_signature,
 )
 from nightshift.engine.lesson_prompts import append_lessons, reviewer_standards, task_context
+from nightshift.incidents import SafeRecorder
 from nightshift.events import Event, EventBus, timed_activity
+from nightshift.store import LeaseConflictError
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
 from nightshift.engine.pipeline_economics import PipelineEconomics
 from nightshift.engine.pipeline_review import (
     ValidatedReviewResult,
     build_isolated_review_prompt,
+    changed_file_line_counts,
     classify_task_risk,
     parse_and_validate_review_output,
     select_independent_reviewer,
@@ -208,10 +211,21 @@ class CiPipelineManager:
         if self.scheduler.router is not None and runners:
             self.scheduler.router.register_runners(runners)
 
-    def push_fixer_work(self, worktree_dir: Path, branch: str, label: str) -> None:
+    def push_fixer_work(
+        self,
+        worktree_dir: Path,
+        branch: str,
+        label: str,
+        *,
+        before_push: Callable[[], None] | None = None,
+    ) -> None:
         """Commit and push a fixer's work, since a fixer without GitHub access only commits locally."""
         try:
+            if before_push is not None:
+                before_push()
             self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: {label}")
+        except LeaseConflictError:
+            raise
         except Exception as exc:  # a failed push (e.g. flaky network) must not abort the heal loop
             logger.warning("Could not push %s: %s", label, exc)
 
@@ -363,19 +377,23 @@ class CiPipelineManager:
         """Remember a failure that several fix rounds and engines could not fix, for later prompts."""
         lesson_id = f"ci-stall-{phase_id}-{signature}"
         try:
+            from nightshift.incidents import sanitize_excerpt
             from nightshift.lessons import LessonsLibrary
 
             tried = ", ".join(engines) or "the fixers"
             LessonsLibrary(self.store).upsert(
                 id=lesson_id,
                 kind="lesson",
+                # The prompt text is fixed wording from NightShift. The failing log line is untrusted data: it is
+                # kept in ``replay`` (never rendered into prompts), not in the text.
                 text=(
-                    f"CI fixes for '{phase_title}' stalled on the same failure ({_first_error(failed_log)}); "
+                    f"CI fixes for '{phase_title}' stalled on the same failure; "
                     f"{tried} could not fix it by changing code. Read the failing test and the code under test "
                     "together before editing: the test setup or the plan itself may be wrong."
                 )[:600],
                 tags={"stage": ["ci_fix"]},
-                replay={"phase": phase_id, "signature": signature},
+                replay={"phase": phase_id, "signature": signature,
+                        "untrusted_excerpt": sanitize_excerpt(_first_error(failed_log))},
             )
         except Exception as exc:
             logger.warning("Could not save the stall lesson %s: %s", lesson_id, exc)
@@ -511,6 +529,7 @@ class CiPipelineManager:
         require_codex_review: bool | None = None,
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
         on_ci_observation: Callable[[list[CiObservation]], None] | None = None,
+        before_push: Callable[[], None] | None = None,
     ) -> CiWatchResult:
         """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
 
@@ -819,6 +838,7 @@ class CiPipelineManager:
 
                         # Strict input isolation: raw diff + frozen contract ONLY (no PR narrative)
                         review_prompt = build_isolated_review_prompt(
+                            file_line_counts=changed_file_line_counts(diff_text, worktree_dir),
                             contract_canonical_json=contract_json,
                             raw_diff=diff_text,
                             head_sha=checked_sha,
@@ -840,6 +860,7 @@ class CiPipelineManager:
                         if (rev_res.rc != 0 or rev_res.timed_out or not validated.valid) and not rev_res.timed_out:
                             retry_errors = validated.errors or [f"Reviewer exited with rc={rev_res.rc}"]
                             retry_prompt = build_isolated_review_prompt(
+                                file_line_counts=changed_file_line_counts(diff_text, worktree_dir),
                                 contract_canonical_json=contract_json,
                                 raw_diff=diff_text,
                                 head_sha=checked_sha,
@@ -898,8 +919,20 @@ class CiPipelineManager:
                                 rev_provider = provider_for_engine(alt_name)
                                 rev_tier = tier_for_engine(alt_name, explicit_tier=engine_tiers_lookup.get(alt_name) or None)
                                 rev_t2 = active_time()
-                                rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
-                                await asyncio.sleep(0)
+                                handoff_attempt = SafeRecorder(self.store).begin(
+                                    "M3_reviewer_handoff", f"hand the review to {alt_name}", category="invalid_output",
+                                    value="invalid_review_output", excerpt="the first reviewer's output was invalid",
+                                    phase_id=phase_id, task_id=task_id_val,
+                                )
+                                try:
+                                    rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
+                                    await asyncio.sleep(0)
+                                except BaseException:
+                                    # A pause cancels the phase task mid-review; close the attempt before propagating.
+                                    SafeRecorder(self.store).finish(
+                                        handoff_attempt, "INCONCLUSIVE", evidence="review cancelled by pause or stop",
+                                    )
+                                    raise
                                 rev_elapsed = round(rev_elapsed + (active_time() - rev_t2), 3)
                                 validated = parse_and_validate_review_output(
                                     rev_res.stdout or "",
@@ -908,6 +941,15 @@ class CiPipelineManager:
                                     reviewer_engine=rev_engine_name,
                                     reviewer_provider=rev_provider,
                                     reviewer_tier=rev_tier,
+                                )
+                                # A valid review from another AI is delivery, not proof the phase is fixed: the
+                                # downstream gates still decide, so the attempt stays INCONCLUSIVE until a verifier exists.
+                                handoff_ok = rev_res.rc == 0 and not rev_res.timed_out and validated.valid
+                                SafeRecorder(self.store).finish(
+                                    handoff_attempt,
+                                    "INCONCLUSIVE" if handoff_ok else "FAILED",
+                                    evidence=("valid review output; downstream verdict not yet verified" if handoff_ok
+                                              else "the second reviewer's output was also unusable"),
                                 )
                                 if task_id_val:
                                     alt_raw = rev_res.stdout if rev_res.rc == 0 else rev_res.stderr
@@ -925,6 +967,23 @@ class CiPipelineManager:
                                         wall_seconds=round(active_time() - rev_t2, 3),
                                         outcome="ok" if (rev_res.rc == 0 and not rev_res.timed_out and validated.valid) else "retry",
                                     )
+
+                        if rev_res.rc == 0 and not rev_res.timed_out and not validated.valid:
+                            # A line number past the end of a real file is a reviewer slip, not a reason to stop:
+                            # keep the finding with the line moved to the file's end and say so in its message.
+                            salvaged = parse_and_validate_review_output(
+                                rev_res.stdout or "",
+                                worktree_dir=worktree_dir,
+                                contract=task_contract,
+                                reviewer_engine=rev_engine_name,
+                                reviewer_provider=rev_provider,
+                                reviewer_tier=rev_tier,
+                                clamp_stale_lines=True,
+                            )
+                            if salvaged.valid:
+                                logger.warning("%s cited lines past the end of files; kept them at the file end",
+                                               rev_engine_name)
+                                validated = salvaged
 
                         if rev_res.rc != 0 or rev_res.timed_out or not validated.valid:
                             err_detail = "; ".join(validated.errors) if validated.errors else f"rc={rev_res.rc}"
@@ -1068,7 +1127,9 @@ class CiPipelineManager:
                                     wall_seconds=round(active_time() - fix_t0, 3),
                                     outcome="ok" if fix_res.rc == 0 else "retry",
                                 )
-                            self.push_fixer_work(worktree_dir, branch, f"review fix round {round_num + 1}")
+                            self.push_fixer_work(
+                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+                            )
                             continue
 
                         verified_reviewer_engine = rev_engine_name
@@ -1148,7 +1209,9 @@ class CiPipelineManager:
                                 all_contributing_providers.add(fix_prov)
                             await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
                             await asyncio.sleep(0)
-                            self.push_fixer_work(worktree_dir, branch, f"review fix round {round_num + 1}")
+                            self.push_fixer_work(
+                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+                            )
                             # Re-verify CI after review fix
                             continue
 
@@ -1419,10 +1482,9 @@ class CiPipelineManager:
             sha_after = self.vcs.remote_branch_sha(local_repo, branch)
             if not sha_after or sha_after == sha_before:
                 # Try checkpointing uncommitted work if runner forgot to push
-                try:
-                    self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: auto-fix round {round_num + 1}")
-                except Exception as exc:  # a failed checkpoint (e.g. flaky network) must not abort the heal loop
-                    logger.warning("Could not checkpoint auto-fix round %s: %s", round_num + 1, exc)
+                self.push_fixer_work(
+                    worktree_dir, branch, f"auto-fix round {round_num + 1}", before_push=before_push
+                )
             self.sync_pr_body(repo, pr_number, worktree_dir)
 
         return CiWatchResult(

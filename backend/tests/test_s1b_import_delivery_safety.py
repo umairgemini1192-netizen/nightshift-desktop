@@ -701,8 +701,10 @@ def test_deck_offers_combined_governance_approval_with_exact_head(tmp_path: Path
 
     store = _make_store(tmp_path)
     _proj, task, _contract = _seed_project_and_task(store, tmp_path)
+    with store.connection:
+        store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", (str(task["id"]),))
     store.update_task_fields(
-        str(task["id"]), status="BLOCKED", blocked_from_status="REVIEWING", head_sha="abc1234def",
+        str(task["id"]), blocked_from_status="REVIEWING", head_sha="abc1234def",
         block_reason="awaiting_combined_governance_approval", block_detail="Combined PR", pr_number=35,
     )
     deck = generate_deck_data(store, "owner/repo")

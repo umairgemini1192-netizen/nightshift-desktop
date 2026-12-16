@@ -519,8 +519,9 @@ def test_pr_body_cannot_satisfy_merge_gate_or_resume(tmp_path: Path) -> None:
 
         # TaskOrchestrator.resume_from_blocked must also reject pr_body evidence!
         orch = TaskOrchestrator(store)
-        orch.transition("t-prbody", "RUNNING", idempotency_key="r1", reason="start")
-        orch.transition("t-prbody", "VERIFYING", idempotency_key="r2", reason="pr", updates={"head_sha": "sha_pr_1", "pr_number": 5})
+        tok_pr = orch.acquire_lease("t-prbody")
+        orch.transition("t-prbody", "RUNNING", idempotency_key="r1", reason="start", lease_token=tok_pr)
+        orch.transition("t-prbody", "VERIFYING", idempotency_key="r2", reason="pr", updates={"head_sha": "sha_pr_1", "pr_number": 5}, lease_token=tok_pr)
         store.record_evidence(
             task_id="t-prbody",
             contract_sha256=contract["contract_sha256"],
@@ -530,8 +531,8 @@ def test_pr_body_cannot_satisfy_merge_gate_or_resume(tmp_path: Path) -> None:
             duration_seconds=40.0,
             verified=True,
         )
-        orch.transition("t-prbody", "REVIEWING", idempotency_key="r3", reason="rev")
-        orch.transition("t-prbody", "BLOCKED", idempotency_key="r4", reason="awaiting_owner_approval")
+        orch.transition("t-prbody", "REVIEWING", idempotency_key="r3", reason="rev", lease_token=tok_pr)
+        orch.transition("t-prbody", "BLOCKED", idempotency_key="r4", reason="awaiting_owner_approval", lease_token=tok_pr)
         with pytest.raises(InvalidTransitionError, match="verified CI evidence missing"):
             orch.resume_from_blocked("t-prbody", current_head_sha="sha_pr_1", owner_approved_by="owner")
 

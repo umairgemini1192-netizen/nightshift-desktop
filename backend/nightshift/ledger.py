@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from typing import Any
 
 from nightshift.lessons import ERROR_TAXONOMY
@@ -147,14 +148,57 @@ _ERROR_ALIASES = {
 }
 
 
-def classify_error(value: str, *, source: str = '') -> str:
-    """Classify a recorded event kind, reason, guard, or outcome conservatively."""
+# Added with the incident log. They are consulted only after every rule above has declined, so no value that was
+# classified before can change category (tests/test_classifier_compat.py pins this). Specific values come first,
+# then wording found in the event or reason text, then the generic event kinds that carry no reason of their own.
+_SPECIFIC_ALIASES = {
+    'gate_blocked': ('no_independent_reviewer', 'no_look_reviewer', 'look_review_failed',
+                     'suspicious_zero_duration_check', 'awaiting_owner_approval'),
+    'internet': ('preflight_backoff', 'ci_results_unreadable', 'evidence_download_failed', 'evidence_publish_failed',
+                 'evidence_body_failed', 'evidence_rerun_failed', 'evidence_step_failed', 'pr_reconcile_blocked',
+                 'ambiguous_remote_operation'),
+    'quota': ('quota_waiting', 'no_fixer_available'),
+    'invalid_output': ('invalid_review_output',),
+    'merge_conflict': ('base_branch_moved',),
+}
+_TEXT_RULES = (
+    ('invalid_output', ('not valid json', 'output invalid', 'output is not valid')),
+    ('gate_blocked', ('independent reviewer', 'ci evidence rejected', 'owner approval')),
+    ('quota', ('token budget exceeded', 'budget exceeded', 'no eligible engine', 'cooling down')),
+    ('internet', ('pre-flight failed', 'gh pr list failed', 'api error', 'could not publish screenshot evidence', 'ls-remote')),
+    ('merge_conflict', ('merge failed', 'merge conflict')),
+    ('timeout', ('timed out',)),
+)
+_GENERIC_ALIASES = {
+    'parked': ('phase_parked',),
+    'recovery': ('task_recovered',),
+    'circuit_breaker': ('circuit_breaker_tripped',),
+    'configuration': ('routing_conflict', 'token_optimizer_warning', 'token_optimizer_isolation_probe', 'digest_failed'),
+}
+
+
+def classify_error(value: str, *, source: str = '', detail: str = '') -> str:
+    """Classify a recorded event kind, reason, guard, or outcome conservatively.
+
+    ``detail`` is optional free text from the same record (an event's text). It only helps values the older
+    rules could not classify; it never changes a category those rules already assigned.
+    """
     normalized = value.strip().casefold().replace('.', '_').replace('-', '_').replace(' ', '_')
     for category, aliases in _ERROR_ALIASES.items():
         if normalized in aliases:
             return category
     if source == 'guard' and normalized:
         return 'gate_blocked'
+    for category, aliases in _SPECIFIC_ALIASES.items():
+        if normalized in aliases:
+            return category
+    text = f'{value} {detail}'.casefold()
+    for category, phrases in _TEXT_RULES:
+        if any(phrase in text for phrase in phrases):
+            return category
+    for category, aliases in _GENERIC_ALIASES.items():
+        if normalized in aliases:
+            return category
     return 'unclassified'
 
 
@@ -166,7 +210,9 @@ def classify_errors(records: list[dict[str, Any]]) -> dict[str, list[dict[str, A
     classified: list[dict[str, Any]] = []
     unclassified: list[dict[str, Any]] = []
     for record in records:
-        item = dict(record, error_type=classify_error(str(record.get('value') or ''), source=str(record.get('source') or '')))
+        detail = record.get('record')
+        detail = str(detail.get('plain_text') or '') if isinstance(detail, dict) and record.get('source') == 'event' else ''
+        item = dict(record, error_type=classify_error(str(record.get('value') or ''), source=str(record.get('source') or ''), detail=detail))
         (unclassified if item['error_type'] == 'unclassified' else classified).append(item)
     return {'classified': classified, 'unclassified': unclassified}
 
@@ -336,12 +382,26 @@ def record_run_lesson_occurrences(store: Store, run_start_id: int) -> None:
         occurrence_id = 'ledger:' + hashlib.sha256(key.encode('utf-8')).hexdigest()
         previous = grouped.get(occurrence_id)
         if previous is None or when < _time(previous[1]):
-            grouped[occurrence_id] = (tag, when.isoformat())
+            excerpt = record.get('plain_text') if item['source'] == 'event' else item.get('value')
+            grouped[occurrence_id] = (tag, when.isoformat(), str(item.get('value') or ''), phase, excerpt or '')
     with store.connection:
-        for occurrence_id, (tag, timestamp) in grouped.items():
+        for occurrence_id, (tag, timestamp, _value, _phase, _excerpt) in grouped.items():
             store.connection.execute(
                 'INSERT OR IGNORE INTO lesson_occurrences (id, tag, occurred_at) VALUES (?, ?, ?)',
                 (occurrence_id, tag, timestamp))
+    _link_incidents(store, grouped)
+
+
+def _link_incidents(store: Store, grouped: dict[str, tuple[str, str, str, str | None, Any]]) -> None:
+    """Group the recorded occurrences into incidents. A failure here never loses the occurrences above."""
+    try:
+        from nightshift.incidents import IncidentLog
+        log = IncidentLog(store)
+        for occurrence_id, (tag, timestamp, value, phase, excerpt) in grouped.items():
+            incident_id = log.upsert_incident(tag, value, excerpt=excerpt, phase_id=phase, seen_at=timestamp)
+            log.link_occurrence(occurrence_id, incident_id)
+    except Exception:
+        logging.getLogger(__name__).warning('Could not group occurrences into incidents.', exc_info=True)
 
 
 def time_errors_text(summary: dict[str, Any]) -> str:

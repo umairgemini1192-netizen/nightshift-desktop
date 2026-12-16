@@ -1294,7 +1294,9 @@ async def test_owner_pause_checkpoints_and_preserves_stage(tmp_path, monkeypatch
     entered = asyncio.Event()
 
     async def wait_in_stage(**kwargs):
-        store.update_task_fields(task["id"], status=stage, attempt_count=2)
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = ? WHERE id = ?", (stage, task["id"]))
+        store.update_task_fields(task["id"], attempt_count=2)
         store.update_phase("p8f", status={"RUNNING": "implementing", "VERIFYING": "watching_ci", "REVIEWING": "REVIEWING (fake)"}[stage])
         entered.set()
         await asyncio.Event().wait()

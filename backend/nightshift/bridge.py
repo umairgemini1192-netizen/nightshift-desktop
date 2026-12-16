@@ -122,6 +122,31 @@ class BridgeAPI:
                 self._engine.request_pause()
             self._run_thread.join()
 
+    def _record_run_crash(self, exc: BaseException) -> None:
+        """Say why a run crashed, in the event and in logs/run-crash.log: the packaged app has no console."""
+        import traceback
+
+        from nightshift.engine.verify import redact_secrets
+
+        # Errors can carry credentials (an authenticated remote URL, a token): redact before anything is kept.
+        detail = redact_secrets(f"{type(exc).__name__}: {exc}".strip())
+        if len(detail) > 300:
+            detail = detail[:297] + "..."
+        trace = redact_secrets("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        try:
+            log_dir = Path(self._store.db_path).parent / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with open(log_dir / "run-crash.log", "a", encoding="utf-8") as fh:
+                fh.write(f"=== {datetime.now().isoformat(timespec='seconds')} ==={chr(10)}{trace}{chr(10)}")
+        except OSError:
+            logger.warning("Could not write the run crash log", exc_info=True)
+        self._events.emit(Event(
+            kind="run.failed",
+            plain_text=f"The run stopped unexpectedly ({detail}). Night-Shift will try to continue it.",
+            level="error",
+            payload={"error": detail, "traceback": trace[-4000:]},
+        ))
+
     def _wait_for_restart(self, project_id: str, store: Store | None = None) -> bool:
         """Wait for transient pauses and the daily crash limit without consuming retries."""
         store = store or self._store
@@ -245,6 +270,20 @@ class BridgeAPI:
             out["required_artifacts_by_job_json"] = json.dumps(
                 {str(k): [str(v) for v in vals] for k, vals in parsed.items() if isinstance(vals, list)}
             )
+
+        if "gate_ci_jobs" in p_data or "gate_ci_jobs_json" in p_data:
+            raw_gate = p_data.get("gate_ci_jobs", p_data.get("gate_ci_jobs_json"))
+            if raw_gate is None or raw_gate == "":
+                gate_list: list[Any] = []
+            elif isinstance(raw_gate, list):
+                gate_list = raw_gate
+            elif isinstance(raw_gate, str):
+                gate_list = json.loads(raw_gate)
+                if not isinstance(gate_list, list):
+                    raise ValueError("gate_ci_jobs must be a JSON array")
+            else:
+                raise TypeError("gate_ci_jobs must be a list, JSON array string, or null")
+            out["gate_ci_jobs_json"] = json.dumps([str(j).strip() for j in gate_list if str(j).strip()])
 
         if "min_gate_duration_seconds" in p_data and p_data["min_gate_duration_seconds"] is not None:
             out["min_gate_duration_seconds"] = float(p_data["min_gate_duration_seconds"])
@@ -632,9 +671,9 @@ class BridgeAPI:
                                         config, phases, plan_id=plan["id"], reset_breaker=reset_breaker
                                     )
                                 )
-                            except Exception:
+                            except Exception as exc:
                                 logger.exception("Plan execution failed; scheduling recovery")
-                                self._events.emit(Event(kind="run.failed", plain_text="The run stopped unexpectedly. Night-Shift will try to continue it.", level="error"))
+                                self._record_run_crash(exc)
                                 automatic = True
                                 continue
                             reasons = {task.get("block_reason") for task in recovery_store.list_tasks(status="BLOCKED", project_id=project_id)}
@@ -1916,11 +1955,14 @@ class BridgeAPI:
                 from nightshift.engine.pipeline_orchestrator import InvalidTransitionError, TaskOrchestrator
 
                 try:
-                    updated = TaskOrchestrator(self._store).resume_from_blocked(
+                    orch = TaskOrchestrator(self._store)
+                    block_tx_id = orch.latest_status_transition_id(task_id, "BLOCKED")
+                    updated = orch.resume_from_blocked(
                         task_id,
                         current_head_sha=head_sha,
                         owner_approved_by=approved_by,
                         actor=approved_by,
+                        idempotency_key=f"owner-approve-resume:{task_id}:{head_sha}:b{block_tx_id}",
                     )
                 except InvalidTransitionError as exc:
                     return {"ok": False, "error": str(exc)}

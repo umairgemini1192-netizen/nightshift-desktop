@@ -34,25 +34,44 @@ DEFAULT_NIGHTSHIFT_REQUIRED_JOBS: tuple[str, ...] = (
     "desktop-package",
 )
 
-def resolve_required_ci_jobs(raw: Any) -> tuple[list[str], str]:
+# The built-in job list names Night-Shift's own CI. Another repository never runs those jobs, so the
+# default applies only to Night-Shift's repository; anything else must name its own jobs.
+NIGHTSHIFT_REPO_SUFFIX = "/nightshift-desktop"
+
+
+def default_jobs_apply(repo: str | None) -> bool:
+    """True when the built-in Night-Shift job list fits ``repo`` (or the repo is not known)."""
+    name = (repo or "").strip().lower().rstrip("/")
+    if name.endswith(".git"):
+        name = name[:-4]
+    return not name or name.endswith(NIGHTSHIFT_REPO_SUFFIX) or "/" not in name
+
+
+def resolve_required_ci_jobs(raw: Any, repo: str | None = None) -> tuple[list[str], str]:
     """Resolve a project's required CI jobs; the single resolution shared by the merge gate and the ledger.
 
     Returns ``(jobs, source)``. ``source`` is "default" when nothing usable is configured (absent, blank or
     unreadable: the built-in list applies), "project" for a configured non-empty list, and "empty" for an
     explicitly configured empty list. An empty list is kept empty: the gate then fails closed with
-    ``no_required_jobs_configured`` instead of falling back to the defaults.
+    ``no_required_jobs_configured`` instead of falling back to the defaults. For a repository other
+    than Night-Shift's own (``repo``), nothing configured also resolves to empty: the built-in list names
+    jobs that repository never runs, so falling back to it parks every phase on "job not found".
     """
-    default = list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)
+    if not default_jobs_apply(repo):
+        default: list[str] = []
+        default_source = "empty"
+    else:
+        default, default_source = list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS), "default"
     if raw is None or raw == "":
-        return default, "default"
+        return default, default_source
     parsed: Any = raw
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
         except Exception:
-            return default, "default"
+            return default, default_source
         if not isinstance(parsed, list):
-            return default, "default"
+            return default, default_source
     jobs = [str(j) for j in parsed]
     return jobs, ("project" if jobs else "empty")
 
@@ -280,7 +299,10 @@ def validate_ci_evidence(
         return EvidenceValidationResult(
             verified=False,
             rejection_reason="no_required_jobs_configured",
-            details=["Cannot verify CI evidence with an empty required_jobs list."],
+            details=[
+                "This project has no required CI jobs set, so its CI cannot be checked. "
+                "Set the project's required CI jobs to the job names its own CI runs (for example android-build)."
+            ],
         )
 
     if require_base_sha_match and (not expected_base_sha or not current_base_sha):

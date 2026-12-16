@@ -144,7 +144,7 @@ def _ci_requirements(project: dict[str, Any] | None) -> dict[str, Any]:
     """
     if not project:
         return {"jobs": [], "source": "unknown"}
-    jobs, source = resolve_required_ci_jobs(project.get("required_ci_jobs_json"))
+    jobs, source = resolve_required_ci_jobs(project.get("required_ci_jobs_json"), str(project.get("repo") or ""))
     return {"jobs": jobs, "source": source}
 
 

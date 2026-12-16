@@ -638,6 +638,17 @@ REVIEW_OUTPUT_SCHEMA_DOC = """{
 }"""
 
 
+def changed_file_line_counts(raw_diff: str, worktree_dir: Path) -> dict[str, int]:
+    """Line counts of the files a diff touches, so reviewers cite lines that exist."""
+    counts: dict[str, int] = {}
+    for match in re.finditer(r"^\+\+\+ b/(.+)$", raw_diff, flags=re.MULTILINE):
+        path = match.group(1).strip()
+        exists, line_count, _ = _count_file_lines_safe(worktree_dir, path)
+        if exists:
+            counts[path] = line_count
+    return counts
+
+
 def build_isolated_review_prompt(
     *,
     contract_canonical_json: str,
@@ -646,6 +657,7 @@ def build_isolated_review_prompt(
     max_diff_chars: int = 60000,
     retry_validation_errors: list[str] | None = None,
     standards_section: str = "",
+    file_line_counts: dict[str, int] | None = None,
 ) -> str:
     """Build a strictly input-isolated independent reviewer prompt (AGENT_PIPELINE §9.2).
 
@@ -671,6 +683,14 @@ def build_isolated_review_prompt(
         )
 
     standards_block = f"SHARED REVIEW STANDARDS:\n{standards_section}\n" if standards_section else ""
+    limits_block = ""
+    if file_line_counts:
+        rows = "\n".join(f"- {path}: {count} lines" for path, count in sorted(file_line_counts.items()))
+        limits_block = (
+            "CITATION LIMITS (line counts of changed files in the checked-out worktree; cite whole-file "
+            "line numbers, not positions inside the diff):\n"
+            f"{rows}\n\n"
+        )
     return (
         f"You are an independent cross-provider code reviewer inspecting a repository checkout{sha_note}.\n"
         "You have READ-ONLY access to the checked-out worktree to verify callers and context.\n"
@@ -680,6 +700,7 @@ def build_isolated_review_prompt(
         "RAW GIT DIFF:\n"
         f"```diff\n{packed_diff}\n```\n\n"
         f"{standards_block}"
+        f"{limits_block}"
         "REVIEW RULES:\n"
         "- P1 = blocking defect (bug, crash, data loss, security/privacy flaw, broken accessibility, "
         "trust-boundary bypass, or missing acceptance criterion).\n"
@@ -795,8 +816,14 @@ def parse_and_validate_review_output(
     reviewer_engine: str = "",
     reviewer_provider: str = "",
     reviewer_tier: str = "",
+    clamp_stale_lines: bool = False,
 ) -> ValidatedReviewResult:
-    """Parse structured reviewer JSON and validate every ``file:line`` and ``omission`` citation."""
+    """Parse structured reviewer JSON and validate every ``file:line`` and ``omission`` citation.
+
+    With ``clamp_stale_lines`` a citation whose file exists but whose line is past the end of the file is not an
+    error: the line is moved to the file's last line and the message says what the reviewer originally cited.
+    The finding is kept, so a reviewer's slip in a line number can never stop a phase by itself.
+    """
     parsed = _extract_json_object(raw_output)
     if parsed is None:
         return ValidatedReviewResult(
@@ -883,11 +910,14 @@ def parse_and_validate_review_output(
                     errors.append(f"Omission finding #{idx + 1} cited line {raw_line} but {err}")
                     continue
                 if raw_line > line_count:
-                    errors.append(
-                        f"Omission finding #{idx + 1} cites {file_path}:{raw_line}, "
-                        f"but file has only {line_count} line(s)."
-                    )
-                    continue
+                    if not clamp_stale_lines:
+                        errors.append(
+                            f"Omission finding #{idx + 1} cites {file_path}:{raw_line}, "
+                            f"but file has only {line_count} line(s)."
+                        )
+                        continue
+                    message = f"(Reviewer cited line {raw_line}; the file has {line_count} lines.) {message}"
+                    raw_line = line_count
                 line_num = raw_line
             validated_findings.append(
                 ValidatedReviewFinding(
@@ -912,10 +942,13 @@ def parse_and_validate_review_output(
                 errors.append(f"Finding #{idx + 1}: {err}")
                 continue
             if raw_line > line_count:
-                errors.append(
-                    f"Finding #{idx + 1} cites {file_path}:{raw_line}, but file has only {line_count} line(s)."
-                )
-                continue
+                if not clamp_stale_lines:
+                    errors.append(
+                        f"Finding #{idx + 1} cites {file_path}:{raw_line}, but file has only {line_count} line(s)."
+                    )
+                    continue
+                message = f"(Reviewer cited line {raw_line}; the file has {line_count} lines.) {message}"
+                raw_line = line_count
             validated_findings.append(
                 ValidatedReviewFinding(
                     priority=priority,

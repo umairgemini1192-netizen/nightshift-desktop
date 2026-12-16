@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
+from nightshift.engine.pipeline_evidence import DEFAULT_NIGHTSHIFT_REQUIRED_JOBS
 from nightshift.bridge import BridgeAPI
 from nightshift.engine.ci import CiPipelineManager
 from nightshift.engine.deck import generate_deck_data
@@ -515,6 +516,45 @@ async def test_invalid_review_hands_off_to_another_independent_reviewer(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_pause_during_reviewer_handoff_finalizes_the_recorded_attempt(tmp_path: Path) -> None:
+    """A pause cancels the review mid-handoff; the M3 attempt must not stay STARTED."""
+    import asyncio
+
+    class CancellingRunner(FakeRunner):
+        async def run(self, *args: Any, **kwargs: Any) -> RunnerResult:
+            raise asyncio.CancelledError()
+
+    with Store(tmp_path / "rev_handoff_cancel.db") as store:
+        store.migrate()
+        _, contract = _seed_task(store, task_id="t-hc", branch="feat/hc")
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/hc", number=203, head_sha="sha_203")
+        wt = tmp_path / "wt"
+        (wt / "src").mkdir(parents=True)
+        (wt / "src" / "main.ts").write_text("export const x = 1;" + chr(10), encoding="utf-8")
+        vcs.worktrees["feat/hc"] = wt
+        vcs.changed_files["feat/hc"] = ["src/main.ts"]
+        codex_bad = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout="not json", stderr=""), RunnerResult(rc=0, stdout="still not json", stderr="")],
+        )
+        ci_mgr = CiPipelineManager(
+            vcs, store, Scheduler(store, QuotaLedger(store)),
+            {"agy": FakeRunner.success("agy"), "codex": codex_bad, "claude": CancellingRunner(name="claude")},
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await ci_mgr.watch_and_heal(
+                repo="owner/repo", local_repo=tmp_path, worktree_dir=wt, phase_id="p1", phase_title="P1",
+                branch="feat/hc", pr_number=203, initial_engine="agy", risk=RiskAssessment(level="low"),
+                task_contract=contract, contributing_providers={"google"},
+            )
+        from nightshift.incidents import IncidentLog
+
+        rows = [a for a in IncidentLog(store).list_attempts() if a["mechanism"] == "M3_reviewer_handoff"]
+        assert [r["status"] for r in rows] == ["INCONCLUSIVE"]
+
+
+@pytest.mark.asyncio
 async def test_ci_review_fixer_provider_excluded_from_re_review(tmp_path: Path) -> None:
     """If agy (google) coded and codex (openai) fixed a P1, re-review MUST exclude both google and openai."""
     with Store(tmp_path / "rev_fixer.db") as store:
@@ -988,9 +1028,10 @@ def test_bridge_pipeline_approve_task_and_rollback_release(tmp_path: Path) -> No
             branch="feat/gov",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-gov",))
         store.update_task_fields(
             "t-gov",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_gov_1",
             review_sha="sha_gov_1",
@@ -1423,7 +1464,7 @@ def test_smoke_test_missing_executable_exit_code_127_is_unavailable(tmp_path: Pa
     """Missing smoke executable returning rc=127 from run_subprocess_with_timeout must be 'unavailable', not 'failed'."""
     vcs = FakeGitGh()
     rel_mgr = ReleaseManager(vcs)
-    art = tmp_path / "app.apk"
+    art = tmp_path / "app.bin"
     art.write_bytes(b"fake-apk")
 
     res = rel_mgr.run_launch_smoke_test(
@@ -1570,9 +1611,10 @@ def test_deck_governance_actions_map_to_working_bridge_methods(tmp_path: Path) -
             branch="feat/gov-deck",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-gov-deck",))
         store.update_task_fields(
             "t-gov-deck",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_gov_deck_1",
             review_sha="sha_gov_deck_1",
@@ -1702,9 +1744,10 @@ def test_two_projects_deck_and_store_isolation(tmp_path: Path) -> None:
             branch="feat/a-smoke",
             risk_class="business_logic",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-a-smoke",))
         store.update_task_fields(
             "t-a-smoke",
-            status="BLOCKED",
             blocked_from_status="MERGED",
             block_reason="smoke_test_failed",
             block_detail="Project A smoke test crashed.",
@@ -1718,9 +1761,10 @@ def test_two_projects_deck_and_store_isolation(tmp_path: Path) -> None:
             branch="feat/a-gov",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-a-gov",))
         store.update_task_fields(
             "t-a-gov",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_a_gov",
             block_reason="awaiting_owner_approval",
@@ -1821,9 +1865,10 @@ def test_two_projects_governance_bridge_methods_fail_closed(tmp_path: Path) -> N
             branch="feat/a",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-a",))
         store.update_task_fields(
             "t-a",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_a",
             review_sha="sha_a",
@@ -1848,9 +1893,10 @@ def test_two_projects_governance_bridge_methods_fail_closed(tmp_path: Path) -> N
             branch="feat/b",
             risk_class="governance",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("t-b",))
         store.update_task_fields(
             "t-b",
-            status="BLOCKED",
             blocked_from_status="REVIEWING",
             head_sha="sha_b",
             review_sha="sha_b",
@@ -2011,7 +2057,7 @@ def test_smoke_test_resolves_relative_artifact_path_and_supports_builtin_alias(
 
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
-    art = dist_dir / "app.apk"
+    art = dist_dir / "app.bin"
     art.write_text("artifact-ok", encoding="utf-8")
 
     monkeypatch.chdir(tmp_path)
@@ -2023,7 +2069,7 @@ def test_smoke_test_resolves_relative_artifact_path_and_supports_builtin_alias(
         '"{artifact}"'
     )
     res = rel_mgr.run_launch_smoke_test(
-        artifact_path=Path("dist/app.apk"),
+        artifact_path=Path("dist/app.bin"),
         tag="v1.0.0-preview.1",
         smoke_command=cmd,
         timeout_seconds=15,
@@ -2065,9 +2111,8 @@ def test_open_revert_pr_leaves_pr_open_and_never_auto_merges(
 
     monkeypatch.setattr("nightshift.engine.vcs.run_subprocess_with_timeout", fake_run)
     monkeypatch.setattr(sub_vcs, "prepare_worktree", lambda *args, **kwargs: tmp_path)
-    monkeypatch.setattr(sub_vcs, "find_merged_pr", lambda *args, **kwargs: None)
-    open_snapshots = iter([None, {"number": 77, "headRefOid": "sha_rev_1"}])
-    monkeypatch.setattr(sub_vcs, "find_open_pr", lambda *args, **kwargs: next(open_snapshots))
+    open_snapshots = iter([[], [{"number": 77, "state": "OPEN", "headRefOid": "sha_rev_1"}]])
+    monkeypatch.setattr(sub_vcs, "list_prs_for_branch", lambda *args, **kwargs: next(open_snapshots))
     monkeypatch.setattr(sub_vcs, "watch_pr_checks", lambda *args, **kwargs: pytest.fail("must not watch/auto-merge"))
     monkeypatch.setattr(sub_vcs, "merge_pr", lambda *args, **kwargs: pytest.fail("must not auto-merge revert PR"))
     monkeypatch.setattr(sub_vcs, "remove_worktree", lambda *args, **kwargs: None)
@@ -2235,6 +2280,8 @@ async def test_e2e_delivery_reconciliation_preserves_rolled_back_release(tmp_pat
             artifact_glob="*.zip",
             output_dir=str(out_dir),
             smoke_command=DESKTOP_SELFTEST_SMOKE,
+            # A repository other than Night-Shift's own names its required jobs (here Night-Shift's set).
+            required_ci_jobs_json=json.dumps(list(DEFAULT_NIGHTSHIFT_REQUIRED_JOBS)),
         )
         store.create_plan("plan-rb", "proj-rb", "Rollback Plan")
         phase = PhaseDefinition(
@@ -2272,9 +2319,10 @@ async def test_e2e_delivery_reconciliation_preserves_rolled_back_release(tmp_pat
             branch=phase.branch,
             risk_class="business_logic",
         )
+        with store.connection:
+            store.connection.execute("UPDATE tasks SET status = 'MERGED' WHERE id = ?", ("task-p-rb",))
         store.update_task_fields(
             "task-p-rb",
-            status="MERGED",
             head_sha="sha_head_v2",
             merge_sha="sha_merge_v2",
             pr_number=202,

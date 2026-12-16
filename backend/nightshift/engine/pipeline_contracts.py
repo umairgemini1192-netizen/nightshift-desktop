@@ -98,6 +98,17 @@ GOVERNANCE_PATH_GLOBS: tuple[str, ...] = (
     "AGENTS.md",
     "GEMINI.md",
     ".nightshift/contracts/**",
+    # NightShift's own authorization, verification and recovery code: an AI-written change to the thing that
+    # judges its changes is a governance change (owner approval, split from feature work).
+    "backend/nightshift/engine/state_machine.py",
+    "backend/nightshift/engine/pipeline_contracts.py",
+    "backend/nightshift/engine/pipeline_orchestrator.py",
+    "backend/nightshift/engine/pipeline_review.py",
+    "backend/nightshift/engine/pipeline_evidence.py",
+    "backend/nightshift/engine/pipeline_economics.py",
+    "backend/nightshift/engine/guardrails.py",
+    "backend/nightshift/engine/recovery_policy.py",
+    "backend/nightshift/incidents.py",
 )
 
 TEST_FILE_GLOBS: tuple[str, ...] = (

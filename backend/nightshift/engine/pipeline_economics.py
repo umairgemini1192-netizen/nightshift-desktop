@@ -149,6 +149,9 @@ def compute_entry_paid_api_cost_usd_est(entry: dict[str, Any], store: Store | No
     return round(max(0.0, float(entry.get("est_token_cost_usd") or 0.0)), 6)
 
 
+DEFAULT_TASK_MAX_TOKENS = 120000
+TASK_TOKEN_LIMIT_DEFAULT = 400000
+
 @dataclass(frozen=True)
 class BudgetCheckResult:
     """Result of checking per-task, per-night, and per-month hard budgets (AGENT_PIPELINE §7.1)."""
@@ -180,6 +183,15 @@ class PipelineEconomics:
         """Return True when free-only mode is active (default True per AGENT_PIPELINE §7.1)."""
         raw = self.store.get_setting("pipeline.freeOnlyMode", "1")
         return str(raw if raw is not None else "1").strip().lower() not in ("0", "false", "no", "off")
+
+    def get_task_token_limit(self) -> int:
+        """Per-task token limit applied to tasks frozen with the stock budget (setting ``budget.taskTokenLimit``)."""
+        raw = self.store.get_setting("budget.taskTokenLimit")
+        try:
+            value = int(float(str(raw).strip())) if raw is not None and str(raw).strip() else TASK_TOKEN_LIMIT_DEFAULT
+        except ValueError:
+            value = TASK_TOKEN_LIMIT_DEFAULT
+        return max(DEFAULT_TASK_MAX_TOKENS, value)
 
     def get_budget_caps(self) -> dict[str, float]:
         """Return configured night and month hard caps (defaults follow AGENT_PIPELINE §7.1)."""
@@ -627,7 +639,10 @@ class PipelineEconomics:
                     budget = json.loads(str(contract.get("budget_json") or "{}"))
                 except Exception:
                     budget = {}
-                max_tokens = int(budget.get("max_tokens", 120000))
+                max_tokens = int(budget.get("max_tokens", DEFAULT_TASK_MAX_TOKENS))
+                if max_tokens == DEFAULT_TASK_MAX_TOKENS:
+                    # Only the stock contract budget is raised; a task frozen with a tighter explicit limit keeps it.
+                    max_tokens = max(max_tokens, self.get_task_token_limit())
                 max_usd = 0.0 if free_only else float(budget.get("max_usd_est", 0.50))
                 max_attempts = int(budget.get("max_attempts", 4))
                 max_ci_fix = int(budget.get("max_ci_fix_rounds", 10))

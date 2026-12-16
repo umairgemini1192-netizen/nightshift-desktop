@@ -26,6 +26,28 @@ RUNNER_STOPPED_MESSAGE = "Runner stopped"
 CI_WATCH_POLL_SECONDS: float = 20.0
 
 
+def _parse_paginated_json_array(raw: str) -> list[Any]:
+    """Parse one or more concatenated JSON arrays returned by ``gh api --paginate``."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    idx = 0
+    items: list[Any] = []
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        parsed, end_idx = decoder.raw_decode(text, idx)
+        if not isinstance(parsed, list):
+            raise RuntimeError("Expected JSON array from paginated GitHub API output")
+        items.extend(parsed)
+        idx = end_idx
+    return items
+
+
 def _parse_check_buckets(text: str) -> list[tuple[str, str]] | None:
     """``(name, bucket)`` pairs from ``gh pr checks --json name,bucket`` output, or None when unreadable."""
     try:
@@ -90,19 +112,49 @@ class _SafeCircleRedirectHandler(urllib.request.HTTPRedirectHandler):
 _SAFE_CIRCLE_OPENER = urllib.request.build_opener(_SafeCircleRedirectHandler())
 
 
+ARTIFACT_PROBE_WORKERS = 16
+HTTP_RETRY_ATTEMPTS = 4
+HTTP_RETRY_BACKOFF_SECONDS = (2.0, 5.0, 12.0)
+_HTTP_NO_RETRY_STATUS = frozenset({400, 401, 403, 404, 410, 422})
+
+
+def _with_http_retries(fetch: Callable[[], Any]) -> Any:
+    """Run ``fetch`` and retry transient failures (timeouts, resets, 429, 5xx).
+
+    A missing answer from CircleCI must not be mistaken for "no evidence": one slow
+    or dropped request used to park a whole phase. Definite answers (404, 403, ...)
+    are not retried. After the last attempt the result is still ``None`` (fail closed).
+    """
+    import time as _time
+    import urllib.error as _urlerr
+
+    for attempt in range(HTTP_RETRY_ATTEMPTS):
+        try:
+            return fetch()
+        except _urlerr.HTTPError as exc:
+            if exc.code in _HTTP_NO_RETRY_STATUS:
+                return None
+        except Exception:
+            pass
+        if attempt < HTTP_RETRY_ATTEMPTS - 1:
+            _time.sleep(HTTP_RETRY_BACKOFF_SECONDS[min(attempt, len(HTTP_RETRY_BACKOFF_SECONDS) - 1)])
+    return None
+
+
 def _default_http_json_get(
     url: str,
     headers: dict[str, str],
     timeout: int = 30,
 ) -> dict[str, Any] | None:
     req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
+
+    def _fetch() -> dict[str, Any] | None:
         with _SAFE_CIRCLE_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw)
             return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+
+    return _with_http_retries(_fetch)
 
 
 def _default_http_bytes_get(
@@ -115,11 +167,12 @@ def _default_http_bytes_get(
     if not _is_circleci_host(url):
         req_headers = {k: v for k, v in req_headers.items() if k.lower() != "circle-token"}
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    try:
+
+    def _fetch() -> bytes | None:
         with _SAFE_CIRCLE_OPENER.open(req, timeout=timeout) as resp:
             return resp.read()
-    except Exception:
-        return None
+
+    return _with_http_retries(_fetch)
 
 
 def _default_http_artifact_size(
@@ -383,6 +436,10 @@ class GitGhClient(Protocol):
         dest_dir: Path,
     ) -> list[Path]: ...
 
+    def download_ci_artifact(self, url: str, dest: Path) -> Path:
+        """Download one CI job artifact (e.g. a CircleCI artifact URL) to ``dest``."""
+        ...
+
     def create_github_release(
         self,
         repo: str,
@@ -404,6 +461,20 @@ class GitGhClient(Protocol):
     def append_release_warning(self, repo: str, tag: str, warning_text: str) -> tuple[bool, str]: ...
 
     def download_release_assets(self, repo: str, tag: str, dest_dir: Path) -> list[Path]: ...
+
+
+def _branch_point(worktree_dir: Path, base: str) -> str:
+    """Return the commit where the worktree's branch left ``base``.
+
+    Guards must judge only what the branch itself changed. Diffing against the
+    tip of ``base`` also reports every change that landed on main after the
+    branch was cut, which wrongly blames the branch for other people's files.
+    """
+    rc, out, _, _ = run_subprocess_with_timeout(
+        ["git", "merge-base", base, "HEAD"], cwd=worktree_dir, timeout_seconds=30
+    )
+    point = out.strip() if rc == 0 else ""
+    return point or base
 
 
 class SubprocessGitGh:
@@ -432,6 +503,19 @@ class SubprocessGitGh:
         if token:
             headers["Circle-Token"] = token
         return headers
+
+    def download_ci_artifact(self, url: str, dest: Path) -> Path:
+        """Download one CircleCI job artifact. The token is sent only to CircleCI hosts."""
+        if not url.lower().startswith("https://"):
+            raise RuntimeError(f"Refusing to download CI artifact over a non-HTTPS URL: {url}")
+        headers = self._circleci_headers()
+        headers["Accept"] = "application/octet-stream"
+        data = self._http_bytes_get(url, headers, 300)
+        if not data:
+            raise RuntimeError(f"Could not download CI artifact from {url}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return dest
 
     def _resolve_circleci_pipeline_revision(
         self,
@@ -771,6 +855,7 @@ class SubprocessGitGh:
             cache_key = (project_slug, auth_build_number)
             if cache_key not in artifacts_cache:
                 collected: list[CiArtifact] = []
+                probe_indexes: list[int] = []
                 page_token = ""
                 for _ in range(10):
                     art_url = f"https://circleci.com/api/v2/project/{project_slug}/{auth_build_number}/artifacts"
@@ -791,15 +876,15 @@ class SubprocessGitGh:
                             if item.get("size_bytes") is not None
                             else item.get("size")
                         )
+                        size_bytes = 0
+                        needs_probe = False
                         if raw_size is not None and not isinstance(raw_size, bool):
                             try:
                                 size_bytes = max(0, int(raw_size))
                             except (TypeError, ValueError):
                                 size_bytes = 0
                         elif dl_url:
-                            size_bytes = self._http_artifact_size(dl_url, headers, 30)
-                        else:
-                            size_bytes = 0
+                            needs_probe = True
                         collected.append(
                             CiArtifact(
                                 path=art_path,
@@ -809,9 +894,25 @@ class SubprocessGitGh:
                                 scope="job",
                             )
                         )
+                        if needs_probe:
+                            probe_indexes.append(len(collected) - 1)
                     page_token = str(art_payload.get("next_page_token") or "")
                     if not page_token:
                         break
+                # Size probes used to run one after another, each with its own timeout. A job
+                # with many artifacts then took many minutes and parked the phase. Probe in parallel.
+                if probe_indexes:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=ARTIFACT_PROBE_WORKERS) as pool:
+                        sizes = list(
+                            pool.map(
+                                lambda i: self._http_artifact_size(collected[i].url, headers, 30),
+                                probe_indexes,
+                            )
+                        )
+                    for idx, size in zip(probe_indexes, sizes):
+                        collected[idx] = replace(collected[idx], size_bytes=size)
                 artifacts_cache[cache_key] = collected
             artifacts = list(artifacts_cache[cache_key])
 
@@ -1740,8 +1841,19 @@ class SubprocessGitGh:
         rc, out, err, _ = git(["push", "-u", "origin", branch], timeout=120)
         if rc != 0:
             return False, f"Push failed: {err or out}"
-        if self.find_open_pr(repo, branch) is not None:
+        try:
+            existing_prs = self.list_prs_for_branch(repo, branch)
+        except Exception as exc:
+            return False, f"Pushed {branch} but could not verify PR state: {exc}"
+        open_prs = [p for p in existing_prs if str(p.get("state", "")).upper() == "OPEN"]
+        if open_prs:
             return True, f"Pushed {branch}; its PR was already open."
+        merged_prs = [p for p in existing_prs if str(p.get("state", "")).upper() == "MERGED"]
+        if merged_prs:
+            return False, f"PR #{merged_prs[0].get('number')} for {branch} is already merged; refusing to duplicate."
+        closed_prs = [p for p in existing_prs if str(p.get("state", "")).upper() == "CLOSED"]
+        if closed_prs:
+            return False, f"Closed PR #{closed_prs[0].get('number')} exists for {branch}; refusing to duplicate."
         rc, out, err, _ = run_subprocess_with_timeout(
             ["gh", "pr", "create", "--repo", repo, "--base", "main", "--head", branch, "--title", title, "--body", body],
             cwd=worktree_dir,
@@ -1818,11 +1930,16 @@ class SubprocessGitGh:
         branch = f"nightshift/revert-{commit_sha}"
         if branch.strip().lower() in ("main", "master"):
             raise ValueError(f"Hard guard violation: direct push to protected branch '{branch}' is forbidden.")
-        if self.find_merged_pr(repo, branch):
+        try:
+            existing_prs = self.list_prs_for_branch(repo, branch)
+        except Exception as exc:
+            return False, f"Could not verify revert PR state for {branch}: {exc}"
+        merged_rev = [p for p in existing_prs if str(p.get("state", "")).upper() == "MERGED"]
+        if merged_rev:
             return True, f"Revert PR for {commit_sha[:7]} is already merged."
-        existing_open = self.find_open_pr(repo, branch)
-        if existing_open:
-            return True, f"Revert PR #{existing_open['number']} is already open for review."
+        open_rev = [p for p in existing_prs if str(p.get("state", "")).upper() == "OPEN"]
+        if open_rev:
+            return True, f"Revert PR #{open_rev[0]['number']} is already open for review."
         worktree = local_repo.parent / f"nightshift-revert-{commit_sha}"
         try:
             self.prepare_worktree(local_repo, worktree, branch)
@@ -1870,7 +1987,12 @@ class SubprocessGitGh:
             )
             if rc != 0:
                 return False, out or err
-            pr = self.find_open_pr(repo, branch)
+            try:
+                post_prs = self.list_prs_for_branch(repo, branch)
+            except Exception as exc:
+                return False, f"Could not verify opened revert PR: {exc}"
+            open_after = [p for p in post_prs if str(p.get("state", "")).upper() == "OPEN"]
+            pr = open_after[0] if open_after else None
             if not pr or not pr.get("headRefOid"):
                 return False, "Could not verify opened revert PR"
             return True, f"Opened revert PR #{pr['number']} on branch {branch} for review."
@@ -1886,12 +2008,14 @@ class SubprocessGitGh:
         return rc == 0 and bool(out.strip())
 
     def get_diff(self, worktree_dir: Path, base: str = "origin/main") -> str:
-        rc, out, _, _ = run_subprocess_with_timeout(["git", "diff", base], cwd=worktree_dir, timeout_seconds=60)
+        rc, out, _, _ = run_subprocess_with_timeout(
+            ["git", "diff", _branch_point(worktree_dir, base)], cwd=worktree_dir, timeout_seconds=60
+        )
         return out if rc == 0 else ""
 
     def list_changed_files(self, worktree_dir: Path, base: str = "origin/main") -> list[str]:
         rc, out, _, _ = run_subprocess_with_timeout(
-            ["git", "diff", "--name-only", "-z", base],
+            ["git", "diff", "--name-only", "-z", _branch_point(worktree_dir, base)],
             cwd=worktree_dir,
             timeout_seconds=60,
             strip_output=False,
@@ -1903,7 +2027,7 @@ class SubprocessGitGh:
         from nightshift.engine.pipeline_contracts import parse_name_status_diff
 
         rc, out, _, _ = run_subprocess_with_timeout(
-            ["git", "diff", "--name-status", "-M", "-C", "-z", base],
+            ["git", "diff", "--name-status", "-M", "-C", "-z", _branch_point(worktree_dir, base)],
             cwd=worktree_dir,
             timeout_seconds=60,
             strip_output=False,
@@ -1920,6 +2044,7 @@ class SubprocessGitGh:
         from nightshift.engine.pipeline_contracts import is_test_file_path
 
         snapshots: dict[str, tuple[str | None, str | None]] = {}
+        base = _branch_point(worktree_dir, base)
         for entry in entries:
             candidate_paths = entry.all_paths()
             if not any(is_test_file_path(p) for p in candidate_paths):
@@ -2013,7 +2138,15 @@ class SubprocessGitGh:
         cmd.extend(["--repo", repo, "--title", title, "--notes", notes])
         if prerelease:
             cmd.append("--prerelease")
-        rc, out, err, _ = run_subprocess_with_timeout(cmd, timeout_seconds=180)
+        # An APK is far larger than 180 s allows on a home connection (a 187 MB debug APK timed out and left a
+        # draft release with only the checksum file). Allow time in proportion to what is uploaded.
+        total_mb = 0.0
+        for f in files:
+            try:
+                total_mb += Path(f).stat().st_size / (1024 * 1024)
+            except OSError:
+                pass
+        rc, out, err, _ = run_subprocess_with_timeout(cmd, timeout_seconds=max(600, int(180 + total_mb * 10)))
         return (rc == 0, out or err)
 
     def next_preview_tag(
@@ -2021,35 +2154,28 @@ class SubprocessGitGh:
         repo: str,
         tag_prefix: str = "v1.0.0-preview.",
     ) -> str:
-        rc, out, _, _ = run_subprocess_with_timeout(
-            ["gh", "release", "list", "--repo", repo, "--limit", "40", "--json", "tagName"],
-            timeout_seconds=60,
-        )
+        releases = self.list_releases(repo)
         max_num = 0
         escaped_prefix = re.escape(tag_prefix)
         pattern = re.compile(rf"^{escaped_prefix}(\d+)$")
-        if rc == 0 and out:
-            try:
-                for item in json.loads(out):
-                    m = pattern.match(item.get("tagName", ""))
-                    if m:
-                        max_num = max(max_num, int(m.group(1)))
-            except Exception:
-                pass
+        for item in releases:
+            m = pattern.match(str(item.get("tag") or item.get("tag_name") or ""))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
         return f"{tag_prefix}{max_num + 1}"
 
     def list_releases(self, repo: str) -> list[dict[str, Any]]:
         rc, out, err, _ = run_subprocess_with_timeout(
-            ["gh", "api", f"repos/{repo}/releases?per_page=40"],
+            ["gh", "api", "--paginate", f"repos/{repo}/releases?per_page=100"],
             timeout_seconds=60,
         )
         if rc != 0:
             raise RuntimeError(f"gh api releases failed for {repo}: {err or out}")
-        if not out:
-            return []
-        raw_items = json.loads(out)
+        raw_items = _parse_paginated_json_array(out)
         results: list[dict[str, Any]] = []
         for item in raw_items:
+            if not isinstance(item, dict):
+                continue
             results.append(
                 {
                     "tag": item.get("tag_name") or item.get("tagName") or "",
@@ -2127,6 +2253,8 @@ class FakeGitGh:
         self.artifacts_to_create: list[str] = ["NightShift-test.zip"]
         self.commit_ci_checks: dict[str, list[Any]] = {}
         self.job_artifact_files: dict[str, dict[str, bytes]] = {}
+        self.ci_artifact_url_bytes: dict[str, bytes] = {}
+        self.ci_artifact_downloads: list[str] = []
         self.default_ci_jobs: list[str] = [
             "desktop-gates",
             "desktop-backend",
@@ -2557,6 +2685,15 @@ class FakeGitGh:
     ) -> tuple[bool, str, int | None]:
         success = self.workflow_runs.get(workflow, True)
         return success, "Run completed" if success else "Workflow run failed", 9999
+
+    def download_ci_artifact(self, url: str, dest: Path) -> Path:
+        self.ci_artifact_downloads.append(url)
+        data = self.ci_artifact_url_bytes.get(url)
+        if data is None:
+            raise RuntimeError(f"Could not download CI artifact from {url}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return dest
 
     def download_run_artifact(
         self,
