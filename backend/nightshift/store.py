@@ -1430,6 +1430,14 @@ class Store:
     ) -> None:
         now = _utc_now()
         stacked_json = json.dumps(stacked_children or [])
+        # Parking again with the same reason (to record stacked children) is bookkeeping, not a new stop.
+        # A retry that fails again is a new stop: the phase has left "parked" to run, even though its record stays.
+        before = self._conn.execute(
+            "SELECT pk.reason AS reason, ph.status AS status FROM parked pk LEFT JOIN phases ph ON ph.id = pk.phase_id "
+            "WHERE pk.phase_id = ?",
+            (phase_id,),
+        ).fetchone()
+        new_stop = before is None or str(before["reason"]) != reason or str(before["status"]) != "parked"
         with self._conn:
             self._conn.execute(
                 """
@@ -1447,7 +1455,7 @@ class Store:
             self._conn.execute("UPDATE phases SET status = 'parked' WHERE id = ?", (phase_id,))
         # Every stop leaves a lesson (what stopped, cause, fix). Best effort: never blocks the park.
         from nightshift.stop_lessons import save_stop_lesson
-        save_stop_lesson(self, phase_id, reason, next_step)
+        save_stop_lesson(self, phase_id, reason, next_step, new_stop=new_stop)
 
     def unpark_phase(self, phase_id: str) -> None:
         with self._conn:

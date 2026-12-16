@@ -501,6 +501,50 @@ for (const vp of VIEWPORTS) {
       });
     });
 
+    test(`known fix card @ ${vp.name} (${theme})`, async ({ page }) => {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.emulateMedia({ reducedMotion: "reduce", colorScheme: theme });
+
+      await page.goto("/?scenario=failure", { waitUntil: "networkidle" });
+      await page.locator("main h1").waitFor({ state: "visible" });
+      await page.evaluate((th) => {
+        localStorage.setItem("nightshift.theme", th);
+        document.documentElement.dataset.theme = th;
+      }, theme);
+      if (vp.fontScalePct !== 100) {
+        await page.evaluate((pct) => {
+          document.documentElement.style.fontSize = `${pct}%`;
+        }, vp.fontScalePct);
+      }
+
+      await page.getByTestId("attention-indicator").click();
+      await expect(page.getByTestId("needs-attention-known-fix")).toContainText("Stopped like this 3 times before");
+      await expect(page.getByRole("button", { name: "Apply known fix" })).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+
+      const axeResults = await new AxeBuilder({ page }).analyze();
+      const blocking = axeResults.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+      expect(blocking).toEqual([]);
+
+      const filename =
+        theme === "dark" ? `mission-control-known-fix-${vp.name}.png` : `mission-control-known-fix-light-${vp.name}.png`;
+      await page.screenshot({ path: path.join(SCREENSHOTS_DIR, filename), fullPage: true });
+      recordScreenshotManifestEntry({
+        screenshotsDir: SCREENSHOTS_DIR,
+        filename,
+        viewportOrDevice: vp.name,
+        scale: `${vp.fontScalePct}%`,
+        axeViolations: blocking.length,
+        overflow: overflow.scrollWidth > overflow.clientWidth,
+      });
+    });
+
     test(`governance rollback dialog @ ${vp.name} (${theme})`, async ({ page }) => {
       await page.setViewportSize({ width: vp.width, height: vp.height });
       await page.emulateMedia({ reducedMotion: "reduce", colorScheme: theme });

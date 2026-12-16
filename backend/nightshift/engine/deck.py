@@ -15,6 +15,7 @@ from nightshift.quota.ledger import QuotaLedger
 import re
 from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.store import Store
+from nightshift.stop_lessons import known_fix_for_park
 from nightshift.ledger import latest_project_summary, time_errors_text
 
 
@@ -216,6 +217,7 @@ def generate_deck_data(
             "dismissable": True,
             "action": next_step,
             "action_kind": park_action_kind(next_step),
+            **({"known_fix": known} if (known := known_fix_for_park(store, str(p.get("reason", "")), project_id)) else {}),
         })
         seen_ids.add(pid)
 

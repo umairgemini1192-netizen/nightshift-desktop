@@ -69,10 +69,12 @@ function NeedsAttentionRow({
   item,
   onAction,
   onDismiss,
+  onApplyFix,
 }: {
   item: NeedAttentionItem;
   onAction: () => void;
   onDismiss?: () => void;
+  onApplyFix?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
@@ -93,6 +95,11 @@ function NeedsAttentionRow({
         >
           {shown}
         </p>
+        {item.known_fix && (
+          <p className="mt-1 text-xs text-text-primary" data-testid="needs-attention-known-fix">
+            Stopped like this {item.known_fix.seen} times before. Last suggested fix: {item.known_fix.fix}
+          </p>
+        )}
         {long && (
           <button
             type="button"
@@ -108,6 +115,11 @@ function NeedsAttentionRow({
         {item.dismissable && onDismiss && (
           <Button size="sm" variant="ghost" icon="X" onClick={onDismiss}>
             Dismiss
+          </Button>
+        )}
+        {item.known_fix && onApplyFix && (
+          <Button size="sm" variant="primary" onClick={onApplyFix}>
+            Apply known fix
           </Button>
         )}
         <Button size="sm" variant="secondary" onClick={onAction}>
@@ -416,6 +428,18 @@ export default function MissionControlPage() {
     } catch (err) {
       pushToast({ title: "Could not dismiss the warning", description: String(err), tone: "danger" });
     }
+  };
+
+  // One click for a fix that earlier stops suggested. A fix that ends in "resume" restarts the plan;
+  // any other fix needs a look first, so it opens Runs & History. Nothing is changed silently.
+  const handleApplyKnownFix = (item: NeedAttentionItem) => {
+    const fix = item.known_fix?.fix.trim().toLowerCase() ?? "";
+    if (fix.endsWith("resume")) {
+      pushToast({ title: "Applying the known fix", description: "Resuming the run.", tone: "info" });
+      handleStartRun(item.plan_id ?? null);
+      return;
+    }
+    navigate("/runs");
   };
 
   const handleNeedsAttentionAction = (item: NeedAttentionItem) => {
@@ -934,6 +958,7 @@ export default function MissionControlPage() {
                 item={item}
                 onAction={() => handleNeedsAttentionAction(item)}
                 onDismiss={() => void handleDismissWarning(item)}
+                onApplyFix={() => handleApplyKnownFix(item)}
               />
             ))}
             {attentionCount > shownAttention && (
