@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from nightshift.engine.pipeline_contracts import provider_for_engine
 from nightshift.engine.pipeline_economics import BudgetCheckResult
-from nightshift.engine.pipeline_review import tier_for_engine
+from nightshift.engine.pipeline_review import RISK_CLASS_POLICIES, tier_for_engine
 from nightshift.engine.router import effective_model
 from nightshift.quota.ledger import QuotaLedger
 from nightshift.store import Store
@@ -24,7 +24,6 @@ ROLES: tuple[tuple[str, str], ...] = (
     ("fixer", "Fix"),
     ("reviewer", "Review"),
 )
-DEFAULT_RISK = "business_logic"
 
 
 def login_blocks(state: str) -> bool:
@@ -136,9 +135,11 @@ def build_engine_inventory(
                 roles[role] = {"ok": False, "reason": reason}
                 continue
             if tier == "economy":
-                score = store.get_model_score(eng_id, model, role, DEFAULT_RISK)
-                if not (score and int(score.get("benchmark_graduated") or 0) == 1):
-                    samples = int(score.get("sample_tasks") or 0) if score else 0
+                # Graduation is per kind of work (risk class). The role is usable if any kind has graduated.
+                scores = [store.get_model_score(eng_id, model, role, risk) for risk in RISK_CLASS_POLICIES]
+                scores = [sc for sc in scores if sc]
+                if not any(int(sc.get("benchmark_graduated") or 0) == 1 for sc in scores):
+                    samples = max((int(sc.get("sample_tasks") or 0) for sc in scores), default=0)
                     roles[role] = {"ok": False, "reason": f"Still on trial ({samples} of 10 practice tasks)"}
                     continue
             note = f"Only work {provider} did not write" if role == "reviewer" else ""

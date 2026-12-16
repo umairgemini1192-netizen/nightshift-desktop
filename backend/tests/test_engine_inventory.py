@@ -123,6 +123,19 @@ def test_economy_engine_on_trial_until_graduated(tmp_path):
     assert _inventory(store)["deepseek"]["blocker"] == "No API key"
 
 
+def test_economy_role_is_usable_when_any_kind_of_work_has_graduated(tmp_path):
+    store = _store(tmp_path)
+    store.upsert_engine("deepseek", "claude-compatible", "deepseek-v4", cost_tier="economy")
+    base = dict(model="deepseek-v4", accepted_tasks=0, total_attempts=0, regression_count=0,
+                avg_retries=0.0, avg_turnaround_min=0.0, total_cost_usd_est=0.0, cost_per_accepted_usd_est=0.0)
+    store.upsert_model_score(engine_id="deepseek", role="coder", risk_class="business_logic", sample_tasks=2,
+                             benchmark_graduated=False, **base)
+    store.upsert_model_score(engine_id="deepseek", role="coder", risk_class="docs_format", sample_tasks=10,
+                             benchmark_graduated=True, **base)
+    row = _inventory(store, creds=lambda e: True)["deepseek"]
+    assert row["roles"]["coder"]["ok"]
+
+
 def test_router_decisions_record_role_provider_and_model(tmp_path):
     store = _store(tmp_path)
     store.record_router_decision("codex", "picked", role="reviewer", provider="openai", model="gpt-5")

@@ -39,6 +39,18 @@ describe("Daily runs box", () => {
     await waitFor(() => expect(screen.getByLabelText(LABEL)).toHaveValue(5));
   });
 
+  it("fetches the Who can do what table again after a daily limit change", async () => {
+    const user = userEvent.setup();
+    const call = vi.spyOn(useAppStore.getState().bridge, "call");
+    renderPage();
+    const box = await screen.findByLabelText(LABEL);
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === "engines.inventory")).toHaveLength(1));
+    await user.clear(box);
+    await user.type(box, "7");
+    await user.tab();
+    await waitFor(() => expect(call.mock.calls.filter(([m]) => m === "engines.inventory")).toHaveLength(2));
+  });
+
   it("does not save when the value is unchanged or invalid", async () => {
     const user = userEvent.setup();
     const call = vi.spyOn(useAppStore.getState().bridge, "call");

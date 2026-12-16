@@ -260,9 +260,16 @@ export default function EnginesQuotaPage() {
     setRunsErrors((prev) => ({ ...prev, [engineId]: "" }));
     try {
       await saveBudgetField(engineId, "max_runs_today", runs);
-      const fresh = await bridge.call<EngineItem[]>("engines.list");
+      const [fresh, freshInventory] = await Promise.all([
+        bridge.call<EngineItem[]>("engines.list"),
+        bridge.call<EngineInventoryRow[]>("engines.inventory").catch(() => null),
+      ]);
       if (fresh) {
         setEngines(fresh);
+      }
+      // A new daily limit can open or close roles in the "Who can do what" table, on sibling rows too.
+      if (freshInventory) {
+        setInventory(freshInventory);
       }
       // Re-mount the field so it shows the saved (clamped, rounded) value, even if the server value is unchanged.
       setRunsRevision((prev) => ({ ...prev, [engineId]: (prev[engineId] ?? 0) + 1 }));
