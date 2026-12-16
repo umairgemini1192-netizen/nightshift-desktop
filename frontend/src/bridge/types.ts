@@ -62,6 +62,8 @@ export interface NeedAttentionItem {
   parked_at?: string | null;
   /** Parked cards can be hidden with Dismiss; the record and history are kept. */
   dismissable?: boolean;
+  /** Earlier stops with the same cause saved a fix. "seen" counts how often it stopped; nothing proves the fix worked. */
+  known_fix?: { seen: number; fix: string };
 }
 
 export interface DoneTonightItem {

@@ -251,6 +251,7 @@ export const SCENARIO_FIXTURES = {
           action: "Inspect logs and resume",
           parked_at: new Date(Date.now() - 2 * 86400000).toISOString(),
           dismissable: true,
+          known_fix: { seen: 3, fix: "Check GitHub access, then resume" },
         },
       ],
       done_tonight: [
