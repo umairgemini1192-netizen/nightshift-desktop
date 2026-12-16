@@ -9,7 +9,7 @@ from nightshift.lessons import ERROR_TAXONOMY, LessonsLibrary
 from nightshift.store import Store
 
 
-def save_stop_lesson(store: Store, phase_id: str, reason: str, next_step: str) -> str | None:
+def save_stop_lesson(store: Store, phase_id: str, reason: str, next_step: str, *, new_stop: bool = True) -> str | None:
     """Remember why a phase stopped: what stopped, the cause and the fix. Best effort; never raises.
 
     The prompt text is fixed wording. The reason is untrusted data and lives only in ``replay``.
@@ -37,16 +37,7 @@ def save_stop_lesson(store: Store, phase_id: str, reason: str, next_step: str) -
         seen, last_seen = 1, now.isoformat()
         for old in library.list_lessons(include_archived=True):
             if old['id'] == lesson_id:
-                seen = int(old['replay'].get('seen') or 1)
-                prior = str(old['replay'].get('last_seen') or '')
-                try:
-                    # One park can be saved several times in a moment (stacked phases); count it once.
-                    if not prior or (now - datetime.fromisoformat(prior)).total_seconds() > 60:
-                        seen += 1
-                    else:
-                        last_seen = prior
-                except ValueError:
-                    seen += 1
+                seen = int(old['replay'].get('seen') or 1) + (1 if new_stop else 0)
                 break
         library.upsert(
             id=lesson_id,
@@ -83,7 +74,7 @@ def known_fix_for_park(store: Store, reason: str, project_id: str | None = None)
                 continue
             # A lesson tagged for another project is not evidence for this one.
             projects = lesson['tags'].get('project') or []
-            if project_id and projects and str(project_id) not in projects:
+            if project_id and projects and str(project_id).strip().lower() not in [str(x).strip().lower() for x in projects]:
                 continue
             total += int(replay.get('seen') or 1)
             if str(replay.get('last_seen') or '') >= newest and replay.get('next_step'):
