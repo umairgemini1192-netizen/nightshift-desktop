@@ -63,7 +63,7 @@ def save_stop_lesson(store: Store, phase_id: str, reason: str, next_step: str) -
         return None
 
 
-def known_fix_for_park(store: Store, reason: str) -> dict | None:
+def known_fix_for_park(store: Store, reason: str, project_id: str | None = None) -> dict | None:
     """A fix suggested by earlier stops with the same signature, once that stop has been seen at least twice.
 
     Returns ``{'seen': n, 'fix': text}`` or None. It only reads saved lessons: nothing here proves a fix worked.
@@ -80,6 +80,10 @@ def known_fix_for_park(store: Store, reason: str) -> dict | None:
         for lesson in LessonsLibrary(store).list_lessons():
             replay = lesson['replay']
             if replay.get('signature') != signature:
+                continue
+            # A lesson tagged for another project is not evidence for this one.
+            projects = lesson['tags'].get('project') or []
+            if project_id and projects and str(project_id) not in projects:
                 continue
             total += int(replay.get('seen') or 1)
             if str(replay.get('last_seen') or '') >= newest and replay.get('next_step'):

@@ -217,7 +217,7 @@ def generate_deck_data(
             "dismissable": True,
             "action": next_step,
             "action_kind": park_action_kind(next_step),
-            **({"known_fix": known} if (known := known_fix_for_park(store, str(p.get("reason", "")))) else {}),
+            **({"known_fix": known} if (known := known_fix_for_park(store, str(p.get("reason", "")), project_id)) else {}),
         })
         seen_ids.add(pid)
 
