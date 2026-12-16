@@ -1420,8 +1420,13 @@ class Store:
         now = _utc_now()
         stacked_json = json.dumps(stacked_children or [])
         # Parking again with the same reason (to record stacked children) is bookkeeping, not a new stop.
-        before = self._conn.execute("SELECT reason FROM parked WHERE phase_id = ?", (phase_id,)).fetchone()
-        new_stop = before is None or str(before["reason"]) != reason
+        # A retry that fails again is a new stop: the phase has left "parked" to run, even though its record stays.
+        before = self._conn.execute(
+            "SELECT pk.reason AS reason, ph.status AS status FROM parked pk LEFT JOIN phases ph ON ph.id = pk.phase_id "
+            "WHERE pk.phase_id = ?",
+            (phase_id,),
+        ).fetchone()
+        new_stop = before is None or str(before["reason"]) != reason or str(before["status"]) != "parked"
         with self._conn:
             self._conn.execute(
                 """

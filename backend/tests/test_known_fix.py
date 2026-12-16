@@ -42,6 +42,18 @@ def test_parking_again_with_the_same_reason_is_not_a_new_stop(tmp_path: Path) ->
         assert known_fix_for_park(store, REASON) == {"seen": 2, "fix": FIX}
 
 
+def test_a_retry_that_fails_again_counts_as_a_new_stop(tmp_path: Path) -> None:
+    with _store(tmp_path) as store:
+        store.create_project("project", "Project", "owner/repo", str(tmp_path))
+        store.create_plan("plan", "project", "Plan")
+        store.upsert_phase("p1", "plan", "Widget", "feat/w", status="running", position=0)
+        store.park_phase("p1", REASON, FIX)
+        # The retry starts running again but keeps the parked record until it succeeds.
+        store.upsert_phase("p1", "plan", "Widget", "feat/w", status="preparing_worktree", position=0)
+        store.park_phase("p1", REASON, FIX)
+        assert known_fix_for_park(store, REASON) == {"seen": 2, "fix": FIX}
+
+
 def test_project_ids_are_matched_ignoring_case(tmp_path: Path) -> None:
     with _store(tmp_path) as store:
         store.create_project("Project-A", "A", "o/a", str(tmp_path))
