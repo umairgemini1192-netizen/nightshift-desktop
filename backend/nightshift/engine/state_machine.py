@@ -1414,7 +1414,7 @@ class EngineStateMachine:
         self._requeued_phase_ids.difference_update(explicit)
         requeued: list[PhaseDefinition] = []
         for p in ordered_phases:
-            if p.id not in parked_ids and p.id not in explicit:
+            if p.id not in explicit:
                 continue
             row = self.store.get_phase(p.id) or {}
             if row.get("retired_at"):
