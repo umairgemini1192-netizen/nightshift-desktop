@@ -14,6 +14,7 @@ export type ScenarioName =
   | "ci-healing"
   | "finished"
   | "governance"
+  | "review-fix-blocked"
   | "council-drafting"
   | "council-critique"
   | "council-final-ready"
@@ -40,7 +41,8 @@ export type NeedAttentionActionKind =
   | "open_settings"
   | "open_runs"
   | "resume_run"
-  | "fix_login";
+  | "fix_login"
+  | "retry_review_fix";
 
 export interface NeedAttentionItem {
   phase_id?: string;
@@ -58,6 +60,8 @@ export interface NeedAttentionItem {
   detail: string;
   action: string;
   action_kind?: NeedAttentionActionKind;
+  retry_count?: number;
+  max_retries?: number;
   /** When the phase was parked (ISO time). Shown as "N days ago" so old cards do not look current. */
   parked_at?: string | null;
   /** Parked cards can be hidden with Dismiss; the record and history are kept. */

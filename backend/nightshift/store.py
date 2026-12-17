@@ -464,6 +464,7 @@ def _migration_005_agent_pipeline(conn: sqlite3.Connection) -> None:
             attempt_count INTEGER NOT NULL DEFAULT 0,
             ci_fix_rounds INTEGER NOT NULL DEFAULT 0,
             review_fix_rounds INTEGER NOT NULL DEFAULT 0,
+            review_fix_retries INTEGER NOT NULL DEFAULT 0,
             block_reason TEXT NOT NULL DEFAULT '',
             block_detail TEXT NOT NULL DEFAULT '',
             next_step TEXT NOT NULL DEFAULT '',
@@ -721,6 +722,8 @@ def _migration_009_project_ladders_and_codex_review(conn: sqlite3.Connection) ->
             conn.execute("ALTER TABLE tasks ADD COLUMN combined_governance_approved_sha TEXT")
         if "combined_governance_approved_reason" not in task_cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN combined_governance_approved_reason TEXT NOT NULL DEFAULT ''")
+        if "review_fix_retries" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN review_fix_retries INTEGER NOT NULL DEFAULT 0")
 
     # Migrate existing global engines.ladders to the matching project
     if "settings" in tables and "projects" in tables and "phases" in tables and "plans" in tables:
@@ -2120,6 +2123,7 @@ class Store:
             "max_usd_est": 0.0,
             "max_attempts": 4,
             "max_ci_fix_rounds": 10,
+            "max_review_fix_rounds": 4,
             "max_wall_minutes": 90,
         })
         owner_req = bool(owner_approval_required or risk_class in ("governance", "high_risk"))
@@ -2566,7 +2570,7 @@ class Store:
 
     def increment_task_counter(self, task_id: str, field: str, delta: int = 1) -> int:
         """Atomically increment one of the durable task attempt/fix counters."""
-        allowed_counters = {"attempt_count", "ci_fix_rounds", "review_fix_rounds"}
+        allowed_counters = {"attempt_count", "ci_fix_rounds", "review_fix_rounds", "review_fix_retries"}
         if field not in allowed_counters:
             raise ValueError(f"Disallowed task counter field: {field}")
         now = _utc_now()

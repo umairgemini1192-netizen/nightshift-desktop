@@ -2125,6 +2125,127 @@ class BridgeAPI:
             )
             return {"ok": True, "data": asdict(res)}
 
+        if method == "pipeline.retryReviewFix":
+            from nightshift.engine.deck import MAX_REVIEW_FIX_RETRIES
+            from nightshift.engine.pipeline_orchestrator import InvalidTransitionError, TaskOrchestrator
+
+            task_id = str(payload.get("taskId") or "").strip()
+            phase_id_arg = str(payload.get("phaseId") or "").strip()
+            req_project_id = str(payload.get("projectId") or "").strip()
+
+            task = self._store.get_task(task_id) if task_id else None
+            if task is None and phase_id_arg:
+                task = self._store.get_task(f"task-{phase_id_arg}")
+                if task is None:
+                    task = next(
+                        (
+                            t
+                            for t in self._store.list_tasks(status="BLOCKED")
+                            if str(t.get("phase_id") or "") == phase_id_arg
+                        ),
+                        None,
+                    )
+            if task is None:
+                return {"ok": False, "error": f"Task not found: {task_id or phase_id_arg}"}
+            task_id = str(task["id"])
+            task_project_id = self._store.get_task_project_id(task_id)
+            expected_project_id = req_project_id or (self._active_project_id or "")
+            if expected_project_id and task_project_id and task_project_id != expected_project_id:
+                return {
+                    "ok": False,
+                    "error": f"Task '{task_id}' does not belong to project '{expected_project_id}'.",
+                }
+            if str(task.get("status") or "") != "BLOCKED":
+                return {"ok": False, "error": f"Task '{task_id}' is {task.get('status')}, not BLOCKED."}
+            if str(task.get("block_reason") or "") != "unresolved_p1_findings":
+                return {
+                    "ok": False,
+                    "error": f"Task '{task_id}' is blocked for '{task.get('block_reason')}', not unresolved_p1_findings.",
+                }
+            retries_used = int(task.get("review_fix_retries") or 0)
+            if retries_used >= MAX_REVIEW_FIX_RETRIES:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"All {MAX_REVIEW_FIX_RETRIES} review-fix retries have been used. "
+                        "This phase stays parked; inspect the run logs and findings."
+                    ),
+                }
+
+            phase_id = str(task.get("phase_id") or phase_id_arg or "")
+            parked_rec = self._store.get_parked(phase_id) if phase_id else None
+            findings_detail = str(
+                task.get("block_detail")
+                or (parked_rec.get("reason") if parked_rec else "")
+                or ""
+            ).strip()
+
+            latest_contract = (
+                self._store.get_task_contract(str(task["contract_id"]))
+                or self._store.get_latest_task_contract(task_id)
+            )
+            if latest_contract is None:
+                return {"ok": False, "error": f"Missing frozen contract for task '{task_id}'."}
+            try:
+                old_budget = json.loads(str(latest_contract.get("budget_json") or "{}"))
+            except Exception:
+                old_budget = {}
+            used_rounds = int(task.get("review_fix_rounds") or 0)
+            prev_max = int(old_budget.get("max_review_fix_rounds", 4))
+            new_budget = dict(old_budget)
+            new_budget["max_review_fix_rounds"] = max(prev_max, used_rounds) + 4
+            _, revised_contract = self._store.revise_task_contract(task_id=task_id, budget=new_budget)
+
+            try:
+                orch = TaskOrchestrator(self._store)
+                block_tx_id = orch.latest_status_transition_id(task_id, "BLOCKED")
+                updated = orch.resume_from_blocked(
+                    task_id,
+                    restart_to_queued=True,
+                    actor="owner",
+                    idempotency_key=f"retry-review-fix:{task_id}:b{block_tx_id}",
+                )
+            except InvalidTransitionError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            new_retry_count = self._store.increment_task_counter(task_id, "review_fix_retries")
+            if phase_id:
+                self._store.unpark_phase(phase_id)
+                phase_row = self._store.get_phase(phase_id)
+                phase_updates: dict[str, Any] = {"status": "pending"}
+                if phase_row is not None and findings_detail:
+                    existing_prompt = str(phase_row.get("prompt") or "")
+                    if findings_detail not in existing_prompt:
+                        phase_updates["prompt"] = (
+                            f"{existing_prompt}\n\nPrior independent reviewer findings to fix:\n{findings_detail}"
+                        )
+                self._store.update_phase(phase_id, **phase_updates)
+
+            self._events.emit(
+                Event(
+                    kind="pipeline.review_fix_retried",
+                    plain_text=(
+                        f"Re-queued {phase_id or task_id} with fresh review-fix rounds "
+                        f"(retry {new_retry_count} of {MAX_REVIEW_FIX_RETRIES})."
+                    ),
+                    level="info",
+                    phase_id=phase_id or None,
+                    payload={
+                        "task_id": task_id,
+                        "retry_count": new_retry_count,
+                        "contract_id": revised_contract["id"],
+                    },
+                )
+            )
+            return {
+                "ok": True,
+                "data": {
+                    **updated,
+                    "review_fix_retries": new_retry_count,
+                    "contract_id": revised_contract["id"],
+                },
+            }
+
         handler = self._registry.resolve(method)
         if handler is None:
             return {"ok": False, "error": f"Unknown bridge method: {method}"}

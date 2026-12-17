@@ -442,9 +442,51 @@ export default function MissionControlPage() {
     navigate("/runs");
   };
 
+  const handleRetryReviewFix = async (item: NeedAttentionItem) => {
+    if (!item.task_id && !item.phase_id) {
+      pushToast({
+        title: "Cannot retry review fixes",
+        description: "Task identifier is missing. Open Runs to inspect the logs.",
+        tone: "danger",
+      });
+      return;
+    }
+    setGovernanceBusy(true);
+    try {
+      await bridge.call("pipeline.retryReviewFix", {
+        taskId: item.task_id,
+        phaseId: item.phase_id,
+        projectId: item.project_id ?? snapshot.activeProjectId,
+      });
+      pushToast({
+        title: "Review fixes queued",
+        description: "The phase is queued with fresh review-fix rounds.",
+        tone: "success",
+      });
+      await refreshSnapshot();
+      if (snapshot.runState !== "running") {
+        handleStartRun(item.plan_id ?? null);
+      }
+    } catch (err) {
+      pushToast({
+        title: "Could not retry review fixes",
+        description: err instanceof Error ? err.message : "Retry failed.",
+        tone: "danger",
+      });
+      await refreshSnapshot();
+    } finally {
+      setGovernanceBusy(false);
+    }
+  };
+
   const handleNeedsAttentionAction = (item: NeedAttentionItem) => {
     const kind = item.action_kind;
     const actionLower = item.action.toLowerCase();
+
+    if (kind === "retry_review_fix") {
+      void handleRetryReviewFix(item);
+      return;
+    }
 
     // "Check GitHub access, then resume": the fix is in place, so the button resumes the run
     // (Start picks up the parked phase) instead of opening Runs & History, which has no resume.
