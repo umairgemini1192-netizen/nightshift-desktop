@@ -907,6 +907,15 @@ def _migration_018_router_decision_roles(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE router_decisions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
 
+def _migration_019_task_review_fix_retries(conn: sqlite3.Connection) -> None:
+    """Ensure existing databases have tasks.review_fix_retries even if migration 9 already ran."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+        return
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "review_fix_retries" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN review_fix_retries INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -926,6 +935,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (16, "016_project_gate_ci_jobs", _migration_016_project_gate_ci_jobs),
     (17, "017_incidents_and_recovery_attempts", _migration_017_incidents_and_recovery_attempts),
     (18, "018_router_decision_roles", _migration_018_router_decision_roles),
+    (19, "019_task_review_fix_retries", _migration_019_task_review_fix_retries),
 ]
 
 

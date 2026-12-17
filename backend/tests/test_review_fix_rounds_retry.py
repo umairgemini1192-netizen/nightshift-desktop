@@ -324,3 +324,170 @@ def test_retry_review_fix_refuses_governance_or_other_blocks(tmp_path: Path) -> 
         assert res["ok"] is False
         assert "unresolved_p1_findings" in res["error"]
         assert store.get_task("task-gov")["status"] == "BLOCKED"
+
+
+def test_migration_019_adds_review_fix_retries_to_existing_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Existing DBs that already recorded migration 9 get tasks.review_fix_retries from migration 19."""
+    import sqlite3
+    import nightshift.store as store_mod
+
+    db_path = tmp_path / "legacy.db"
+    # Build a DB at migration 18 where migration 9 ran without review_fix_retries
+    monkeypatch.setattr(store_mod, "MIGRATIONS", store_mod.MIGRATIONS[:18])
+    with Store(db_path) as legacy_store:
+        legacy_store.migrate()
+        # Simulate an older schema before review_fix_retries was added to migration 5/9
+        cols = [r["name"] for r in legacy_store.connection.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "review_fix_retries" in cols:
+            legacy_store.connection.execute("PRAGMA foreign_keys = OFF")
+            legacy_store.connection.execute("ALTER TABLE tasks DROP COLUMN review_fix_retries")
+            legacy_store.connection.execute("PRAGMA foreign_keys = ON")
+            legacy_store.connection.commit()
+
+    monkeypatch.undo()
+    with Store(db_path) as upgraded:
+        applied = upgraded.migrate()
+        assert 19 in applied
+        cols_after = {r["name"] for r in upgraded.connection.execute("PRAGMA table_info(tasks)").fetchall()}
+        assert "review_fix_retries" in cols_after
+        _setup_blocked_p1_task(upgraded, tmp_path)
+        bridge = BridgeAPI(store=upgraded, events=EventBus(store=upgraded), registry=ModuleRegistry())
+        res = bridge.call(
+            "pipeline.retryReviewFix",
+            {"taskId": "task-j2-0", "phaseId": "jarvis-j2-0", "projectId": "proj-1"},
+        )
+        assert res["ok"] is True
+        assert upgraded.get_task("task-j2-0")["review_fix_retries"] == 1
+
+
+def test_retry_review_fix_is_atomic_on_failure(tmp_path: Path) -> None:
+    """If any step fails during retryReviewFix, all state changes roll back together."""
+    import sqlite3
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        _, v1_contract = _setup_blocked_p1_task(store, tmp_path)
+        store.connection.execute(
+            """
+            CREATE TRIGGER fail_phase_update BEFORE UPDATE ON phases
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated phase update failure');
+            END;
+            """
+        )
+        store.connection.commit()
+
+        bridge = BridgeAPI(store=store, events=EventBus(store=store), registry=ModuleRegistry())
+        with pytest.raises(sqlite3.DatabaseError, match="simulated phase update failure"):
+            bridge.call(
+                "pipeline.retryReviewFix",
+                {"taskId": "task-j2-0", "phaseId": "jarvis-j2-0", "projectId": "proj-1"},
+            )
+
+        task_after = store.get_task("task-j2-0")
+        assert task_after is not None
+        assert task_after["status"] == "BLOCKED"
+        assert task_after["block_reason"] == "unresolved_p1_findings"
+        assert task_after["review_fix_retries"] == 0
+        assert task_after["contract_id"] == v1_contract["id"]
+        assert store.get_latest_task_contract("task-j2-0")["version"] == 1
+        assert store.get_parked("jarvis-j2-0") is not None
+        assert store.get_phase("jarvis-j2-0")["status"] == "parked"
+
+
+def test_active_run_reconsiders_phase_requeued_via_retry_review_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A phase parked earlier in an active run is re-executed in the same run when retried."""
+    import asyncio
+    from nightshift.engine.planner import PhaseDefinition
+    from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "JARVIS", "owner/jarvis", str(tmp_path))
+        store.create_plan("plan-1", "proj-1", "JARVIS Plan")
+        store.upsert_phase("p1", "plan-1", "Phase 1", "feat/p1", prompt="Initial prompt", status="pending", position=0)
+        store.upsert_phase("p2", "plan-1", "Phase 2", "feat/p2", prompt="Phase 2 prompt", status="pending", position=1)
+
+        events = EventBus(store=store)
+        vcs = FakeGitGh()
+        engine = EngineStateMachine(
+            store=store,
+            event_bus=events,
+            quota_ledger=QuotaLedger(store),
+            vcs=vcs,
+            runners={"codex": FakeRunner("codex"), "claude": FakeRunner("claude")},
+        )
+        engine._park_retry_delays = ()
+        monkeypatch.setattr(engine, "pre_flight_checks", lambda _proj: (True, "ok"))
+
+        seen_prompts: list[tuple[str, str]] = []
+        p1_calls = 0
+
+        async def fake_execute_phase(
+            project: ProjectConfig,
+            phase: PhaseDefinition,
+            plan_id: str,
+            base_branch: str,
+            *,
+            dependencies_merged: bool = True,
+        ) -> dict[str, Any]:
+            nonlocal p1_calls
+            seen_prompts.append((phase.id, phase.prompt))
+            if phase.id == "p1":
+                p1_calls += 1
+                if p1_calls == 1:
+                    store.create_task_with_contract(
+                        task_id="task-p1",
+                        phase_id="p1",
+                        plan_id="plan-1",
+                        title="Phase 1",
+                        branch="feat/p1",
+                    )
+                    orch = TaskOrchestrator(store)
+                    lease = orch.acquire_lease("task-p1")
+                    orch.transition("task-p1", "RUNNING", idempotency_key="r1", reason="run", lease_token=lease)
+                    orch.transition("task-p1", "VERIFYING", idempotency_key="v1", reason="ver", lease_token=lease)
+                    orch.transition("task-p1", "REVIEWING", idempotency_key="rev1", reason="rev", lease_token=lease)
+                    orch.transition(
+                        "task-p1",
+                        "BLOCKED",
+                        idempotency_key="b1",
+                        reason="unresolved_p1_findings",
+                        updates={
+                            "blocked_from_status": "REVIEWING",
+                            "block_reason": "unresolved_p1_findings",
+                            "block_detail": "Fix null check in router.py",
+                        },
+                        lease_token=lease,
+                    )
+                    orch.release_lease("task-p1", lease)
+                    store.park_phase("p1", reason="Unresolved P1 review findings: Fix null check in router.py", next_step="Retry")
+                    return {"phase_id": "p1", "title": phase.title, "runner": "codex", "status": "PARKED", "detail": "p1"}
+                store.update_phase("p1", status="merged")
+                return {"phase_id": "p1", "title": phase.title, "runner": "codex", "status": "MERGED", "detail": "ok"}
+
+            # While p2 is running in the active run, owner retries p1
+            orch = TaskOrchestrator(store)
+            orch.retry_review_fix(
+                "task-p1",
+                max_retries=MAX_REVIEW_FIX_RETRIES,
+                phase_id="p1",
+                findings_detail="Fix null check in router.py",
+                actor="owner",
+            )
+            engine.notify_phase_requeued("p1")
+            store.update_phase("p2", status="merged")
+            return {"phase_id": "p2", "title": phase.title, "runner": "codex", "status": "MERGED", "detail": "ok"}
+
+        monkeypatch.setattr(engine, "_execute_phase", fake_execute_phase)
+
+        from dataclasses import replace
+        project = replace(ProjectConfig.from_dict(store.get_project("proj-1")), required_ci_jobs=["ci/test"])
+        phases = [PhaseDefinition.from_dict(p) for p in store.list_phases("plan-1")]
+        asyncio.run(engine.execute_plan(project, phases, plan_id="plan-1", reset_breaker=True))
+
+        assert p1_calls == 2
+        assert seen_prompts[0] == ("p1", "Initial prompt")
+        assert seen_prompts[1] == ("p2", "Phase 2 prompt")
+        assert seen_prompts[2][0] == "p1"
+        assert "Fix null check in router.py" in seen_prompts[2][1]

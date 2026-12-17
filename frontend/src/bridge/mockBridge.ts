@@ -1178,6 +1178,7 @@ export class MockBridge implements Bridge {
           id: taskId || `task-${phaseId}`,
           status: "QUEUED",
           review_fix_retries: retryCount,
+          run_active: this.snapshot.runState === "running",
         } as T;
       }
 

@@ -453,19 +453,28 @@ export default function MissionControlPage() {
     }
     setGovernanceBusy(true);
     try {
-      await bridge.call("pipeline.retryReviewFix", {
+      const result = await bridge.call<{ run_active?: boolean }>("pipeline.retryReviewFix", {
         taskId: item.task_id,
         phaseId: item.phase_id,
         projectId: item.project_id ?? snapshot.activeProjectId,
       });
-      pushToast({
-        title: "Review fixes queued",
-        description: "The phase is queued with fresh review-fix rounds.",
-        tone: "success",
-      });
       await refreshSnapshot();
-      if (snapshot.runState !== "running") {
+      const latestRunState = useAppStore.getState().snapshot.runState;
+      if (latestRunState !== "running") {
+        pushToast({
+          title: "Review fixes queued",
+          description: "The phase is queued with fresh review-fix rounds.",
+          tone: "success",
+        });
         handleStartRun(item.plan_id ?? null);
+      } else {
+        pushToast({
+          title: "Review fixes queued",
+          description: result?.run_active === false
+            ? "The phase is queued with fresh review-fix rounds."
+            : "The active run will pick up this phase.",
+          tone: "success",
+        });
       }
     } catch (err) {
       pushToast({

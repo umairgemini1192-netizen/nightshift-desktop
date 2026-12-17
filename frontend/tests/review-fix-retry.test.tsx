@@ -103,4 +103,34 @@ describe("Needs your attention review-fix retry", () => {
     await user.click(screen.getByRole("button", { name: "Inspect runs" }));
     expect(screen.getByTestId("runs-page")).toBeInTheDocument();
   });
+
+  it("does not call engine.start when a run is already active and tells the user the active run will pick it up", async () => {
+    const user = userEvent.setup();
+    const bridge = seedReviewFixCard();
+    (bridge as unknown as { snapshot: AppSnapshot }).snapshot.runState = "running";
+    useAppStore.setState((state) => ({
+      snapshot: { ...state.snapshot, runState: "running" },
+    }));
+    const callSpy = vi.spyOn(bridge, "call");
+
+    renderMissionControl();
+
+    await user.click(screen.getByTestId("attention-indicator"));
+    await user.click(screen.getByRole("button", { name: "Retry review fixes" }));
+
+    expect(callSpy).toHaveBeenCalledWith("pipeline.retryReviewFix", {
+      taskId: "task-jarvis-j2-0",
+      phaseId: "jarvis-j2-0",
+      projectId: "proj-x",
+    });
+    expect(callSpy).not.toHaveBeenCalledWith("engine.start", expect.anything());
+    expect(useAppStore.getState().toasts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          title: "Review fixes queued",
+          description: "The active run will pick up this phase.",
+        }),
+      ]),
+    );
+  });
 });

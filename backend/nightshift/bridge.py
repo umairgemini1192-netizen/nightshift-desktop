@@ -2180,46 +2180,26 @@ class BridgeAPI:
                 or ""
             ).strip()
 
-            latest_contract = (
-                self._store.get_task_contract(str(task["contract_id"]))
-                or self._store.get_latest_task_contract(task_id)
-            )
-            if latest_contract is None:
-                return {"ok": False, "error": f"Missing frozen contract for task '{task_id}'."}
-            try:
-                old_budget = json.loads(str(latest_contract.get("budget_json") or "{}"))
-            except Exception:
-                old_budget = {}
-            used_rounds = int(task.get("review_fix_rounds") or 0)
-            prev_max = int(old_budget.get("max_review_fix_rounds", 4))
-            new_budget = dict(old_budget)
-            new_budget["max_review_fix_rounds"] = max(prev_max, used_rounds) + 4
-            _, revised_contract = self._store.revise_task_contract(task_id=task_id, budget=new_budget)
-
             try:
                 orch = TaskOrchestrator(self._store)
-                block_tx_id = orch.latest_status_transition_id(task_id, "BLOCKED")
-                updated = orch.resume_from_blocked(
+                updated, revised_contract, new_retry_count = orch.retry_review_fix(
                     task_id,
-                    restart_to_queued=True,
+                    max_retries=MAX_REVIEW_FIX_RETRIES,
+                    phase_id=phase_id,
+                    findings_detail=findings_detail,
                     actor="owner",
-                    idempotency_key=f"retry-review-fix:{task_id}:b{block_tx_id}",
                 )
             except InvalidTransitionError as exc:
                 return {"ok": False, "error": str(exc)}
 
-            new_retry_count = self._store.increment_task_counter(task_id, "review_fix_retries")
-            if phase_id:
-                self._store.unpark_phase(phase_id)
-                phase_row = self._store.get_phase(phase_id)
-                phase_updates: dict[str, Any] = {"status": "pending"}
-                if phase_row is not None and findings_detail:
-                    existing_prompt = str(phase_row.get("prompt") or "")
-                    if findings_detail not in existing_prompt:
-                        phase_updates["prompt"] = (
-                            f"{existing_prompt}\n\nPrior independent reviewer findings to fix:\n{findings_detail}"
-                        )
-                self._store.update_phase(phase_id, **phase_updates)
+            run_active = bool(
+                (self._run_thread and self._run_thread.is_alive())
+                or (self._engine and getattr(self._engine, "is_running", False))
+            )
+            if run_active and self._engine is not None and phase_id:
+                notify = getattr(self._engine, "notify_phase_requeued", None)
+                if callable(notify):
+                    notify(phase_id)
 
             self._events.emit(
                 Event(
@@ -2243,6 +2223,7 @@ class BridgeAPI:
                     **updated,
                     "review_fix_retries": new_retry_count,
                     "contract_id": revised_contract["id"],
+                    "run_active": run_active,
                 },
             }
 

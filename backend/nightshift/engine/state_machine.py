@@ -461,6 +461,7 @@ class EngineStateMachine:
         self._park_retry_delays: tuple[float, ...] = PARK_RETRY_DELAYS_SECONDS
         # Phases whose branch is brought up to date with main before their retry (docs/STOP_AUDIT.md M4).
         self._refresh_from_main: set[str] = set()
+        self._requeued_phase_ids: set[str] = set()
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -606,6 +607,7 @@ class EngineStateMachine:
         self._stop_requested = False
         self._pause_requested = False
         self._pause_reason = None
+        self._requeued_phase_ids.clear()
         self._loop = asyncio.get_running_loop()
         self._engine_thread_id = threading.get_ident()
         reset_runner_stop(self._engine_thread_id)
@@ -736,159 +738,178 @@ class EngineStateMachine:
             if reset_breaker:
                 self.scheduler.circuit_breaker.reset()
 
-            for phase in ordered_phases:
-                # 1. Honour Stop-after-current-phase at boundary
-                if self._stop_requested:
-                    stopped_emitted = True
-                    self.events.emit(Event(
-                        kind="run.stopped",
-                        plain_text="Stop after current phase requested. Halting cleanly at phase boundary.",
-                        level="info",
-                        phase_id=phase.id,
-                        payload={"project_id": project.id},
-                    ))
-                    break
-
-                # 2. Check circuit breaker (3 parked phases in a row -> stop starting new phases)
-                if self.scheduler.circuit_breaker.is_tripped:
-                    self.events.emit(Event(
-                        kind="circuit_breaker.tripped",
-                        plain_text="Circuit breaker tripped after 3 consecutive parked phases. Pausing new phase starts.",
-                        level="warn",
-                        phase_id=phase.id,
-                        payload={"project_id": project.id},
-                    ))
-                    break
-
-                # 3. Skip already merged phases unless force_rerun
-                self._set_activity(f"Checking whether {phase.title} is already merged", phase_id=phase.id, phase_title=phase.title)
-                if not phase.force_rerun:
-                    merged_pr = self.vcs.find_merged_pr(project.repo, phase.branch)
-                    if not merged_pr:
-                        merged_pr = self._merged_pr_from_stored_number(project, phase)
-                    merge_sha = ((merged_pr or {}).get("mergeCommit") or {}).get("oid")
-                    if merge_sha and self.vcs.find_merged_pr(project.repo, f"nightshift/revert-{merge_sha}"):
-                        merged_pr = None
-                        parked = self.store.get_parked(phase.id) or {}
-                        phase = replace(phase, prompt=(
-                            f"{phase.prompt}\n\nThe previous merge {merge_sha} was reverted after the main build failed. "
-                            f"Restore the reverted changes on top of current main, fix the build failure, and open a new PR. "
-                            f"Failure: {parked.get('reason', 'Inspect the failed main build.')}"
-                        ))
-                    if merged_pr:
-                        prior = self.store.get_phase(phase.id) or {}
-                        if prior.get("status") in ("merging", "merged", "releasing", "verifying_build") or (prior.get("status") == "parked" and prior.get("pr_number")):
-                            row = self._finish_merged_delivery(project, phase, merged_pr, "none")
-                            summary_rows.append(row)
-                            # SKIPPED = historic merge with no delivery: still a completed dependency.
-                            if row["status"] in ("COMPLETED", "SKIPPED"):
-                                completed_ids.add(phase.id)
-                            else:
-                                parked_ids.add(phase.id)
-                            continue
-                        self.store.update_phase(phase.id, status="merged", pr_number=merged_pr["number"])
-                        completed_ids.add(phase.id)
-                        summary_rows.append({
-                            "phase_id": phase.id,
-                            "title": phase.title,
-                            "runner": "none",
-                            "status": "SKIPPED",
-                            "detail": f"Already merged PR #{merged_pr['number']}",
-                        })
+            phases_to_run = list(ordered_phases)
+            while True:
+                for phase in phases_to_run:
+                    stored_phase = self.store.get_phase(phase.id)
+                    if stored_phase is not None and stored_phase.get("prompt") is not None:
+                        phase = replace(phase, prompt=str(stored_phase["prompt"]))
+                    # 1. Honour Stop-after-current-phase at boundary
+                    if self._stop_requested:
+                        stopped_emitted = True
                         self.events.emit(Event(
-                            kind="phase.skipped",
-                            plain_text=f"Skipping {phase.title}: already merged via PR #{merged_pr['number']}.",
+                            kind="run.stopped",
+                            plain_text="Stop after current phase requested. Halting cleanly at phase boundary.",
                             level="info",
                             phase_id=phase.id,
+                            payload={"project_id": project.id},
                         ))
-                        continue
+                        break
 
-                # 3b. Without required CI jobs the merge gate can never pass: stop before any AI work is spent.
-                if not project.required_ci_jobs:
-                    reason = NO_REQUIRED_JOBS_REASON
-                    self._park_phase(project.id, phase, reason=reason, next_step="Set the project's required CI jobs")
-                    parked_ids.add(phase.id)
-                    summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": reason})
-                    continue
-
-                # 4. Pre-flight check before phase
-                self._set_activity(f"Getting ready to start {phase.title}", phase_id=phase.id, phase_title=phase.title)
-                pf_ok, pf_msg = self.pre_flight_checks(project)
-                if not pf_ok:
-                    # Network or git/gh auth loss backoff: pause without burning attempts (BLUEPRINT 5d, 5f)
-                    if "network" in pf_msg.lower() or "git" in pf_msg.lower():
-                        logger.warning("Transient pre-flight issue, pausing %.1fs without burning attempts: %s", self._network_backoff_seconds, pf_msg)
+                    # 2. Check circuit breaker (3 parked phases in a row -> stop starting new phases)
+                    if self.scheduler.circuit_breaker.is_tripped:
                         self.events.emit(Event(
-                            kind="preflight.backoff",
-                            plain_text=f"Pausing with backoff without burning attempts: {pf_msg}",
+                            kind="circuit_breaker.tripped",
+                            plain_text="Circuit breaker tripped after 3 consecutive parked phases. Pausing new phase starts.",
                             level="warn",
                             phase_id=phase.id,
+                            payload={"project_id": project.id},
                         ))
-                        if "network" in pf_msg.lower():
-                            with timed_activity(self.events, "internet_down", phase_id=phase.id):
-                                await asyncio.sleep(self._network_backoff_seconds)
-                        else:
-                            await asyncio.sleep(self._network_backoff_seconds)
-                        pf_ok, pf_msg = self.pre_flight_checks(project)
-                    if not pf_ok:
-                        self._park_phase(project.id, phase, reason=f"Pre-flight failed: {pf_msg}", next_step="Fix pre-flight issue")
+                        break
+
+                    # 3. Skip already merged phases unless force_rerun
+                    self._set_activity(f"Checking whether {phase.title} is already merged", phase_id=phase.id, phase_title=phase.title)
+                    if not phase.force_rerun:
+                        merged_pr = self.vcs.find_merged_pr(project.repo, phase.branch)
+                        if not merged_pr:
+                            merged_pr = self._merged_pr_from_stored_number(project, phase)
+                        merge_sha = ((merged_pr or {}).get("mergeCommit") or {}).get("oid")
+                        if merge_sha and self.vcs.find_merged_pr(project.repo, f"nightshift/revert-{merge_sha}"):
+                            merged_pr = None
+                            parked = self.store.get_parked(phase.id) or {}
+                            phase = replace(phase, prompt=(
+                                f"{phase.prompt}\n\nThe previous merge {merge_sha} was reverted after the main build failed. "
+                                f"Restore the reverted changes on top of current main, fix the build failure, and open a new PR. "
+                                f"Failure: {parked.get('reason', 'Inspect the failed main build.')}"
+                            ))
+                        if merged_pr:
+                            prior = self.store.get_phase(phase.id) or {}
+                            if prior.get("status") in ("merging", "merged", "releasing", "verifying_build") or (prior.get("status") == "parked" and prior.get("pr_number")):
+                                row = self._finish_merged_delivery(project, phase, merged_pr, "none")
+                                summary_rows.append(row)
+                                # SKIPPED = historic merge with no delivery: still a completed dependency.
+                                if row["status"] in ("COMPLETED", "SKIPPED"):
+                                    completed_ids.add(phase.id)
+                                else:
+                                    parked_ids.add(phase.id)
+                                continue
+                            self.store.update_phase(phase.id, status="merged", pr_number=merged_pr["number"])
+                            completed_ids.add(phase.id)
+                            summary_rows.append({
+                                "phase_id": phase.id,
+                                "title": phase.title,
+                                "runner": "none",
+                                "status": "SKIPPED",
+                                "detail": f"Already merged PR #{merged_pr['number']}",
+                            })
+                            self.events.emit(Event(
+                                kind="phase.skipped",
+                                plain_text=f"Skipping {phase.title}: already merged via PR #{merged_pr['number']}.",
+                                level="info",
+                                phase_id=phase.id,
+                            ))
+                            continue
+
+                    # 3b. Without required CI jobs the merge gate can never pass: stop before any AI work is spent.
+                    if not project.required_ci_jobs:
+                        reason = NO_REQUIRED_JOBS_REASON
+                        self._park_phase(project.id, phase, reason=reason, next_step="Set the project's required CI jobs")
                         parked_ids.add(phase.id)
-                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
-                        summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": pf_msg})
+                        summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": reason})
                         continue
 
-                # 5. Determine base branch (stack on parent branch if parent is parked)
-                base_branch = resolve_base_branch(phase, phases_by_id, parked_ids, default_base="main")
-                if base_branch != "main":
-                    for dep in phase.depends_on:
-                        if dep in parked_ids:
-                            parked_rec = self.store.get_parked(dep)
-                            if parked_rec:
-                                children = json.loads(parked_rec.get("stacked_children_json") or "[]")
-                                if phase.id not in children:
-                                    children.append(phase.id)
-                                    self.store.park_phase(
-                                        dep,
-                                        reason=parked_rec["reason"],
-                                        next_step=parked_rec["next_step"],
-                                        stacked_children=children,
-                                    )
+                    # 4. Pre-flight check before phase
+                    self._set_activity(f"Getting ready to start {phase.title}", phase_id=phase.id, phase_title=phase.title)
+                    pf_ok, pf_msg = self.pre_flight_checks(project)
+                    if not pf_ok:
+                        # Network or git/gh auth loss backoff: pause without burning attempts (BLUEPRINT 5d, 5f)
+                        if "network" in pf_msg.lower() or "git" in pf_msg.lower():
+                            logger.warning("Transient pre-flight issue, pausing %.1fs without burning attempts: %s", self._network_backoff_seconds, pf_msg)
+                            self.events.emit(Event(
+                                kind="preflight.backoff",
+                                plain_text=f"Pausing with backoff without burning attempts: {pf_msg}",
+                                level="warn",
+                                phase_id=phase.id,
+                            ))
+                            if "network" in pf_msg.lower():
+                                with timed_activity(self.events, "internet_down", phase_id=phase.id):
+                                    await asyncio.sleep(self._network_backoff_seconds)
+                            else:
+                                await asyncio.sleep(self._network_backoff_seconds)
+                            pf_ok, pf_msg = self.pre_flight_checks(project)
+                        if not pf_ok:
+                            self._park_phase(project.id, phase, reason=f"Pre-flight failed: {pf_msg}", next_step="Fix pre-flight issue")
+                            parked_ids.add(phase.id)
+                            self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                            summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": pf_msg})
+                            continue
 
-                if (self.store.get_phase(phase.id) or {}).get("status") == "paused":
-                    self.store.update_phase(phase.id, status="pending")
-                # 6. Execute single phase through state machine
-                if self._pause_requested:
-                    self._pause_reason = "owner_pause"
-                    self.store.update_phase(phase.id, status="paused")
-                    stopped_emitted = True
-                    break
-                self._phase_task = asyncio.create_task(self._execute_phase(project, phase, plan_id, base_branch, dependencies_merged=all(dep in completed_ids for dep in phase.depends_on)))
-                try:
-                    row = await self._phase_task
-                finally:
-                    self._phase_task = None
-                summary_rows.append(row)
-                if row["status"] == "PAUSED":
-                    stopped_emitted = True
-                    break
+                    # 5. Determine base branch (stack on parent branch if parent is parked)
+                    base_branch = resolve_base_branch(phase, phases_by_id, parked_ids, default_base="main")
+                    if base_branch != "main":
+                        for dep in phase.depends_on:
+                            if dep in parked_ids:
+                                parked_rec = self.store.get_parked(dep)
+                                if parked_rec:
+                                    children = json.loads(parked_rec.get("stacked_children_json") or "[]")
+                                    if phase.id not in children:
+                                        children.append(phase.id)
+                                        self.store.park_phase(
+                                            dep,
+                                            reason=parked_rec["reason"],
+                                            next_step=parked_rec["next_step"],
+                                            stacked_children=children,
+                                        )
 
-                if row["status"] in ("COMPLETED", "MERGED"):
-                    if self.vcs.find_merged_pr(project.repo, phase.branch):
-                        completed_ids.add(phase.id)
-                    else:
+                    if (self.store.get_phase(phase.id) or {}).get("status") == "paused":
+                        self.store.update_phase(phase.id, status="pending")
+                    # 6. Execute single phase through state machine
+                    if self._pause_requested:
+                        self._pause_reason = "owner_pause"
+                        self.store.update_phase(phase.id, status="paused")
+                        stopped_emitted = True
+                        break
+                    self._phase_task = asyncio.create_task(self._execute_phase(project, phase, plan_id, base_branch, dependencies_merged=all(dep in completed_ids for dep in phase.depends_on)))
+                    try:
+                        row = await self._phase_task
+                    finally:
+                        self._phase_task = None
+                    summary_rows.append(row)
+                    if row["status"] == "PAUSED":
+                        stopped_emitted = True
+                        break
+
+                    if row["status"] in ("COMPLETED", "MERGED"):
+                        if self.vcs.find_merged_pr(project.repo, phase.branch):
+                            completed_ids.add(phase.id)
+                        else:
+                            parked_ids.add(phase.id)
+                        self.scheduler.circuit_breaker.record_phase_result(parked=False)
+                    elif row["status"] == "PARKED":
                         parked_ids.add(phase.id)
-                    self.scheduler.circuit_breaker.record_phase_result(parked=False)
-                elif row["status"] == "PARKED":
-                    parked_ids.add(phase.id)
-                    self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
 
-                # Update deck data & morning digest after each phase
-                self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
+                    # Update deck data & morning digest after each phase
+                    self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
 
-            if not stopped_emitted:
+                if stopped_emitted or self._stop_requested or self._pause_requested:
+                    break
+                requeued_now = self._pop_requeued_phases(ordered_phases, parked_ids)
+                if requeued_now:
+                    self.scheduler.circuit_breaker.reset()
+                    phases_to_run = requeued_now
+                    continue
                 stopped_emitted = await self._retry_transient_parks(
                     project, ordered_phases, phases_by_id, plan_id, parked_ids, completed_ids, summary_rows,
                 )
+                if stopped_emitted or self._stop_requested or self._pause_requested:
+                    break
+                requeued_after_wait = self._pop_requeued_phases(ordered_phases, parked_ids)
+                if requeued_after_wait:
+                    self.scheduler.circuit_breaker.reset()
+                    phases_to_run = requeued_after_wait
+                    continue
+                break
 
         finally:
             set_keep_awake(False)
@@ -1025,6 +1046,8 @@ class EngineStateMachine:
             ))
             self._set_activity(f"Waiting until {at} to retry {titles}", project_id=project.id)
             if not await self._wait_interruptible(delay):
+                if self._requeued_phase_ids and not (self._stop_requested or self._pause_requested):
+                    return False
                 return self._end_wait_for_owner(project)
             for phase in retry:
                 if self._stop_requested or self._pause_requested:
@@ -1378,16 +1401,39 @@ class EngineStateMachine:
             require_codex_review=bool(phase.require_codex_review),
         )
 
+    def notify_phase_requeued(self, phase_id: str) -> None:
+        """Wake an active run so a phase re-queued by the owner is reconsidered."""
+        if phase_id:
+            self._requeued_phase_ids.add(phase_id)
+
+    def _pop_requeued_phases(
+        self, ordered_phases: list[PhaseDefinition], parked_ids: set[str]
+    ) -> list[PhaseDefinition]:
+        """Return phases parked earlier in this run that the owner has since unparked and re-queued."""
+        explicit = set(self._requeued_phase_ids)
+        self._requeued_phase_ids.difference_update(explicit)
+        requeued: list[PhaseDefinition] = []
+        for p in ordered_phases:
+            if p.id not in parked_ids and p.id not in explicit:
+                continue
+            row = self.store.get_phase(p.id) or {}
+            if row.get("retired_at"):
+                continue
+            if row.get("status") == "pending" and self.store.get_parked(p.id) is None:
+                parked_ids.discard(p.id)
+                requeued.append(p)
+        return requeued
+
     async def _wait_interruptible(self, seconds: float) -> bool:
-        """Sleep up to ``seconds`` in short steps; False when Pause or Stop was pressed meanwhile."""
+        """Sleep up to ``seconds`` in short steps; False when Pause, Stop, or a re-queued phase wakes it."""
         remaining = max(0.0, float(seconds))
         while remaining > 0:
-            if self._stop_requested or self._pause_requested:
+            if self._stop_requested or self._pause_requested or self._requeued_phase_ids:
                 return False
             step = min(self._wait_step_seconds, remaining)
             await asyncio.sleep(step)
             remaining -= step
-        return not (self._stop_requested or self._pause_requested)
+        return not (self._stop_requested or self._pause_requested or self._requeued_phase_ids)
 
     def _sync_review_requirement(self, task: dict[str, Any], phase: PhaseDefinition) -> dict[str, Any]:
         """Carry the phase's current Codex-review setting (Plan Builder) onto an existing task.
