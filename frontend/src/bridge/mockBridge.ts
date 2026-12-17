@@ -1154,6 +1154,34 @@ export class MockBridge implements Bridge {
         } as T;
       }
 
+      case "pipeline.retryReviewFix": {
+        const taskId = String(args?.taskId ?? "").trim();
+        const phaseId = String(args?.phaseId ?? "").trim();
+        if (!taskId && !phaseId) {
+          throw new Error("taskId or phaseId is required to retry review fixes.");
+        }
+        const matched = this.snapshot.deck?.needs_you?.find(
+          (item) => (taskId && item.task_id === taskId) || (phaseId && item.phase_id === phaseId),
+        );
+        const retryCount = (matched?.retry_count ?? 0) + 1;
+        if (this.snapshot.deck?.needs_you) {
+          this.snapshot.deck.needs_you = this.snapshot.deck.needs_you.filter(
+            (item) => !((taskId && item.task_id === taskId) || (phaseId && item.phase_id === phaseId)),
+          );
+        }
+        if (this.snapshot.deck?.needs_you_all) {
+          this.snapshot.deck.needs_you_all = this.snapshot.deck.needs_you_all.filter(
+            (item) => !((taskId && item.task_id === taskId) || (phaseId && item.phase_id === phaseId)),
+          );
+        }
+        return {
+          id: taskId || `task-${phaseId}`,
+          status: "QUEUED",
+          review_fix_retries: retryCount,
+          run_active: this.snapshot.runState === "running",
+        } as T;
+      }
+
       case "pipeline.rollbackRelease": {
         const tag = String(args?.tag ?? args?.faultyTag ?? "").trim();
         if (!tag) {

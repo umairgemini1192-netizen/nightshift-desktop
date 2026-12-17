@@ -464,6 +464,7 @@ def _migration_005_agent_pipeline(conn: sqlite3.Connection) -> None:
             attempt_count INTEGER NOT NULL DEFAULT 0,
             ci_fix_rounds INTEGER NOT NULL DEFAULT 0,
             review_fix_rounds INTEGER NOT NULL DEFAULT 0,
+            review_fix_retries INTEGER NOT NULL DEFAULT 0,
             block_reason TEXT NOT NULL DEFAULT '',
             block_detail TEXT NOT NULL DEFAULT '',
             next_step TEXT NOT NULL DEFAULT '',
@@ -721,6 +722,8 @@ def _migration_009_project_ladders_and_codex_review(conn: sqlite3.Connection) ->
             conn.execute("ALTER TABLE tasks ADD COLUMN combined_governance_approved_sha TEXT")
         if "combined_governance_approved_reason" not in task_cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN combined_governance_approved_reason TEXT NOT NULL DEFAULT ''")
+        if "review_fix_retries" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN review_fix_retries INTEGER NOT NULL DEFAULT 0")
 
     # Migrate existing global engines.ladders to the matching project
     if "settings" in tables and "projects" in tables and "phases" in tables and "plans" in tables:
@@ -904,6 +907,15 @@ def _migration_018_router_decision_roles(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE router_decisions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
 
+def _migration_019_task_review_fix_retries(conn: sqlite3.Connection) -> None:
+    """Ensure existing databases have tasks.review_fix_retries even if migration 9 already ran."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+        return
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "review_fix_retries" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN review_fix_retries INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (1, "001_initial_schema", _migration_001_initial_schema),
     (2, "002_project_columns", _migration_002_project_columns),
@@ -923,6 +935,7 @@ MIGRATIONS: list[tuple[int, str, MigrationFn]] = [
     (16, "016_project_gate_ci_jobs", _migration_016_project_gate_ci_jobs),
     (17, "017_incidents_and_recovery_attempts", _migration_017_incidents_and_recovery_attempts),
     (18, "018_router_decision_roles", _migration_018_router_decision_roles),
+    (19, "019_task_review_fix_retries", _migration_019_task_review_fix_retries),
 ]
 
 
@@ -2120,6 +2133,7 @@ class Store:
             "max_usd_est": 0.0,
             "max_attempts": 4,
             "max_ci_fix_rounds": 10,
+            "max_review_fix_rounds": 4,
             "max_wall_minutes": 90,
         })
         owner_req = bool(owner_approval_required or risk_class in ("governance", "high_risk"))
@@ -2566,7 +2580,7 @@ class Store:
 
     def increment_task_counter(self, task_id: str, field: str, delta: int = 1) -> int:
         """Atomically increment one of the durable task attempt/fix counters."""
-        allowed_counters = {"attempt_count", "ci_fix_rounds", "review_fix_rounds"}
+        allowed_counters = {"attempt_count", "ci_fix_rounds", "review_fix_rounds", "review_fix_retries"}
         if field not in allowed_counters:
             raise ValueError(f"Disallowed task counter field: {field}")
         now = _utc_now()

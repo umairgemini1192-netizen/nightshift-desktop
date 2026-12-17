@@ -30,8 +30,9 @@ def test_upgrade_from_016_keeps_existing_data(tmp_path: Path, monkeypatch: pytes
             store.migrate()
         assert store.current_schema_version() == 16
         LessonsLibrary(store).record_occurrence("timeout", occurred_at="2026-12-01T00:00:00+00:00", id="old-1")
-        assert store.migrate() == [17, 18]
-        assert store.current_schema_version() == 18
+        expected_versions = list(range(17, len(store_module.MIGRATIONS) + 1))
+        assert store.migrate() == expected_versions
+        assert store.current_schema_version() == len(store_module.MIGRATIONS)
         assert store.connection.execute("SELECT COUNT(*) FROM lesson_occurrences").fetchone()[0] == 1
         assert store.connection.execute("SELECT COUNT(*) FROM incidents").fetchone()[0] == 0
         assert store.migrate() == []

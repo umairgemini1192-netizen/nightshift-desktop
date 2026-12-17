@@ -43,6 +43,7 @@ NEEDS_YOU_SHOWN = 3
 CALL_EVENTS = ("run", "idle_hang")
 
 DEFAULT_PARK_ACTION = "Inspect logs and resume"
+MAX_REVIEW_FIX_RETRIES = 3
 
 
 def park_action_kind(next_step: str) -> str:
@@ -176,6 +177,50 @@ def generate_deck_data(
             seen_ids.add(phase_id)
             if proj_repo and tag:
                 seen_ids.add(f"release:{proj_repo}:{tag}")
+        elif block_reason == "unresolved_p1_findings":
+            parked_rec = store.get_parked(phase_id)
+            if parked_rec is not None and parked_rec.get("dismissed_at") is not None:
+                seen_ids.add(phase_id)
+                continue
+            phase_row = store.get_phase(phase_id) or {}
+            retries_used = int(task.get("review_fix_retries") or 0)
+            detail_text = str(
+                task.get("block_detail")
+                or (parked_rec.get("reason") if parked_rec else "")
+                or "The independent reviewer found issues that still need fixing."
+            ).strip()
+            if retries_used >= MAX_REVIEW_FIX_RETRIES:
+                item = {
+                    "phase_id": phase_id,
+                    "task_id": str(task["id"]),
+                    "plan_id": str(task.get("plan_id") or phase_row.get("plan_id") or "") or None,
+                    "project_id": project_id,
+                    "headline": f"Phase {phase_id} reached the retry limit ({retries_used} of {MAX_REVIEW_FIX_RETRIES})",
+                    "detail": f"All {MAX_REVIEW_FIX_RETRIES} review-fix retries have been used, so this phase stays parked. {detail_text}",
+                    "parked_at": parked_rec.get("parked_at") if parked_rec else None,
+                    "dismissable": True,
+                    "action": "Inspect runs",
+                    "action_kind": "open_runs",
+                    "retry_count": retries_used,
+                    "max_retries": MAX_REVIEW_FIX_RETRIES,
+                }
+            else:
+                item = {
+                    "phase_id": phase_id,
+                    "task_id": str(task["id"]),
+                    "plan_id": str(task.get("plan_id") or phase_row.get("plan_id") or "") or None,
+                    "project_id": project_id,
+                    "headline": f"Phase {phase_id} stopped after review findings",
+                    "detail": detail_text,
+                    "parked_at": parked_rec.get("parked_at") if parked_rec else None,
+                    "dismissable": True,
+                    "action": "Retry review fixes",
+                    "action_kind": "retry_review_fix",
+                    "retry_count": retries_used,
+                    "max_retries": MAX_REVIEW_FIX_RETRIES,
+                }
+            needs_you.append(item)
+            seen_ids.add(phase_id)
 
     if proj_repo:
         for rel in store.list_release_verifications(repo=proj_repo, limit=-1):

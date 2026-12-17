@@ -13,6 +13,7 @@ export const SCENARIO_NAMES: readonly ScenarioName[] = [
   "ci-healing",
   "finished",
   "governance",
+  "review-fix-blocked",
   "council-drafting",
   "council-critique",
   "council-final-ready",
@@ -832,6 +833,28 @@ SCENARIO_FIXTURES["running-elsewhere"].runningNow = {
 for (const name of ["coding", "coding-stalled"] as const) {
   SCENARIO_FIXTURES[name] = structuredClone(SCENARIO_FIXTURES.running);
   SCENARIO_FIXTURES[name].scenario = name;
+}
+
+SCENARIO_FIXTURES["review-fix-blocked"] = structuredClone(SCENARIO_FIXTURES.failure);
+SCENARIO_FIXTURES["review-fix-blocked"].scenario = "review-fix-blocked";
+SCENARIO_FIXTURES["review-fix-blocked"].headline = "1 phase stopped after review findings";
+if (SCENARIO_FIXTURES["review-fix-blocked"].deck) {
+  SCENARIO_FIXTURES["review-fix-blocked"].deck.headline = "1 phase stopped after review findings";
+  SCENARIO_FIXTURES["review-fix-blocked"].deck.needs_you = [
+    {
+      phase_id: "jarvis-j2-0",
+      task_id: "task-jarvis-j2-0",
+      plan_id: "plan-jarvis",
+      project_id: "nightshift-desktop",
+      headline: "Phase jarvis-j2-0 stopped after review findings",
+      detail: "Unresolved P1 review findings: Fix null check before dereferencing session.",
+      action: "Retry review fixes",
+      action_kind: "retry_review_fix",
+      retry_count: 0,
+      max_retries: 3,
+      dismissable: true,
+    },
+  ];
 }
 
 export function parseScenarioParam(search: string): ScenarioName {

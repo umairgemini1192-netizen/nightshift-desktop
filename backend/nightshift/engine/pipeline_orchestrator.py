@@ -725,6 +725,198 @@ class TaskOrchestrator:
             allow_unleased=allow_unleased,
         )
 
+    def retry_review_fix(
+        self,
+        task_id: str,
+        *,
+        max_retries: int,
+        phase_id: str = "",
+        findings_detail: str = "",
+        actor: str = "owner",
+    ) -> tuple[dict[str, Any], dict[str, Any], int]:
+        """Atomically revise contract, transition BLOCKED->QUEUED, increment retry counter, unpark, and re-queue phase."""
+        conn = self.store.connection
+        now = _utc_iso()
+        with self.store.lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if task_row is None:
+                    raise KeyError(f"Task not found: {task_id}")
+                task = dict(task_row)
+                if str(task.get("status") or "") != "BLOCKED":
+                    raise InvalidTransitionError(f"Task '{task_id}' is {task.get('status')}, not BLOCKED.")
+                if str(task.get("block_reason") or "") != "unresolved_p1_findings":
+                    raise InvalidTransitionError(
+                        f"Task '{task_id}' is blocked for '{task.get('block_reason')}', not unresolved_p1_findings."
+                    )
+                retries_used = int(task.get("review_fix_retries") or 0)
+                if retries_used >= max_retries:
+                    raise InvalidTransitionError(
+                        f"All {max_retries} review-fix retries have been used. "
+                        "This phase stays parked; inspect the run logs and findings."
+                    )
+
+                contract_row = conn.execute(
+                    "SELECT * FROM task_contracts WHERE id = ?",
+                    (str(task["contract_id"]),),
+                ).fetchone()
+                if contract_row is None:
+                    contract_row = conn.execute(
+                        "SELECT * FROM task_contracts WHERE task_id = ? ORDER BY version DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                if contract_row is None:
+                    raise InvalidTransitionError(f"Missing frozen contract for task '{task_id}'.")
+                latest = dict(contract_row)
+
+                if str(latest["id"]) == str(task["contract_id"]):
+                    ok_contract, contract_msg = verify_contract_integrity(
+                        latest,
+                        expected_sha256=str(task["contract_sha256"]),
+                    )
+                    if not ok_contract:
+                        raise InvalidTransitionError(f"Cannot retry task {task_id}: {contract_msg}")
+
+                try:
+                    old_budget = json.loads(str(latest.get("budget_json") or "{}"))
+                except Exception:
+                    old_budget = {}
+                used_rounds = int(task.get("review_fix_rounds") or 0)
+                prev_max = int(old_budget.get("max_review_fix_rounds", 4))
+                new_budget = dict(old_budget)
+                new_budget["max_review_fix_rounds"] = max(prev_max, used_rounds) + 4
+
+                next_version = int(latest["version"]) + 1
+                contract_id = f"{task_id}-v{next_version}"
+                next_risk = str(latest["risk_class"])
+                next_rf = json.loads(str(latest["risk_factors_json"]))
+                next_ac = json.loads(str(latest["acceptance_criteria_json"]))
+                next_ag = json.loads(str(latest["allowed_globs_json"]))
+                next_fg = json.loads(str(latest["forbidden_globs_json"]))
+                next_owner_req = bool(latest["owner_approval_required"]) or (next_risk in ("governance", "high_risk"))
+
+                canonical, digest = self.store._build_contract_canonical(
+                    task_id=task_id,
+                    version=next_version,
+                    phase_id=str(task["phase_id"]),
+                    title=str(task["title"]),
+                    risk_class=next_risk,
+                    risk_factors=next_rf,
+                    acceptance_criteria=next_ac,
+                    allowed_globs=next_ag,
+                    forbidden_globs=next_fg,
+                    budget=new_budget,
+                    owner_approval_required=next_owner_req,
+                    frozen_at=now,
+                )
+
+                conn.execute(
+                    """
+                    INSERT INTO task_contracts (
+                        id, task_id, version, risk_class, risk_factors_json,
+                        acceptance_criteria_json, allowed_globs_json, forbidden_globs_json,
+                        budget_json, owner_approval_required, canonical_json,
+                        contract_sha256, frozen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        contract_id,
+                        task_id,
+                        next_version,
+                        next_risk,
+                        json.dumps(next_rf, sort_keys=True),
+                        json.dumps(next_ac),
+                        json.dumps(next_ag),
+                        json.dumps(next_fg),
+                        json.dumps(new_budget, sort_keys=True),
+                        1 if next_owner_req else 0,
+                        canonical,
+                        digest,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE evidence_records
+                    SET verified = 0, rejection_reason = 'contract_revised'
+                    WHERE task_id = ?
+                    """,
+                    (task_id,),
+                )
+
+                block_tx_row = conn.execute(
+                    "SELECT MAX(id) AS max_id FROM task_transitions WHERE task_id = ? AND to_status = 'BLOCKED'",
+                    (task_id,),
+                ).fetchone()
+                block_tx_id = int(block_tx_row["max_id"]) if block_tx_row is not None and block_tx_row["max_id"] is not None else 0
+                idempotency_key = f"retry-review-fix:{task_id}:b{block_tx_id}"
+                existing_tx = conn.execute(
+                    "SELECT task_id FROM task_transitions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing_tx is not None:
+                    idempotency_key = f"{idempotency_key}:r{retries_used + 1}"
+
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET contract_id = ?,
+                        contract_sha256 = ?,
+                        risk_class = ?,
+                        review_sha = NULL,
+                        approved_sha = NULL,
+                        owner_approved_by = NULL,
+                        owner_approved_sha = NULL,
+                        owner_approved_at = NULL,
+                        assertion_waiver_sha = NULL,
+                        assertion_waiver_reason = '',
+                        status = 'QUEUED',
+                        blocked_from_status = '',
+                        block_reason = '',
+                        block_detail = '',
+                        next_step = '',
+                        review_fix_retries = COALESCE(review_fix_retries, 0) + 1,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (contract_id, digest, next_risk, now, task_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_transitions (
+                        task_id, from_status, to_status, idempotency_key, reason, actor, created_at
+                    ) VALUES (?, 'BLOCKED', 'QUEUED', ?, 'Owner restarted task to QUEUED', ?, ?)
+                    """,
+                    (task_id, idempotency_key, actor, now),
+                )
+
+                effective_phase_id = phase_id or str(task.get("phase_id") or "")
+                if effective_phase_id:
+                    conn.execute("DELETE FROM parked WHERE phase_id = ?", (effective_phase_id,))
+                    phase_row = conn.execute("SELECT * FROM phases WHERE id = ?", (effective_phase_id,)).fetchone()
+                    if phase_row is not None:
+                        existing_prompt = str(phase_row["prompt"] or "")
+                        new_prompt = existing_prompt
+                        if findings_detail and findings_detail not in existing_prompt:
+                            new_prompt = (
+                                f"{existing_prompt}\n\nPrior independent reviewer findings to fix:\n{findings_detail}"
+                            )
+                        conn.execute(
+                            "UPDATE phases SET status = 'pending', prompt = ? WHERE id = ?",
+                            (new_prompt, effective_phase_id),
+                        )
+
+                updated_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                revised_row = conn.execute("SELECT * FROM task_contracts WHERE id = ?", (contract_id,)).fetchone()
+                conn.commit()
+                assert updated_row is not None and revised_row is not None
+                updated_task = dict(updated_row)
+                return updated_task, dict(revised_row), int(updated_task.get("review_fix_retries") or 0)
+            except Exception:
+                conn.rollback()
+                raise
+
     def retry_failed_task(
         self,
         task_id: str,
