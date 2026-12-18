@@ -1,0 +1,317 @@
+"""Tests for raising default review-fix rounds to 4 and one-click retry of unresolved_p1_findings."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from nightshift.bridge import BridgeAPI
+from nightshift.engine.ci import CiPipelineManager
+from nightshift.engine.deck import generate_deck_data
+from nightshift.engine.pipeline_contracts import DiffPathEntry
+from nightshift.engine.pipeline_economics import PipelineEconomics
+from nightshift.engine.pipeline_orchestrator import TaskOrchestrator
+from nightshift.engine.scheduler import Scheduler
+from nightshift.engine.vcs import FakeGitGh
+from nightshift.engine.verify import RiskAssessment
+from nightshift.events import EventBus
+from nightshift.modules.registry import ModuleRegistry
+from nightshift.quota.ledger import QuotaLedger
+from nightshift.runners import FakeRunner, RunnerResult
+from nightshift.store import Store
+
+
+def _seed_project_plan_phase(store: Store, *, project_id: str = "proj-1", plan_id: str = "plan-1", phase_id: str = "p1"):
+    store.create_project(project_id, "DriveLift", "owner/repo", "/tmp/repo")
+    store.create_plan(plan_id, project_id, "Plan 1")
+    store.upsert_phase(
+        phase_id,
+        plan_id,
+        "Implement feature",
+        "feat/p1",
+        prompt="Write the feature cleanly.",
+    )
+
+
+def test_default_review_fix_rounds_is_four(tmp_path: Path) -> None:
+    sig = inspect.signature(CiPipelineManager.watch_and_heal)
+    assert sig.parameters["max_review_fix_rounds"].default == 4
+
+    with Store(tmp_path / "test.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-p1",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+        )
+        budget = json.loads(str(contract["budget_json"]))
+        assert budget["max_review_fix_rounds"] == 4
+
+        # Task without explicit max_review_fix_rounds in budget_json also defaults to 4 in PipelineEconomics.
+        store.create_task_with_contract(
+            task_id="task-legacy-budget",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Legacy budget",
+            branch="feat/legacy",
+            budget={"max_tokens": 120000, "max_usd_est": 0.5, "max_attempts": 4, "max_ci_fix_rounds": 10},
+        )
+        econ = PipelineEconomics(store)
+        for used in range(4):
+            store.update_task_fields("task-legacy-budget", review_fix_rounds=used)
+            chk = econ.check_hard_budgets(task_id="task-legacy-budget", role="review_fixer")
+            assert chk.allowed is True, f"Expected review_fix_rounds={used} to be allowed under default 4"
+
+        store.update_task_fields("task-legacy-budget", review_fix_rounds=4)
+        chk_capped = econ.check_hard_budgets(task_id="task-legacy-budget", role="review_fixer")
+        assert chk_capped.allowed is False
+        assert "4/4" in chk_capped.reason
+
+
+class _FakeVcsForReviewRounds(FakeGitGh):
+    """Fake gh/vcs supporting multiple review cycles on a real git worktree."""
+
+    def __init__(self, repo_dir: Path, branch: str) -> None:
+        super().__init__()
+        self.repo_dir = repo_dir
+        self.branch = branch
+        self.pr_number = 42
+        self.add_pr(branch, number=42)
+
+    def _head(self) -> str:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+    def remote_branch_sha(self, _local_repo: Path, branch: str) -> str:
+        if branch == "main":
+            return subprocess.check_output(["git", "rev-parse", "main"], cwd=self.repo_dir, text=True).strip()
+        return self._head()
+
+    def find_open_pr(self, _repo: str, _branch: str) -> dict[str, Any]:
+        return {"number": self.pr_number, "url": "https://github.com/owner/repo/pull/42", "headRefOid": self._head()}
+
+    def local_head_sha(self, _wt: Path) -> str:
+        return self._head()
+
+    def watch_pr_checks(self, _repo: str, _pr: int, _wt: Path, on_poll=None) -> tuple[bool, str]:
+        if on_poll:
+            on_poll([{"name": "ci/test", "state": "SUCCESS", "conclusion": "SUCCESS"}])
+        return True, "All checks passed"
+
+    def get_diff(self, _wt: Path, base: str = "main") -> str:
+        return subprocess.check_output(["git", "diff", f"{base}..HEAD"], cwd=self.repo_dir, text=True)
+
+    def list_changed_files(self, _wt: Path, base: str = "main") -> list[str]:
+        return ["app.py"]
+
+    def list_changed_entries(self, _wt: Path, base: str = "main") -> list[DiffPathEntry]:
+        return [DiffPathEntry(status="M", path="app.py")]
+
+    def push_branch(self, _wt: Path, _branch: str) -> None:
+        return None
+
+
+def test_ci_pipeline_uses_four_review_fix_rounds_with_fake_runner_and_fake_gh(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    subprocess.run(["git", "checkout", "-b", "feat/p1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo_dir, check=True, capture_output=True)
+
+    def _commit_fix(_prompt: str, workdir: Path, _model: str | None, _effort: str) -> None:
+        p = workdir / "app.py"
+        p.write_text(p.read_text(encoding="utf-8") + "# fixed\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=workdir, check=True)
+        subprocess.run(["git", "commit", "-m", "fix review finding"], cwd=workdir, check=True, capture_output=True)
+
+    p1_payload = json.dumps({
+        "verdict": "CHANGES",
+        "summary": "Missing docstring",
+        "findings": [{"priority": "P1", "file": "app.py", "line": 1, "message": "Add docstring"}],
+    })
+    approve_payload = json.dumps({
+        "verdict": "APPROVE",
+        "summary": "Looks good",
+        "findings": [],
+    })
+
+    # Coder/fixer uses agy (google); independent reviewer uses codex (openai).
+    # Reviewer rejects 3 times (requiring 3 fix rounds) and approves on the 4th review;
+    # under the old default of 2 this would stop, under 4 it succeeds.
+    fixer_runner = FakeRunner(
+        name="agy",
+        responses=[
+            RunnerResult(rc=0, stdout="fixed 1", stderr=""),
+            RunnerResult(rc=0, stdout="fixed 2", stderr=""),
+            RunnerResult(rc=0, stdout="fixed 3", stderr=""),
+        ],
+        on_call=_commit_fix,
+    )
+    reviewer_runner = FakeRunner(
+        name="codex",
+        responses=[
+            RunnerResult(rc=0, stdout=p1_payload, stderr=""),
+            RunnerResult(rc=0, stdout=p1_payload, stderr=""),
+            RunnerResult(rc=0, stdout=p1_payload, stderr=""),
+            RunnerResult(rc=0, stdout=approve_payload, stderr=""),
+        ],
+    )
+
+    with Store(tmp_path / "ci.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-p1",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+        )
+        events = EventBus(store=store)
+        quota = QuotaLedger(store)
+        sched = Scheduler(store, quota)
+        vcs = _FakeVcsForReviewRounds(repo_dir, "feat/p1")
+        mgr = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {"agy": fixer_runner, "codex": reviewer_runner},
+            events,
+        )
+        res = asyncio.run(
+            mgr.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=contract,
+                contributing_providers={"google"},
+            )
+        )
+        assert res.passed is True
+        assert res.reviewer_provider == "openai"
+        assert res.reviewer_provider not in {"google"}
+
+
+def test_retry_blocked_review_findings_preserves_frozen_contract_and_caps_at_three(tmp_path: Path) -> None:
+    with Store(tmp_path / "retry.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, v1_contract = store.create_task_with_contract(
+            task_id="task-p1",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 10, "max_review_fix_rounds": 2},
+        )
+        v1_canonical = v1_contract["canonical_json"]
+        v1_sha = v1_contract["contract_sha256"]
+
+        orch = TaskOrchestrator(store)
+        events = EventBus(store=store)
+        bridge = BridgeAPI(store=store, events=events, registry=ModuleRegistry())
+        bridge.call("projects.select", {"projectId": "proj-1"})
+
+        def _block_on_p1(round_label: str) -> None:
+            cur = store.get_task("task-p1")
+            assert cur is not None
+            if cur["status"] == "QUEUED":
+                orch.transition("task-p1", "RUNNING", idempotency_key=f"run-{round_label}", reason="start", actor="owner")
+                orch.transition("task-p1", "VERIFYING", idempotency_key=f"ver-{round_label}", reason="verify", actor="owner")
+                orch.transition("task-p1", "REVIEWING", idempotency_key=f"rev-{round_label}", reason="review", actor="owner")
+            store.update_task_fields("task-p1", review_fix_rounds=4, head_sha="abc1234", pr_number=99)
+            orch.transition(
+                "task-p1",
+                "BLOCKED",
+                idempotency_key=f"blk-{round_label}",
+                reason=f"Unresolved P1 review findings: Null check missing ({round_label})",
+                actor="owner",
+                updates={
+                    "blocked_from_status": "REVIEWING",
+                    "block_reason": "unresolved_p1_findings",
+                    "block_detail": f"Unresolved P1 review findings: Null check missing ({round_label})",
+                },
+            )
+            store.park_phase("p1", reason=f"Unresolved P1 review findings: Null check missing ({round_label})", next_step="Fix remaining CI or review failure")
+
+        # 1st block -> deck shows one-click retry button
+        _block_on_p1("r1")
+        deck = generate_deck_data(store, "proj-1")
+        assert len(deck["needs_you"]) == 1
+        item = deck["needs_you"][0]
+        assert item["action_kind"] == "retry_review_findings"
+        assert item["action"] == "Retry with review fixes"
+        assert item["task_id"] == "task-p1"
+        assert item["retry_count"] == 0
+        assert item["max_retries"] == 3
+
+        # Retry 1 via bridge
+        res1 = bridge.call("pipeline.retryReviewFindings", {"taskId": "task-p1", "projectId": "proj-1"})
+        assert res1["ok"] is True
+        assert res1["data"]["status"] == "QUEUED"
+        assert res1["data"]["review_fix_rounds"] == 0
+        assert res1["data"]["retry_count"] == 1
+
+        # Existing frozen v1 contract is untouched; v2 appended with max_review_fix_rounds=4
+        v1_after = store.get_task_contract("task-p1-v1")
+        assert v1_after is not None
+        assert v1_after["canonical_json"] == v1_canonical
+        assert v1_after["contract_sha256"] == v1_sha
+        v2_after = store.get_task_contract("task-p1-v2")
+        assert v2_after is not None
+        assert json.loads(str(v2_after["budget_json"]))["max_review_fix_rounds"] == 4
+
+        # Phase is unparked, pending, and has the reviewer findings fed into its prompt
+        assert store.get_parked("p1") is None
+        phase_row = store.get_phase("p1")
+        assert phase_row is not None
+        assert phase_row["status"] == "pending"
+        assert "Null check missing (r1)" in str(phase_row["prompt"])
+
+        # Retries 2 and 3 succeed
+        _block_on_p1("r2")
+        res2 = bridge.call("pipeline.retryReviewFindings", {"taskId": "task-p1", "projectId": "proj-1"})
+        assert res2["ok"] is True
+        assert res2["data"]["retry_count"] == 2
+
+        _block_on_p1("r3")
+        res3 = bridge.call("pipeline.retryReviewFindings", {"taskId": "task-p1", "projectId": "proj-1"})
+        assert res3["ok"] is True
+        assert res3["data"]["retry_count"] == 3
+
+        # 4th block: cap (3 retries) reached -> stays parked and says so plainly
+        _block_on_p1("r4")
+        deck_capped = generate_deck_data(store, "proj-1")
+        assert len(deck_capped["needs_you"]) == 1
+        capped_item = deck_capped["needs_you"][0]
+        assert "stayed parked after 3 review retries" in capped_item["headline"]
+        assert "All 3 review-fix retries were used" in capped_item["detail"]
+        assert capped_item["action_kind"] == "open_runs"
+        assert capped_item["retry_count"] == 3
+
+        res4 = bridge.call("pipeline.retryReviewFindings", {"taskId": "task-p1", "projectId": "proj-1"})
+        assert res4["ok"] is False
+        assert "All 3 review-fix retries have been used" in res4["error"]
+        assert store.get_task("task-p1")["status"] == "BLOCKED"
+        assert store.get_parked("p1") is not None

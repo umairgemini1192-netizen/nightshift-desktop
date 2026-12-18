@@ -17,7 +17,8 @@ export type ScenarioName =
   | "council-drafting"
   | "council-critique"
   | "council-final-ready"
-  | "council-substitution";
+  | "council-substitution"
+  | "review-findings-blocked";
 
 export type AppRunState = "idle" | "running" | "paused" | "waiting" | "cooling" | "failed" | "done";
 
@@ -40,6 +41,7 @@ export type NeedAttentionActionKind =
   | "open_settings"
   | "open_runs"
   | "resume_run"
+  | "retry_review_findings"
   | "fix_login";
 
 export interface NeedAttentionItem {
@@ -64,6 +66,8 @@ export interface NeedAttentionItem {
   dismissable?: boolean;
   /** Earlier stops with the same cause saved a fix. "seen" counts how often it stopped; nothing proves the fix worked. */
   known_fix?: { seen: number; fix: string };
+  retry_count?: number;
+  max_retries?: number;
 }
 
 export interface DoneTonightItem {

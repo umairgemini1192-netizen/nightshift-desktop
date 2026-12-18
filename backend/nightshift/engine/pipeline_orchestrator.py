@@ -774,6 +774,99 @@ class TaskOrchestrator:
             allow_unleased=allow_unleased,
         )
 
+    MAX_REVIEW_FINDINGS_RETRIES = 3
+    REVIEW_RETRY_SETTING_PREFIX = "task.review_retry_count."
+    REVIEW_FINDINGS_PROMPT_MARKER = "\n\nReview findings from previous attempt (fix these):\n"
+
+    def get_review_findings_retry_count(self, task_id: str) -> int:
+        """Return how many times a BLOCKED(unresolved_p1_findings) task has been retried."""
+        raw = self.store.get_setting(f"{self.REVIEW_RETRY_SETTING_PREFIX}{task_id}", "0") or "0"
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
+
+    def retry_blocked_review_findings(
+        self,
+        task_id: str,
+        *,
+        actor: str = "owner",
+        max_retries: int = MAX_REVIEW_FINDINGS_RETRIES,
+        max_review_fix_rounds: int = 4,
+        lease_token: str | None = None,
+        allow_unleased: bool = False,
+    ) -> dict[str, Any]:
+        """Resume a task blocked on unresolved_p1_findings with a new contract version and fresh rounds."""
+        task = self.store.get_task(task_id)
+        if task is None:
+            raise KeyError(f"Unknown task: {task_id}")
+        if task["status"] != "BLOCKED":
+            raise InvalidTransitionError(f"Task {task_id} is {task['status']}, not BLOCKED.")
+        if str(task.get("block_reason") or "") != "unresolved_p1_findings":
+            raise InvalidTransitionError(
+                f"Task {task_id} is blocked for '{task.get('block_reason') or 'unknown'}', not unresolved_p1_findings."
+            )
+
+        retry_count = self.get_review_findings_retry_count(task_id)
+        if retry_count >= max_retries:
+            raise InvalidTransitionError(
+                f"All {max_retries} review-fix retries have been used for task {task_id}; the phase stays parked."
+            )
+
+        findings_detail = str(task.get("block_detail") or "").strip()
+        latest_contract = self.store.get_latest_task_contract(task_id) or self.store.get_task_contract(
+            str(task["contract_id"])
+        )
+        try:
+            old_budget = json.loads(str((latest_contract or {}).get("budget_json") or "{}"))
+        except Exception:
+            old_budget = {}
+        next_budget = dict(old_budget)
+        next_budget["max_review_fix_rounds"] = max(
+            int(old_budget.get("max_review_fix_rounds", 0)),
+            max_review_fix_rounds,
+        )
+
+        # Append a new frozen contract version rather than mutating any existing frozen contract.
+        self.store.revise_task_contract(task_id=task_id, budget=next_budget)
+
+        block_tx_id = self.latest_status_transition_id(task_id, "BLOCKED")
+        updated_task = self.resume_from_blocked(
+            task_id,
+            restart_to_queued=True,
+            actor=actor,
+            idempotency_key=f"review-retry:{task_id}:r{retry_count + 1}:b{block_tx_id}",
+            lease_token=lease_token,
+            allow_unleased=allow_unleased,
+        )
+        updated_task = self.store.update_task_fields(
+            task_id,
+            lease_token=lease_token,
+            review_fix_rounds=0,
+        )
+        next_retry_count = retry_count + 1
+        self.store.set_setting(f"{self.REVIEW_RETRY_SETTING_PREFIX}{task_id}", str(next_retry_count))
+
+        phase_id = str(updated_task.get("phase_id") or "")
+        if phase_id:
+            phase_row = self.store.get_phase(phase_id)
+            if phase_row is not None:
+                phase_updates: dict[str, Any] = {"status": "pending"}
+                if findings_detail:
+                    base_prompt = str(phase_row.get("prompt") or "")
+                    if self.REVIEW_FINDINGS_PROMPT_MARKER in base_prompt:
+                        base_prompt = base_prompt.split(self.REVIEW_FINDINGS_PROMPT_MARKER, 1)[0]
+                    phase_updates["prompt"] = f"{base_prompt}{self.REVIEW_FINDINGS_PROMPT_MARKER}{findings_detail}"
+                self.store.update_phase(phase_id, **phase_updates)
+            self.store.unpark_phase(phase_id)
+
+        return {
+            "task": updated_task,
+            "retry_count": next_retry_count,
+            "max_retries": max_retries,
+            "findings_fed": bool(findings_detail),
+        }
+
     # ------------------------------------------------------------------
     # Durable remote_operations outbox & side-effect reconciliation
     # ------------------------------------------------------------------
