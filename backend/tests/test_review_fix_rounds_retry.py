@@ -315,3 +315,236 @@ def test_retry_blocked_review_findings_preserves_frozen_contract_and_caps_at_thr
         assert "All 3 review-fix retries have been used" in res4["error"]
         assert store.get_task("task-p1")["status"] == "BLOCKED"
         assert store.get_parked("p1") is not None
+
+
+def test_retry_blocked_review_findings_is_atomic_on_failure(tmp_path: Path) -> None:
+    """If any step of retry_blocked_review_findings fails, all state changes roll back cleanly."""
+    import pytest
+
+    with Store(tmp_path / "atomic.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, v1_contract = store.create_task_with_contract(
+            task_id="task-atomic",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 10, "max_review_fix_rounds": 2},
+        )
+        orch = TaskOrchestrator(store)
+        orch.transition("task-atomic", "RUNNING", idempotency_key="run-1", reason="start", actor="owner")
+        orch.transition("task-atomic", "VERIFYING", idempotency_key="ver-1", reason="verify", actor="owner")
+        orch.transition("task-atomic", "REVIEWING", idempotency_key="rev-1", reason="review", actor="owner")
+        store.update_task_fields("task-atomic", review_fix_rounds=2, head_sha="deadbeef", pr_number=77)
+        orch.transition(
+            "task-atomic",
+            "BLOCKED",
+            idempotency_key="blk-1",
+            reason="Unresolved P1 review findings: Null check missing",
+            actor="owner",
+            updates={
+                "blocked_from_status": "REVIEWING",
+                "block_reason": "unresolved_p1_findings",
+                "block_detail": "Unresolved P1 review findings: Null check missing",
+            },
+        )
+        store.park_phase("p1", reason="Unresolved P1 review findings: Null check missing", next_step="Retry")
+
+        # Inject a failure at the final unpark step inside the transaction.
+        with store.connection:
+            store.connection.execute(
+                """
+                CREATE TRIGGER fail_unpark BEFORE DELETE ON parked
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated crash during unpark');
+                END;
+                """
+            )
+
+        with pytest.raises(Exception, match="simulated crash during unpark"):
+            orch.retry_blocked_review_findings("task-atomic", actor="owner")
+
+        # Every piece of state must remain untouched (task still BLOCKED, contract still v1, phase still parked).
+        task_after = store.get_task("task-atomic")
+        assert task_after is not None
+        assert task_after["status"] == "BLOCKED"
+        assert task_after["block_reason"] == "unresolved_p1_findings"
+        assert task_after["review_fix_rounds"] == 2
+        assert task_after["contract_id"] == v1_contract["id"]
+        assert store.get_task_contract("task-atomic-v2") is None
+        assert orch.get_review_findings_retry_count("task-atomic") == 0
+        assert orch.get_pending_review_findings("task-atomic") == ("", "")
+        assert store.get_parked("p1") is not None
+        phase_after = store.get_phase("p1")
+        assert phase_after is not None
+        assert phase_after["status"] == "parked"
+
+        # Once the transient failure is gone, a subsequent retry succeeds.
+        with store.connection:
+            store.connection.execute("DROP TRIGGER fail_unpark")
+
+        res = orch.retry_blocked_review_findings("task-atomic", actor="owner")
+        assert res["task"]["status"] == "QUEUED"
+        assert res["task"]["review_fix_rounds"] == 0
+        assert res["retry_count"] == 1
+        assert store.get_parked("p1") is None
+        assert orch.get_pending_review_findings("task-atomic") == (
+            "Unresolved P1 review findings: Null check missing",
+            "deadbeef",
+        )
+
+
+def test_retry_carries_findings_into_review_fix_path_and_blocks_unchanged_commit(tmp_path: Path) -> None:
+    """On retry with an adopted PR, saved findings go to the review fixer & reviewer, and unchanged SHA cannot be approved."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    subprocess.run(["git", "checkout", "-b", "feat/p1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo_dir, check=True, capture_output=True)
+    blocked_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    fixer_prompts: list[str] = []
+    reviewer_prompts: list[str] = []
+
+    def _capture_and_commit_fix(prompt: str, workdir: Path, _model: str | None, _effort: str) -> None:
+        fixer_prompts.append(prompt)
+        p = workdir / "app.py"
+        p.write_text(p.read_text(encoding="utf-8") + "# fixed null check\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=workdir, check=True)
+        subprocess.run(["git", "commit", "-m", "fix prior p1"], cwd=workdir, check=True, capture_output=True)
+
+    def _capture_review(prompt: str, _workdir: Path, _model: str | None, _effort: str) -> None:
+        reviewer_prompts.append(prompt)
+
+    approve_payload = json.dumps({
+        "verdict": "APPROVE",
+        "summary": "Prior P1 fixed and verified",
+        "findings": [],
+    })
+
+    with Store(tmp_path / "retry_ci.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, _v1 = store.create_task_with_contract(
+            task_id="task-p1",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 10, "max_review_fix_rounds": 2},
+        )
+        orch = TaskOrchestrator(store)
+        orch.transition("task-p1", "RUNNING", idempotency_key="run-1", reason="start", actor="owner")
+        orch.transition("task-p1", "VERIFYING", idempotency_key="ver-1", reason="verify", actor="owner")
+        orch.transition("task-p1", "REVIEWING", idempotency_key="rev-1", reason="review", actor="owner")
+        store.update_task_fields("task-p1", review_fix_rounds=2, head_sha=blocked_sha, pr_number=42)
+        orch.transition(
+            "task-p1",
+            "BLOCKED",
+            idempotency_key="blk-1",
+            reason="Unresolved P1 review findings: Null check missing in app.py",
+            actor="owner",
+            updates={
+                "blocked_from_status": "REVIEWING",
+                "block_reason": "unresolved_p1_findings",
+                "block_detail": "Unresolved P1 review findings: Null check missing in app.py",
+            },
+        )
+        store.park_phase("p1", reason="Unresolved P1 review findings: Null check missing in app.py", next_step="Retry")
+
+        retry_res = orch.retry_blocked_review_findings("task-p1", actor="owner")
+        v2_contract = store.get_task_contract(str(retry_res["task"]["contract_id"]))
+        assert v2_contract is not None
+
+        events = EventBus(store=store)
+        quota = QuotaLedger(store)
+        sched = Scheduler(store, quota)
+        vcs = _FakeVcsForReviewRounds(repo_dir, "feat/p1")
+
+        # Negative check: if max_review_fix_rounds=0, the unchanged commit MUST NOT be approved by the reviewer.
+        reviewer_no_fix = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout=approve_payload, stderr="")],
+            on_call=_capture_review,
+        )
+        mgr_no_fix = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {"agy": FakeRunner(name="agy", responses=[]), "codex": reviewer_no_fix},
+            events,
+        )
+        blocked_again = asyncio.run(
+            mgr_no_fix.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=v2_contract,
+                contributing_providers={"google"},
+                max_review_fix_rounds=0,
+            )
+        )
+        assert blocked_again.passed is False
+        assert blocked_again.block_reason == "unresolved_p1_findings"
+        assert len(reviewer_prompts) == 0
+
+        # Positive check: with review_fix budget available, fixer receives saved findings,
+        # pushes a new commit, and reviewer receives prior findings to verify before approving.
+        fixer_runner = FakeRunner(
+            name="agy",
+            responses=[RunnerResult(rc=0, stdout="fixed", stderr="")],
+            on_call=_capture_and_commit_fix,
+        )
+        reviewer_runner = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout=approve_payload, stderr="")],
+            on_call=_capture_review,
+        )
+        mgr = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {"agy": fixer_runner, "codex": reviewer_runner},
+            events,
+        )
+        res = asyncio.run(
+            mgr.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=v2_contract,
+                contributing_providers={"google"},
+            )
+        )
+        assert res.passed is True
+        assert res.checked_sha != blocked_sha
+        assert len(fixer_prompts) == 1
+        assert "Null check missing in app.py" in fixer_prompts[0]
+        assert len(reviewer_prompts) == 1
+        assert "PRIOR BLOCKING REVIEW FINDINGS" in reviewer_prompts[0]
+        assert "Null check missing in app.py" in reviewer_prompts[0]
+        assert orch.get_pending_review_findings("task-p1") == ("", "")
