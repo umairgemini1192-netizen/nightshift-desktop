@@ -7,11 +7,18 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+
+import pytest
 
 from nightshift.engine.ci import CiPipelineManager
+from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_contracts import DiffPathEntry, MergeGate
+from nightshift.engine.pipeline_evidence import CiArtifact, CiJobCheck
 from nightshift.engine.pipeline_orchestrator import TaskOrchestrator
+from nightshift.engine.planner import PhaseDefinition
 from nightshift.engine.scheduler import Scheduler
+from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
 from nightshift.engine.vcs import FakeGitGh
 from nightshift.engine.verify import RiskAssessment
 from nightshift.events import EventBus
@@ -841,3 +848,219 @@ def test_pending_findings_retained_until_merge_gate_and_blocks_resumed_low_risk_
         assert auth.allowed is True
         orch.clear_pending_review_findings("task-durable")
         assert orch.get_pending_review_findings("task-durable") == ("", "")
+
+
+def _seed_pending_findings_for_state_machine(
+    store: Store,
+    *,
+    task_id: str,
+    phase_id: str,
+    branch: str,
+    blocked_sha: str,
+) -> None:
+    """Create a task that was blocked on unresolved_p1_findings and retried."""
+    store.create_task_with_contract(
+        task_id=task_id,
+        phase_id=phase_id,
+        plan_id="plan-1",
+        title="Task pending",
+        branch=branch,
+        allowed_globs=["README.md"],
+        risk_class="docs",
+    )
+    orch = TaskOrchestrator(store)
+    tok = orch.acquire_lease(task_id, worker_pid=101, lease_seconds=600)
+    orch.transition(task_id, "RUNNING", idempotency_key=f"r-{task_id}", reason="start", lease_token=tok)
+    orch.transition(task_id, "VERIFYING", idempotency_key=f"v-{task_id}", reason="verify", lease_token=tok)
+    orch.transition(
+        task_id,
+        "BLOCKED",
+        idempotency_key=f"b-{task_id}",
+        reason="Unresolved P1 findings",
+        updates={
+            "blocked_from_status": "VERIFYING",
+            "block_reason": "unresolved_p1_findings",
+            "block_detail": "[P1] Fix missing validation",
+            "head_sha": blocked_sha,
+        },
+        lease_token=tok,
+    )
+    orch.release_lease(task_id, tok)
+    orch.retry_blocked_review_findings(task_id, actor="owner")
+
+
+def _valid_ci_jobs(sha: str, branch: str) -> list[CiJobCheck]:
+    return [
+        CiJobCheck(
+            name="build",
+            status="success",
+            commit_sha=sha,
+            build_id="b-1",
+            duration_seconds=5.0,
+            is_gate_job=True,
+            branch=branch,
+            artifacts=[CiArtifact(path="README.md", size_bytes=10, build_id="b-1")],
+        )
+    ]
+
+
+def test_state_machine_retains_pending_findings_until_merge_confirmed(tmp_path: Path) -> None:
+    """P1 regression: base_moved / merge_failed must NOT clear pending_review_findings; only confirmed MERGED does."""
+    ok_login = lambda cmd, timeout: (0, '{"loggedIn": true}\nLogged in to github.com\nOK', "", False)
+
+    # Case 1: base_moved during merge reconciliation retains pending_review_findings.
+    with Store(tmp_path / "sm_base_moved.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test", "owner/repo", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Plan 1")
+        store.upsert_phase("p1", "plan-1", "Docs phase", "feat/p1", status="pending")
+        _seed_pending_findings_for_state_machine(
+            store, task_id="task-p1", phase_id="p1", branch="feat/p1", blocked_sha="old_sha_1"
+        )
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test",
+            repo="owner/repo",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["build"],
+        )
+        phase = PhaseDefinition(
+            id="p1",
+            title="Docs phase",
+            branch="feat/p1",
+            auto_merge=True,
+            require_codex_review=False,
+        )
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/p1", number=101, head_sha="head_101")
+        vcs.commit_ci_checks["head_101"] = _valid_ci_jobs("head_101", "feat/p1")
+        vcs.changed_files["feat/p1"] = ["README.md"]
+
+        def moving_base_sha(*_a: Any, **_k: Any) -> str:
+            t = store.get_task("task-p1")
+            return "main_sha_2" if t and t.get("status") == "APPROVED" else "main_sha_1"
+
+        vcs.remote_branch_sha = moving_base_sha  # type: ignore[method-assign]
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=ok_login)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, _approve_json("README.md"), "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                res = asyncio.run(engine.execute_plan(project, [phase], plan_id="plan-1"))
+        assert res[0]["status"] == "PARKED"
+        task_row = store.get_task("task-p1")
+        assert task_row is not None
+        assert task_row["status"] == "VERIFYING"
+        assert task_row["approved_sha"] == "head_101"
+        assert TaskOrchestrator(store).get_pending_review_findings("task-p1")[0] != ""
+
+    # Case 2: merge_pr failure retains pending_review_findings.
+    with Store(tmp_path / "sm_merge_fail.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test", "owner/repo", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Plan 1")
+        store.upsert_phase("p2", "plan-1", "Docs phase 2", "feat/p2", status="pending")
+        _seed_pending_findings_for_state_machine(
+            store, task_id="task-p2", phase_id="p2", branch="feat/p2", blocked_sha="old_sha_2"
+        )
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test",
+            repo="owner/repo",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["build"],
+        )
+        phase = PhaseDefinition(
+            id="p2",
+            title="Docs phase 2",
+            branch="feat/p2",
+            auto_merge=True,
+            require_codex_review=False,
+        )
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/p2", number=102, head_sha="head_102")
+        vcs.commit_ci_checks["head_102"] = _valid_ci_jobs("head_102", "feat/p2")
+        vcs.changed_files["feat/p2"] = ["README.md"]
+        vcs.merge_pr = lambda *_a, **_k: (False, "merge conflict")  # type: ignore[method-assign]
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=ok_login)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, _approve_json("README.md"), "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt2"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                res = asyncio.run(engine.execute_plan(project, [phase], plan_id="plan-1"))
+        assert res[0]["status"] == "PARKED"
+        task_row = store.get_task("task-p2")
+        assert task_row is not None
+        assert task_row["status"] == "BLOCKED"
+        assert task_row["approved_sha"] == "head_102"
+        assert TaskOrchestrator(store).get_pending_review_findings("task-p2")[0] != ""
+
+    # Case 3: confirmed merge clears pending_review_findings.
+    with Store(tmp_path / "sm_merged.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test", "owner/repo", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Plan 1")
+        store.upsert_phase("p3", "plan-1", "Docs phase 3", "feat/p3", status="pending")
+        _seed_pending_findings_for_state_machine(
+            store, task_id="task-p3", phase_id="p3", branch="feat/p3", blocked_sha="old_sha_3"
+        )
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test",
+            repo="owner/repo",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["build"],
+        )
+        phase = PhaseDefinition(
+            id="p3",
+            title="Docs phase 3",
+            branch="feat/p3",
+            auto_merge=True,
+            require_codex_review=False,
+        )
+        vcs = FakeGitGh()
+        vcs.add_pr("feat/p3", number=103, head_sha="head_103")
+        vcs.commit_ci_checks["head_103"] = _valid_ci_jobs("head_103", "feat/p3")
+        vcs.commit_ci_checks["sha_merge_123"] = _valid_ci_jobs("sha_merge_123", "main")
+        vcs.changed_files["feat/p3"] = ["README.md"]
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=ok_login)
+        reviewer = FakeRunner(name="codex", responses=[RunnerResult(0, _approve_json("README.md"), "")])
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": FakeRunner.success("agy"), "codex": reviewer},
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt3"):
+            with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+                res = asyncio.run(engine.execute_plan(project, [phase], plan_id="plan-1"))
+        assert res[0]["status"] == "COMPLETED"
+        task_row = store.get_task("task-p3")
+        assert task_row is not None
+        assert task_row["status"] == "MERGED"
+        assert TaskOrchestrator(store).get_pending_review_findings("task-p3") == ("", "")
