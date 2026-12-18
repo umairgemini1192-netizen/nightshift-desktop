@@ -1978,6 +1978,64 @@ class BridgeAPI:
             )
             return {"ok": True, "data": updated}
 
+        if method == "pipeline.retryReviewFindings":
+            task_id = str(payload.get("taskId") or "").strip()
+            req_project_id = str(payload.get("projectId") or "").strip()
+            req_repo = str(payload.get("repo") or "").strip()
+            if not task_id:
+                return {"ok": False, "error": "taskId is required to retry review findings."}
+            task = self._store.get_task(task_id)
+            if task is None:
+                return {"ok": False, "error": f"Task not found: {task_id}"}
+            task_project_id = self._store.get_task_project_id(task_id)
+            if not task_project_id:
+                return {"ok": False, "error": f"Task '{task_id}' has no owning project."}
+            expected_project_id = req_project_id or (self._active_project_id or "")
+            if expected_project_id and task_project_id != expected_project_id:
+                return {
+                    "ok": False,
+                    "error": f"Task '{task_id}' does not belong to project '{expected_project_id}'.",
+                }
+            if req_repo:
+                owning_proj = self._store.get_project(task_project_id)
+                owning_repo = str(owning_proj.get("repo") or "").strip() if owning_proj else ""
+                if owning_repo != req_repo:
+                    return {
+                        "ok": False,
+                        "error": f"Task '{task_id}' does not belong to repository '{req_repo}'.",
+                    }
+            from nightshift.engine.pipeline_orchestrator import InvalidTransitionError, TaskOrchestrator
+
+            try:
+                result = TaskOrchestrator(self._store).retry_blocked_review_findings(task_id, actor="owner")
+            except (KeyError, InvalidTransitionError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+
+            updated = result["task"]
+            phase_id = str(updated.get("phase_id") or "") or None
+            retry_count = int(result["retry_count"])
+            max_retries = int(result["max_retries"])
+            self._events.emit(
+                Event(
+                    kind="pipeline.review_findings_retried",
+                    plain_text=(
+                        f"Re-queued phase {phase_id or task_id} with fresh review-fix rounds "
+                        f"(retry {retry_count} of {max_retries})."
+                    ),
+                    level="info",
+                    phase_id=phase_id,
+                    payload={"task_id": task_id, "retry_count": retry_count, "max_retries": max_retries},
+                )
+            )
+            return {
+                "ok": True,
+                "data": {
+                    **updated,
+                    "retry_count": retry_count,
+                    "max_retries": max_retries,
+                },
+            }
+
         if method == "pipeline.approveCombinedGovernance":
             task_id = str(payload.get("taskId") or "")
             head_sha = str(payload.get("headSha") or "")
