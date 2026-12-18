@@ -545,7 +545,7 @@ class CiPipelineManager:
         if not self.scheduler.has_run_budget_remaining():
             return active_engine, CiWatchResult(
                 passed=False,
-                rounds_used=round_num,
+                rounds_used=ci_fix_rounds_used,
                 detail="Runaway protection: max AI invocations per run reached during review fix.",
                 last_engine=active_engine,
                 review_findings=review_findings,
@@ -566,7 +566,7 @@ class CiPipelineManager:
         if not choice:
             return active_engine, CiWatchResult(
                 passed=False,
-                rounds_used=round_num,
+                rounds_used=ci_fix_rounds_used,
                 detail="No engine available for review fix.",
                 last_engine=active_engine,
                 review_findings=review_findings,
@@ -579,7 +579,7 @@ class CiPipelineManager:
         if not runner_obj:
             return active_engine, CiWatchResult(
                 passed=False,
-                rounds_used=round_num,
+                rounds_used=ci_fix_rounds_used,
                 detail=f"Selected review fixer {active_engine} is unavailable.",
                 last_engine=active_engine,
                 review_findings=review_findings,
@@ -752,9 +752,12 @@ class CiPipelineManager:
         look_feedback = ""
         self.sync_pr_body(repo, pr_number, worktree_dir)
 
-        for round_num in range(max_retries + 1):
+        ci_fix_rounds_used = 0
+        remaining_review_rounds = max(0, effective_max_review_fix_rounds - review_fix_rounds_used)
+        max_watch_iterations = max_retries + remaining_review_rounds + 1
+        for _watch_iter in range(max_watch_iterations):
             if on_status_change:
-                on_status_change(f"WATCHING_CI ({round_num + 1}/{max_retries + 1})")
+                on_status_change(f"WATCHING_CI ({ci_fix_rounds_used + 1}/{max_retries + 1})")
 
             failure: FailureClass | None = None
             while True:
@@ -778,7 +781,7 @@ class CiPipelineManager:
                     self.scheduler.login_checker.check_all(repo=repo, force=True)
 
                 # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
-                if not passed and round_num == 0 and not evidence_attempts:
+                if not passed and ci_fix_rounds_used == 0 and not evidence_attempts:
                     with timed_activity(self.events, "ci_wait", phase_id=phase_id, task_id=task_id_val, engine=active_engine):
                         rerun_passed, rerun_msg, rerun_moved = watch_checks(checked_sha)
                     await asyncio.sleep(0)
@@ -801,7 +804,7 @@ class CiPipelineManager:
                 if tries >= 2:
                     return CiWatchResult(
                         passed=False,
-                        rounds_used=round_num,
+                        rounds_used=ci_fix_rounds_used,
                         detail="The UI contract still fails after Night-Shift added screenshot evidence twice for "
                         f"{checked_sha[:7]}. Last check output: {ci_msg[-300:]}",
                         last_engine=active_engine,
@@ -828,7 +831,7 @@ class CiPipelineManager:
                     break
                 return CiWatchResult(
                     passed=False,
-                    rounds_used=round_num,
+                    rounds_used=ci_fix_rounds_used,
                     detail=outcome.detail,
                     last_engine=active_engine,
                     checked_sha=checked_sha,
@@ -876,7 +879,7 @@ class CiPipelineManager:
                         self.store.record_guard_result(phase_id, finding.guard, passed=False, detail=finding.message)
                     return CiWatchResult(
                         passed=False,
-                        rounds_used=round_num,
+                        rounds_used=ci_fix_rounds_used,
                         detail="Diff guard failed: " + "; ".join(f.message for f in non_split_findings),
                         last_engine=active_engine,
                         checked_sha=checked_sha,
@@ -892,7 +895,7 @@ class CiPipelineManager:
                     (pending_blocked_sha and checked_sha == pending_blocked_sha)
                     or (not pending_blocked_sha and not prior_fix_attempted)
                 ):
-                    if review_fix_rounds_used >= effective_max_review_fix_rounds or round_num >= max_retries:
+                    if review_fix_rounds_used >= effective_max_review_fix_rounds:
                         detail = (
                             pending_findings_text
                             if pending_findings_text.startswith("Unresolved P1 review findings:")
@@ -900,7 +903,7 @@ class CiPipelineManager:
                         )
                         return CiWatchResult(
                             passed=False,
-                            rounds_used=round_num,
+                            rounds_used=ci_fix_rounds_used,
                             detail=detail,
                             last_engine=active_engine,
                             review_findings=review_findings,
@@ -920,7 +923,7 @@ class CiPipelineManager:
                         findings_text=pending_findings_text,
                         reviewer_label="previous review",
                         changed_files=changed_files,
-                        round_num=round_num,
+                        round_num=ci_fix_rounds_used,
                         active_engine=active_engine,
                         task_id_val=task_id_val,
                         effective_risk_class=effective_risk_class,
@@ -956,7 +959,7 @@ class CiPipelineManager:
                         else bool((task_row or {}).get("require_codex_review", 0))
                     )
 
-                    if must_codex_review or (require_independent_reviewer and classification.requires_independent_review):
+                    if must_codex_review or bool(pending_findings_text) or (require_independent_reviewer and classification.requires_independent_review):
                         if must_codex_review:
                             codex_name, codex_runner, codex_why = self.select_required_codex_reviewer(
                                 contributing_providers=all_contributing_providers,
@@ -975,7 +978,7 @@ class CiPipelineManager:
                                 if fb_runner is None or fb_name is None:
                                     return CiWatchResult(
                                         passed=False,
-                                        rounds_used=round_num,
+                                        rounds_used=ci_fix_rounds_used,
                                         detail=(
                                             "No independent reviewer is available for this exact head: "
                                             f"{codex_why}, and no other provider that did not write this branch can review it."
@@ -1001,7 +1004,7 @@ class CiPipelineManager:
                         if not reviewer or not rev_engine_name:
                             return CiWatchResult(
                                 passed=False,
-                                rounds_used=round_num,
+                                rounds_used=ci_fix_rounds_used,
                                 detail=(
                                     f"No independent reviewer available for risk class '{effective_risk_class}' "
                                     f"outside contributing providers {sorted(all_contributing_providers)}."
@@ -1188,7 +1191,7 @@ class CiPipelineManager:
                             err_detail = "; ".join(validated.errors) if validated.errors else f"rc={rev_res.rc}"
                             return CiWatchResult(
                                 passed=False,
-                                rounds_used=round_num,
+                                rounds_used=ci_fix_rounds_used,
                                 detail=f"Independent review output invalid: {err_detail}",
                                 last_engine=active_engine,
                                 checked_sha=checked_sha,
@@ -1217,10 +1220,10 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
-                            if review_fix_rounds_used >= effective_max_review_fix_rounds or round_num >= max_retries:
+                            if review_fix_rounds_used >= effective_max_review_fix_rounds:
                                 return CiWatchResult(
                                     passed=False,
-                                    rounds_used=round_num,
+                                    rounds_used=ci_fix_rounds_used,
                                     detail="Unresolved P1 review findings: " + "; ".join(f.message for f in p1_findings),
                                     last_engine=active_engine,
                                     review_findings=review_findings,
@@ -1248,7 +1251,7 @@ class CiPipelineManager:
                                 findings_text=findings_text,
                                 reviewer_label=rev_engine_name,
                                 changed_files=changed_files,
-                                round_num=round_num,
+                                round_num=ci_fix_rounds_used,
                                 active_engine=active_engine,
                                 task_id_val=task_id_val,
                                 effective_risk_class=effective_risk_class,
@@ -1295,14 +1298,16 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         # P1 gate: any open P1 blocks merge -> trigger one fix round
-                        if p1_findings and round_num >= max_retries:
+                        if p1_findings and review_fix_rounds_used >= effective_max_review_fix_rounds:
                             return CiWatchResult(
-                                passed=False, rounds_used=round_num,
+                                passed=False, rounds_used=ci_fix_rounds_used,
                                 detail="Unresolved P1 review findings: " + "; ".join(f.message for f in p1_findings),
                                 last_engine=active_engine, review_findings=review_findings,
                                 contributing_engines=list(contributing_engines),
+                                block_reason="unresolved_p1_findings",
                             )
-                        if p1_findings and round_num < max_retries:
+                        if p1_findings:
+                            review_fix_rounds_used += 1
                             if on_status_change:
                                 on_status_change("FIXING_REVIEW_P1")
                             findings_text = "\n".join(f"- {f.message}" for f in p1_findings)
@@ -1319,7 +1324,7 @@ class CiPipelineManager:
                             prompt_path.write_text(fix_review_prompt, encoding="utf-8")
 
                             if not self.scheduler.has_run_budget_remaining():
-                                return CiWatchResult(passed=False, rounds_used=round_num, detail="Runaway protection: max AI invocations per run reached during review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
+                                return CiWatchResult(passed=False, rounds_used=ci_fix_rounds_used, detail="Runaway protection: max AI invocations per run reached during review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             choice = self.scheduler.select_engine(
                                 phase_id=phase_id,
                                 step_kind="fix_ci",
@@ -1331,11 +1336,11 @@ class CiPipelineManager:
                                 enforce_pipeline_safeguards=True,
                             )
                             if not choice:
-                                return CiWatchResult(passed=False, rounds_used=round_num, detail="No engine available for review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
+                                return CiWatchResult(passed=False, rounds_used=ci_fix_rounds_used, detail="No engine available for review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             active_engine = choice.engine
                             runner_obj = self._runner_for(active_engine)
                             if not runner_obj:
-                                return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected review fixer {active_engine} is unavailable.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
+                                return CiWatchResult(passed=False, rounds_used=ci_fix_rounds_used, detail=f"Selected review fixer {active_engine} is unavailable.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             self.scheduler.record_invocation()
                             if task_id_val:
                                 self.store.increment_task_counter(task_id_val, "review_fix_rounds")
@@ -1349,7 +1354,7 @@ class CiPipelineManager:
                             await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
                             await asyncio.sleep(0)
                             self.push_fixer_work(
-                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+                                worktree_dir, branch, f"review fix round {review_fix_rounds_used}", before_push=before_push
                             )
                             # Re-verify CI after review fix
                             continue
@@ -1386,12 +1391,27 @@ class CiPipelineManager:
                         block_reason="ci_results_unreadable",
                         next_step="Check the CI provider is reachable, then run the phase again",
                     )
+                if pending_findings_text and not pending_findings_approved:
+                    return CiWatchResult(
+                        passed=False,
+                        rounds_used=ci_fix_rounds_used,
+                        detail=(
+                            "Cannot pass review gate while pending P1 review findings lack independent "
+                            "approval on the current head."
+                        ),
+                        last_engine=active_engine,
+                        checked_sha=checked_sha,
+                        expected_base_sha=expected_base_sha,
+                        contributing_engines=list(contributing_engines),
+                        effective_risk_class=effective_risk_class,
+                        block_reason="no_independent_reviewer" if not verified_reviewer_engine else "unresolved_p1_findings",
+                    )
                 if task_id_val and pending_findings_text and pending_findings_approved:
                     self.store.delete_setting(f"task.pending_review_findings.{task_id_val}")
                 return CiWatchResult(
                     passed=True,
                     flaky=flaky_detected,
-                    rounds_used=round_num,
+                    rounds_used=ci_fix_rounds_used,
                     detail=f"CI green: {ci_msg}",
                     last_engine=active_engine,
                     review_findings=review_findings,
@@ -1407,10 +1427,10 @@ class CiPipelineManager:
                 )
 
             # CI failed: check if retries exhausted
-            if round_num >= max_retries:
+            if ci_fix_rounds_used >= max_retries:
                 return CiWatchResult(
                     passed=False,
-                    rounds_used=round_num,
+                    rounds_used=ci_fix_rounds_used,
                     detail=f"CI failed after {max_retries} fix attempts. Last error: {ci_msg}",
                     last_engine=active_engine,
                 )
@@ -1434,12 +1454,12 @@ class CiPipelineManager:
             # The first stall switches to another engine for fresh eyes; a second stall parks the phase.
             stalled_rotate = False
             signature = failure_signature(code_check_names or [ci_msg[:80]], failed_log)
-            if progress is not None and round_num > 0 and progress.record(signature):
+            if progress is not None and ci_fix_rounds_used > 0 and progress.record(signature):
                 if rotated_for_stall:
                     lesson_id = self.save_stall_lesson(phase_id, phase_title, signature, failed_log, contributing_engines)
                     return CiWatchResult(
                         passed=False,
-                        rounds_used=round_num,
+                        rounds_used=ci_fix_rounds_used,
                         detail=(
                             "CI fixes stopped making progress: the same failure came back round after round, "
                             f"also with a second engine. Saved lesson {lesson_id}. Failure: {_first_error(failed_log)}"
@@ -1454,7 +1474,7 @@ class CiPipelineManager:
                 stalled_rotate = True
                 progress = ProgressTracker(no_progress_rounds)
                 progress.record(signature)
-            elif progress is not None and round_num == 0:
+            elif progress is not None and ci_fix_rounds_used == 0:
                 progress.record(signature)
 
             # Stage 4 TRIAGE on small_job_ladder (AGENT_PIPELINE §2, §7.2 — Phase 8f)
@@ -1463,7 +1483,7 @@ class CiPipelineManager:
                 from nightshift.engine.pipeline_triage import run_triage_stage
 
                 if on_status_change:
-                    on_status_change(f"TRIAGING_CI_{round_num + 1}")
+                    on_status_change(f"TRIAGING_CI_{ci_fix_rounds_used + 1}")
                 triage_res = await run_triage_stage(
                     failing_log=failed_log,
                     workdir=worktree_dir,
@@ -1484,7 +1504,7 @@ class CiPipelineManager:
             if park:
                 return CiWatchResult(
                     passed=False,
-                    rounds_used=round_num + 1,
+                    rounds_used=ci_fix_rounds_used + 1,
                     detail=f"Phase parked: identical failure signature across 3 engines. Log: {failed_log[:200]}",
                     last_engine=active_engine,
                 )
@@ -1520,7 +1540,7 @@ class CiPipelineManager:
                         enforce_pipeline_safeguards=True,
                     )
                     if not fallback_choice:
-                        return CiWatchResult(passed=False, rounds_used=round_num, detail="No eligible engine available for CI fix.", last_engine=active_engine)
+                        return CiWatchResult(passed=False, rounds_used=ci_fix_rounds_used, detail="No eligible engine available for CI fix.", last_engine=active_engine)
                     selected_fix_choice = fallback_choice
                     active_engine = fallback_choice.engine
             else:
@@ -1541,18 +1561,18 @@ class CiPipelineManager:
                         engine_failure_count = 0
                     active_engine = sb_choice.engine
                 else:
-                    return CiWatchResult(passed=False, rounds_used=round_num, detail="No engine available for CI fix.", last_engine=active_engine)
+                    return CiWatchResult(passed=False, rounds_used=ci_fix_rounds_used, detail="No engine available for CI fix.", last_engine=active_engine)
 
             if not self.scheduler.has_run_budget_remaining():
                 return CiWatchResult(
                     passed=False,
-                    rounds_used=round_num,
+                    rounds_used=ci_fix_rounds_used,
                     detail="Runaway protection: max AI invocations per run reached during CI fix.",
                     last_engine=active_engine,
                 )
 
             if on_status_change:
-                on_status_change(f"AUTO_FIX_{round_num + 1} ({active_engine})")
+                on_status_change(f"AUTO_FIX_{ci_fix_rounds_used + 1} ({active_engine})")
 
             # Check for merge conflicts with main first (rebase-free update per BLUEPRINT 5d)
             merge_ok, merge_msg = self.vcs.merge_main_into_branch(worktree_dir)
@@ -1584,7 +1604,7 @@ class CiPipelineManager:
 
             runner = self._runner_for(active_engine)
             if not runner:
-                return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected CI fixer {active_engine} is unavailable.", last_engine=active_engine)
+                return CiWatchResult(passed=False, rounds_used=ci_fix_rounds_used, detail=f"Selected CI fixer {active_engine} is unavailable.", last_engine=active_engine)
 
             sha_before = self.vcs.remote_branch_sha(local_repo, branch)
             self.scheduler.record_invocation()
@@ -1625,9 +1645,10 @@ class CiPipelineManager:
             if not sha_after or sha_after == sha_before:
                 # Try checkpointing uncommitted work if runner forgot to push
                 self.push_fixer_work(
-                    worktree_dir, branch, f"auto-fix round {round_num + 1}", before_push=before_push
+                    worktree_dir, branch, f"auto-fix round {ci_fix_rounds_used + 1}", before_push=before_push
                 )
             self.sync_pr_body(repo, pr_number, worktree_dir)
+            ci_fix_rounds_used += 1
 
         return CiWatchResult(
             passed=False,

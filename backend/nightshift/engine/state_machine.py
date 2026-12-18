@@ -2522,6 +2522,7 @@ class EngineStateMachine:
             final_diff = self.vcs.get_diff(wt_dir)
             final_entries = self.vcs.list_changed_entries(wt_dir)
             final_snapshots = self.vcs.get_test_file_snapshots(wt_dir, final_entries)
+            pending_findings_text, _ = self.task_orchestrator.get_pending_review_findings(task_id)
             auth = self.merge_gate.authorize_merge(
                 task=fresh_task,
                 contract=fresh_contract,
@@ -2540,6 +2541,7 @@ class EngineStateMachine:
                 reviewer_tier=ci_res.reviewer_tier or None,
                 critical_paths=project.critical_paths,
                 require_codex_review=phase.require_codex_review,
+                has_pending_review_findings=bool(pending_findings_text),
             )
             if auth.effective_risk_class and fresh_task.get("risk_class") != auth.effective_risk_class:
                 self.store.update_task_fields(task_id, lease_token=lease_token, risk_class=auth.effective_risk_class)

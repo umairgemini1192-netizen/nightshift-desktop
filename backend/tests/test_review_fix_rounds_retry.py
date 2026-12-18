@@ -636,7 +636,7 @@ def test_pending_review_findings_not_cleared_without_independent_approval(tmp_pa
             events,
         )
 
-        # 1. Independent review disabled: reviewer skipped, pending findings must NOT be cleared.
+        # 1. Independent review disabled: pending findings still require independent review; unapproved output fails.
         res_disabled = asyncio.run(
             mgr.watch_and_heal(
                 repo="owner/repo",
@@ -653,8 +653,8 @@ def test_pending_review_findings_not_cleared_without_independent_approval(tmp_pa
                 require_independent_reviewer=False,
             )
         )
-        assert res_disabled.passed is True
-        assert reviewer_calls == 0
+        assert res_disabled.passed is False
+        assert reviewer_calls >= 1
         assert orch.get_pending_review_findings("task-keep") == (
             "Unresolved P1 review findings: Null check missing in app.py",
             blocked_sha,
@@ -743,8 +743,8 @@ def test_pending_review_findings_not_cleared_without_independent_approval(tmp_pa
                 require_independent_reviewer=True,
             )
         )
-        assert res_docs.passed is True
-        assert reviewer_calls == 0
+        assert res_docs.passed is False
+        assert reviewer_calls >= 2
         assert orch.get_pending_review_findings("task-docs") == (
             "Unresolved P1 review findings: Broken link in README.md",
             docs_blocked_sha,
