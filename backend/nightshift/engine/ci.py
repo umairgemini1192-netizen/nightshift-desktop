@@ -704,6 +704,7 @@ class CiPipelineManager:
         active_engine = initial_engine
         engine_failure_count = 0
         flaky_detected = False
+        effective_max_review_fix_rounds = max_review_fix_rounds
         review_fix_rounds_used = 0
         contributing_engines: list[str] = []
         all_contributing_providers: set[str] = {
@@ -715,6 +716,18 @@ class CiPipelineManager:
                 all_contributing_providers.add(init_prov)
 
         task_id_val = str(task_contract.get("task_id") or "") or None if task_contract is not None else None
+        if task_contract is not None:
+            try:
+                contract_budget = json.loads(str(task_contract.get("budget_json") or "{}"))
+            except Exception:
+                contract_budget = {}
+            if isinstance(contract_budget, dict):
+                contract_max_rev_fix = int(contract_budget.get("max_review_fix_rounds", 4))
+                effective_max_review_fix_rounds = min(effective_max_review_fix_rounds, contract_max_rev_fix)
+        if task_id_val:
+            persisted_task = self.store.get_task(task_id_val)
+            if persisted_task is not None:
+                review_fix_rounds_used = int(persisted_task.get("review_fix_rounds") or 0)
         pending_findings_text = (prior_review_findings or "").strip()
         pending_blocked_sha = (prior_review_blocked_sha or "").strip()
         if not pending_findings_text and task_id_val:
@@ -831,6 +844,7 @@ class CiPipelineManager:
                 verified_reviewer_provider = ""
                 verified_reviewer_tier = ""
                 validated_review: ValidatedReviewResult | None = None
+                pending_findings_approved = False
                 effective_risk_class = str(risk_class or (task_contract or {}).get("risk_class") or "business_logic")
 
                 diff_text = self.vcs.get_diff(worktree_dir)
@@ -878,7 +892,7 @@ class CiPipelineManager:
                     (pending_blocked_sha and checked_sha == pending_blocked_sha)
                     or (not pending_blocked_sha and not prior_fix_attempted)
                 ):
-                    if review_fix_rounds_used >= max_review_fix_rounds or round_num >= max_retries:
+                    if review_fix_rounds_used >= effective_max_review_fix_rounds or round_num >= max_retries:
                         detail = (
                             pending_findings_text
                             if pending_findings_text.startswith("Unresolved P1 review findings:")
@@ -1203,7 +1217,7 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
-                            if review_fix_rounds_used >= max_review_fix_rounds or round_num >= max_retries:
+                            if review_fix_rounds_used >= effective_max_review_fix_rounds or round_num >= max_retries:
                                 return CiWatchResult(
                                     passed=False,
                                     rounds_used=round_num,
@@ -1252,6 +1266,8 @@ class CiPipelineManager:
                         verified_reviewer_engine = rev_engine_name
                         verified_reviewer_provider = rev_provider
                         verified_reviewer_tier = rev_tier
+                        if validated_review.valid and validated_review.verdict == "APPROVE" and not p1_findings:
+                            pending_findings_approved = True
                 else:
                     # Legacy non-contract review mode (still enforces provider independence, no self-fallback)
                     rev_engine_name, reviewer = self.select_reviewer(
@@ -1342,6 +1358,7 @@ class CiPipelineManager:
                             verified_reviewer_engine = rev_engine_name
                             verified_reviewer_provider = provider_for_engine(rev_engine_name)
                             verified_reviewer_tier = tier_for_engine(rev_engine_name)
+                            pending_findings_approved = True
 
                 pr_snap = self.vcs.find_open_pr(repo, branch)
                 if not checked_sha or not pr_snap or str(pr_snap.get("headRefOid") or "") != checked_sha:
@@ -1369,7 +1386,7 @@ class CiPipelineManager:
                         block_reason="ci_results_unreadable",
                         next_step="Check the CI provider is reachable, then run the phase again",
                     )
-                if task_id_val and pending_findings_text:
+                if task_id_val and pending_findings_text and pending_findings_approved:
                     self.store.delete_setting(f"task.pending_review_findings.{task_id_val}")
                 return CiWatchResult(
                     passed=True,

@@ -548,3 +548,277 @@ def test_retry_carries_findings_into_review_fix_path_and_blocks_unchanged_commit
         assert "PRIOR BLOCKING REVIEW FINDINGS" in reviewer_prompts[0]
         assert "Null check missing in app.py" in reviewer_prompts[0]
         assert orch.get_pending_review_findings("task-p1") == ("", "")
+
+
+def _init_git_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feat/p1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo_dir, check=True, capture_output=True)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return repo_dir, sha
+
+
+def test_pending_review_findings_not_cleared_without_independent_approval(tmp_path: Path) -> None:
+    """P1 regression: pending findings must remain when no independent review approved them."""
+    repo_dir, blocked_sha = _init_git_repo(tmp_path)
+    # Advance the branch to a new commit so watch_and_heal does not short-circuit on blocked_sha.
+    (repo_dir / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "new commit"], cwd=repo_dir, check=True, capture_output=True)
+    new_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert new_sha != blocked_sha
+
+    with Store(tmp_path / "pending_keep.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, _v1 = store.create_task_with_contract(
+            task_id="task-keep",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            risk_class="docs",
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 10, "max_review_fix_rounds": 4},
+        )
+        orch = TaskOrchestrator(store)
+        orch.transition("task-keep", "RUNNING", idempotency_key="run-1", reason="start", actor="owner")
+        orch.transition("task-keep", "VERIFYING", idempotency_key="ver-1", reason="verify", actor="owner")
+        orch.transition("task-keep", "REVIEWING", idempotency_key="rev-1", reason="review", actor="owner")
+        store.update_task_fields("task-keep", head_sha=blocked_sha, pr_number=42)
+        orch.transition(
+            "task-keep",
+            "BLOCKED",
+            idempotency_key="blk-1",
+            reason="Unresolved P1 review findings: Null check missing in app.py",
+            actor="owner",
+            updates={
+                "blocked_from_status": "REVIEWING",
+                "block_reason": "unresolved_p1_findings",
+                "block_detail": "Unresolved P1 review findings: Null check missing in app.py",
+            },
+        )
+        retry_res = orch.retry_blocked_review_findings("task-keep", actor="owner")
+        v2_contract = store.get_task_contract(str(retry_res["task"]["contract_id"]))
+        assert v2_contract is not None
+
+        events = EventBus(store=store)
+        quota = QuotaLedger(store)
+        sched = Scheduler(store, quota)
+        vcs = _FakeVcsForReviewRounds(repo_dir, "feat/p1")
+        reviewer_calls = 0
+
+        def _count_review(*_args: Any) -> None:
+            nonlocal reviewer_calls
+            reviewer_calls += 1
+
+        mgr = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {
+                "agy": FakeRunner(name="agy", responses=[]),
+                "codex": FakeRunner(name="codex", responses=[], on_call=_count_review),
+            },
+            events,
+        )
+
+        # 1. Independent review disabled: reviewer skipped, pending findings must NOT be cleared.
+        res_disabled = asyncio.run(
+            mgr.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=v2_contract,
+                contributing_providers={"google"},
+                require_independent_reviewer=False,
+            )
+        )
+        assert res_disabled.passed is True
+        assert reviewer_calls == 0
+        assert orch.get_pending_review_findings("task-keep") == (
+            "Unresolved P1 review findings: Null check missing in app.py",
+            blocked_sha,
+        )
+
+        # 2. Risk classification does not require independent review (docs-only diff): still NOT cleared.
+        docs_dir = tmp_path / "docs_repo"
+        docs_dir.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=docs_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=docs_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=docs_dir, check=True)
+        (docs_dir / "README.md").write_text("# Docs\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=docs_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=docs_dir, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/docs"], cwd=docs_dir, check=True, capture_output=True)
+        (docs_dir / "README.md").write_text("# Docs\n\nUpdated.\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=docs_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "docs update"], cwd=docs_dir, check=True, capture_output=True)
+        docs_blocked_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=docs_dir, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        (docs_dir / "README.md").write_text("# Docs\n\nUpdated again.\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=docs_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "docs update 2"], cwd=docs_dir, check=True, capture_output=True)
+
+        store.upsert_phase("p-docs", "plan-1", "Docs phase", "feat/docs", prompt="Update docs.")
+        _task_d, _v1_d = store.create_task_with_contract(
+            task_id="task-docs",
+            phase_id="p-docs",
+            plan_id="plan-1",
+            title="Update docs",
+            branch="feat/docs",
+            allowed_globs=["README.md"],
+            risk_class="docs",
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 10, "max_review_fix_rounds": 4},
+        )
+        orch.transition("task-docs", "RUNNING", idempotency_key="run-d1", reason="start", actor="owner")
+        orch.transition("task-docs", "VERIFYING", idempotency_key="ver-d1", reason="verify", actor="owner")
+        orch.transition("task-docs", "REVIEWING", idempotency_key="rev-d1", reason="review", actor="owner")
+        store.update_task_fields("task-docs", head_sha=docs_blocked_sha, pr_number=43)
+        orch.transition(
+            "task-docs",
+            "BLOCKED",
+            idempotency_key="blk-d1",
+            reason="Unresolved P1 review findings: Broken link in README.md",
+            actor="owner",
+            updates={
+                "blocked_from_status": "REVIEWING",
+                "block_reason": "unresolved_p1_findings",
+                "block_detail": "Unresolved P1 review findings: Broken link in README.md",
+            },
+        )
+        retry_docs = orch.retry_blocked_review_findings("task-docs", actor="owner")
+        v2_docs_contract = store.get_task_contract(str(retry_docs["task"]["contract_id"]))
+        assert v2_docs_contract is not None
+
+        vcs_docs = _FakeVcsForReviewRounds(docs_dir, "feat/docs")
+        vcs_docs.pr_number = 43
+        vcs_docs.add_pr("feat/docs", number=43)
+        vcs_docs.list_changed_files = lambda _wt, base="main": ["README.md"]  # type: ignore[method-assign]
+        vcs_docs.list_changed_entries = lambda _wt, base="main": [DiffPathEntry(status="M", path="README.md")]  # type: ignore[method-assign]
+        mgr_docs = CiPipelineManager(
+            vcs_docs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {
+                "agy": FakeRunner(name="agy", responses=[]),
+                "codex": FakeRunner(name="codex", responses=[], on_call=_count_review),
+            },
+            events,
+        )
+        res_docs = asyncio.run(
+            mgr_docs.watch_and_heal(
+                repo="owner/repo",
+                local_repo=docs_dir,
+                worktree_dir=docs_dir,
+                phase_id="p-docs",
+                phase_title="Update docs",
+                branch="feat/docs",
+                pr_number=43,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=v2_docs_contract,
+                contributing_providers={"google"},
+                risk_class="docs",
+                require_independent_reviewer=True,
+            )
+        )
+        assert res_docs.passed is True
+        assert reviewer_calls == 0
+        assert orch.get_pending_review_findings("task-docs") == (
+            "Unresolved P1 review findings: Broken link in README.md",
+            docs_blocked_sha,
+        )
+
+
+def test_persisted_review_fix_rounds_and_contract_limit_classify_as_unresolved_p1(tmp_path: Path) -> None:
+    """P1 regression: persisted review_fix_rounds and contract limit must stop as unresolved_p1_findings."""
+    repo_dir, _sha = _init_git_repo(tmp_path)
+    changes_payload = json.dumps({
+        "verdict": "CHANGES",
+        "summary": "Still broken",
+        "findings": [
+            {
+                "priority": "P1",
+                "kind": "defect",
+                "file": "app.py",
+                "line": 1,
+                "message": "Null check still missing",
+            }
+        ],
+    })
+
+    with Store(tmp_path / "persisted_rounds.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-restart",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 10, "max_review_fix_rounds": 2},
+        )
+        # Simulate a restart after 2 review-fix rounds were already persisted on the task.
+        store.update_task_fields("task-restart", review_fix_rounds=2)
+
+        events = EventBus(store=store)
+        quota = QuotaLedger(store)
+        sched = Scheduler(store, quota)
+        vcs = _FakeVcsForReviewRounds(repo_dir, "feat/p1")
+        fixer_calls = 0
+
+        def _count_fix(*_args: Any) -> None:
+            nonlocal fixer_calls
+            fixer_calls += 1
+
+        mgr = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {
+                "agy": FakeRunner(name="agy", responses=[], on_call=_count_fix),
+                "codex": FakeRunner(name="codex", responses=[RunnerResult(rc=0, stdout=changes_payload, stderr="")]),
+            },
+            events,
+        )
+        res = asyncio.run(
+            mgr.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=contract,
+                contributing_providers={"google"},
+                max_review_fix_rounds=4,
+            )
+        )
+        assert res.passed is False
+        assert res.block_reason == "unresolved_p1_findings"
+        assert fixer_calls == 0
