@@ -545,7 +545,7 @@ class CiPipelineManager:
         if not self.scheduler.has_run_budget_remaining():
             return active_engine, CiWatchResult(
                 passed=False,
-                rounds_used=ci_fix_rounds_used,
+                rounds_used=round_num,
                 detail="Runaway protection: max AI invocations per run reached during review fix.",
                 last_engine=active_engine,
                 review_findings=review_findings,
@@ -566,7 +566,7 @@ class CiPipelineManager:
         if not choice:
             return active_engine, CiWatchResult(
                 passed=False,
-                rounds_used=ci_fix_rounds_used,
+                rounds_used=round_num,
                 detail="No engine available for review fix.",
                 last_engine=active_engine,
                 review_findings=review_findings,
@@ -579,7 +579,7 @@ class CiPipelineManager:
         if not runner_obj:
             return active_engine, CiWatchResult(
                 passed=False,
-                rounds_used=ci_fix_rounds_used,
+                rounds_used=round_num,
                 detail=f"Selected review fixer {active_engine} is unavailable.",
                 last_engine=active_engine,
                 review_findings=review_findings,
@@ -1406,8 +1406,6 @@ class CiPipelineManager:
                         effective_risk_class=effective_risk_class,
                         block_reason="no_independent_reviewer" if not verified_reviewer_engine else "unresolved_p1_findings",
                     )
-                if task_id_val and pending_findings_text and pending_findings_approved:
-                    self.store.delete_setting(f"task.pending_review_findings.{task_id_val}")
                 return CiWatchResult(
                     passed=True,
                     flaky=flaky_detected,

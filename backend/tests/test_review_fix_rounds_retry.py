@@ -547,7 +547,11 @@ def test_retry_carries_findings_into_review_fix_path_and_blocks_unchanged_commit
         assert len(reviewer_prompts) == 1
         assert "PRIOR BLOCKING REVIEW FINDINGS" in reviewer_prompts[0]
         assert "Null check missing in app.py" in reviewer_prompts[0]
-        assert orch.get_pending_review_findings("task-p1") == ("", "")
+        # Pending findings remain until the caller records verified review evidence and completes MergeGate.
+        assert orch.get_pending_review_findings("task-p1") == (
+            "Unresolved P1 review findings: Null check missing in app.py",
+            blocked_sha,
+        )
 
 
 def _init_git_repo(tmp_path: Path) -> tuple[Path, str]:

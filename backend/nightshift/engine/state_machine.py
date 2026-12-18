@@ -2607,6 +2607,8 @@ class EngineStateMachine:
                     updates={"approved_sha": ci_res.checked_sha},
                     lease_token=lease_token,
                 )
+            if pending_findings_text:
+                self.task_orchestrator.clear_pending_review_findings(task_id)
 
             # Durable merge outbox reconciliation (AGENT_PIPELINE §4)
             merge_reconcile = self.task_orchestrator.reconcile_merge_outcome(

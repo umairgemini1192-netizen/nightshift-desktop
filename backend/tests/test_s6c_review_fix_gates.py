@@ -274,7 +274,8 @@ def test_pending_findings_require_independent_approval_even_when_disabled_or_doc
         assert res_approved.reviewer_provider == "openai"
         assert res_approved.review_result is not None
         assert res_approved.review_result.verdict == "APPROVE"
-        assert orch.get_pending_review_findings("task-disabled") == ("", "")
+        # Pending findings are retained by watch_and_heal until caller records review evidence and passes MergeGate.
+        assert orch.get_pending_review_findings("task-disabled")[0] != ""
 
         # 2. Docs-only risk class (policy.requires_independent_review=False) also requires independent approval.
         docs_dir, docs_blocked_sha = _init_git_repo(
@@ -328,7 +329,7 @@ def test_pending_findings_require_independent_approval_even_when_disabled_or_doc
         )
         assert res_docs.passed is True
         assert res_docs.reviewer_provider == "openai"
-        assert orch.get_pending_review_findings("task-docs") == ("", "")
+        assert orch.get_pending_review_findings("task-docs")[0] != ""
 
 
 def test_merge_gate_blocks_pending_findings_without_independent_review_evidence(tmp_path: Path) -> None:
@@ -583,3 +584,260 @@ def test_ci_and_review_budgets_are_tracked_and_enforced_independently(tmp_path: 
         persisted2 = store.get_task("task-low-ci")
         assert persisted2 is not None
         assert int(persisted2["review_fix_rounds"]) == 4
+
+
+def test_run_review_fix_round_budget_and_unavailable_fixer_return_watch_result(tmp_path: Path) -> None:
+    """P1 regression: _run_review_fix_round must use round_num (not undefined ci_fix_rounds_used) on early returns."""
+    repo_dir, _ = _init_git_repo(tmp_path)
+    with Store(tmp_path / "fix_round_errors.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-err",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            risk_class="business_logic",
+            budget={"max_tokens": 120000, "max_usd_est": 0.0, "max_attempts": 4, "max_ci_fix_rounds": 4, "max_review_fix_rounds": 4},
+        )
+        events = EventBus(store=store)
+        sched = Scheduler(store, QuotaLedger(store))
+        vcs = _FakeVcs(repo_dir, "feat/p1")
+        mgr = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {"agy": FakeRunner(name="agy", responses=[]), "codex": FakeRunner(name="codex", responses=[])},
+            events,
+        )
+
+        # 1. Exhausted invocation budget -> budget_exhausted without NameError
+        sched.max_run_invocations = 0
+        _eng, res_budget = asyncio.run(
+            mgr._run_review_fix_round(
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                branch="feat/p1",
+                guardrail_header="GUARDRAIL",
+                findings_text="- [P1] app.py:1 Bug",
+                reviewer_label="codex",
+                changed_files=["app.py"],
+                round_num=2,
+                active_engine="agy",
+                task_id_val="task-err",
+                effective_risk_class="business_logic",
+                allowed_runner_ids={"agy", "codex"},
+                contributing_engines=["agy"],
+                all_contributing_providers={"google"},
+                review_findings=[],
+                on_status_change=None,
+                before_push=None,
+            )
+        )
+        assert res_budget is not None
+        assert res_budget.passed is False
+        assert res_budget.block_reason == "budget_exhausted"
+        assert res_budget.rounds_used == 2
+
+        # 2. No eligible fixer -> no_fixer_available without NameError
+        sched.max_run_invocations = 10
+        _eng2, res_no_choice = asyncio.run(
+            mgr._run_review_fix_round(
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                branch="feat/p1",
+                guardrail_header="GUARDRAIL",
+                findings_text="- [P1] app.py:1 Bug",
+                reviewer_label="codex",
+                changed_files=["app.py"],
+                round_num=1,
+                active_engine="agy",
+                task_id_val="task-err",
+                effective_risk_class="business_logic",
+                allowed_runner_ids=set(),
+                contributing_engines=["agy"],
+                all_contributing_providers={"google"},
+                review_findings=[],
+                on_status_change=None,
+                before_push=None,
+            )
+        )
+        assert res_no_choice is not None
+        assert res_no_choice.passed is False
+        assert res_no_choice.block_reason == "no_fixer_available"
+        assert res_no_choice.rounds_used == 1
+
+        # 3. Selected runner missing -> no_fixer_available without NameError
+        mgr_missing = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {},
+            events,
+        )
+        orig_select = sched.select_engine
+        sched.select_engine = lambda **_kw: type("Choice", (), {"engine": "agy", "model": "", "effort": "low"})()  # type: ignore[method-assign,assignment]
+        try:
+            _eng3, res_missing = asyncio.run(
+                mgr_missing._run_review_fix_round(
+                    worktree_dir=repo_dir,
+                    phase_id="p1",
+                    branch="feat/p1",
+                    guardrail_header="GUARDRAIL",
+                    findings_text="- [P1] app.py:1 Bug",
+                    reviewer_label="codex",
+                    changed_files=["app.py"],
+                    round_num=3,
+                    active_engine="agy",
+                    task_id_val="task-err",
+                    effective_risk_class="business_logic",
+                    allowed_runner_ids={"agy"},
+                    contributing_engines=["agy"],
+                    all_contributing_providers={"google"},
+                    review_findings=[],
+                    on_status_change=None,
+                    before_push=None,
+                )
+            )
+        finally:
+            sched.select_engine = orig_select  # type: ignore[method-assign]
+        assert res_missing is not None
+        assert res_missing.passed is False
+        assert res_missing.block_reason == "no_fixer_available"
+        assert res_missing.rounds_used == 3
+
+
+def test_pending_findings_retained_until_merge_gate_and_blocks_resumed_low_risk_skip(tmp_path: Path) -> None:
+    """P1 regression: watch_and_heal must retain pending findings until evidence + MergeGate complete."""
+    docs_dir, blocked_sha = _init_git_repo(
+        tmp_path / "docs",
+        file_name="README.md",
+        initial_text="# Docs\n",
+        branch_text="# Docs\nv1\n",
+        branch="feat/docs",
+    )
+    (docs_dir / "README.md").write_text("# Docs\nv2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=docs_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "docs fix"], cwd=docs_dir, check=True, capture_output=True)
+    new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=docs_dir, text=True).strip()
+
+    with Store(tmp_path / "durable_pending.db") as store:
+        store.migrate()
+        _seed_project_plan_phase(store, phase_id="p-docs", branch="feat/docs")
+        v2_docs = _setup_blocked_and_retried_task(
+            store,
+            task_id="task-durable",
+            phase_id="p-docs",
+            branch="feat/docs",
+            blocked_sha=blocked_sha,
+            allowed_globs=["README.md"],
+            risk_class="docs",
+        )
+        orch = TaskOrchestrator(store)
+        events = EventBus(store=store)
+        sched = Scheduler(store, QuotaLedger(store))
+        vcs = _FakeVcs(docs_dir, "feat/docs", changed_files=["README.md"])
+
+        # 1. watch_and_heal passes with independent reviewer, but must NOT delete pending findings yet.
+        mgr_rev = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {
+                "agy": FakeRunner(name="agy", responses=[]),
+                "codex": FakeRunner(name="codex", responses=[RunnerResult(0, _approve_json("README.md"), "")]),
+            },
+            events,
+        )
+        res = asyncio.run(
+            mgr_rev.watch_and_heal(
+                repo="owner/repo",
+                local_repo=docs_dir,
+                worktree_dir=docs_dir,
+                phase_id="p-docs",
+                phase_title="Docs phase",
+                branch="feat/docs",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=v2_docs,
+                contributing_providers={"google"},
+                risk_class="docs",
+                require_independent_reviewer=True,
+            )
+        )
+        assert res.passed is True
+        assert res.checked_sha == new_sha
+        assert orch.get_pending_review_findings("task-durable")[0] != ""
+
+        # 2. If process stops before recording evidence & passing MergeGate, a resumed low-risk run
+        # without an independent reviewer MUST still be blocked (cannot skip independent review).
+        mgr_no_rev = CiPipelineManager(
+            vcs,  # type: ignore[arg-type]
+            store,
+            sched,
+            {"agy": FakeRunner(name="agy", responses=[])},
+            events,
+        )
+        res_resumed = asyncio.run(
+            mgr_no_rev.watch_and_heal(
+                repo="owner/repo",
+                local_repo=docs_dir,
+                worktree_dir=docs_dir,
+                phase_id="p-docs",
+                phase_title="Docs phase",
+                branch="feat/docs",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=v2_docs,
+                contributing_providers={"google"},
+                risk_class="docs",
+                require_independent_reviewer=False,
+            )
+        )
+        assert res_resumed.passed is False
+        assert res_resumed.block_reason == "no_independent_reviewer"
+
+        # 3. Once review + CI evidence are recorded and MergeGate authorizes, clear_pending_review_findings clears it.
+        store.record_evidence(
+            task_id="task-durable",
+            contract_sha256=str(v2_docs["contract_sha256"]),
+            commit_sha=new_sha,
+            kind="ci_check",
+            source="ci:build",
+            duration_seconds=12.0,
+            metadata={"job_name": "build"},
+            verified=True,
+        )
+        store.record_evidence(
+            task_id="task-durable",
+            contract_sha256=str(v2_docs["contract_sha256"]),
+            commit_sha=new_sha,
+            kind="review",
+            source="review:codex",
+            metadata={"reviewer_engine": "codex", "reviewer_provider": "openai", "verdict": "APPROVE"},
+            verified=True,
+        )
+        task_row = store.get_task("task-durable")
+        assert task_row is not None
+        gate = MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True)
+        pending_text, _ = orch.get_pending_review_findings("task-durable")
+        auth = gate.authorize_merge(
+            task=task_row,
+            contract=v2_docs,
+            head_sha=new_sha,
+            diff_entries=[DiffPathEntry(status="M", path="README.md")],
+            diff_content="diff --git a/README.md b/README.md",
+            evidence_records=store.list_evidence_records("task-durable", commit_sha=new_sha),
+            required_ci_jobs=["build"],
+            require_review_evidence=True,
+            reviewer_provider="openai",
+            reviewer_engine="codex",
+            has_pending_review_findings=bool(pending_text),
+        )
+        assert auth.allowed is True
+        orch.clear_pending_review_findings("task-durable")
+        assert orch.get_pending_review_findings("task-durable") == ("", "")
