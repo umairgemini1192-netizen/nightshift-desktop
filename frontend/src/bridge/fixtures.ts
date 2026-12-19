@@ -17,6 +17,7 @@ export const SCENARIO_NAMES: readonly ScenarioName[] = [
   "council-critique",
   "council-final-ready",
   "council-substitution",
+  "review-findings-blocked",
 ] as const;
 
 const DEFAULT_READY_LOGINS: Record<string, LoginCheckItem> = {
@@ -833,6 +834,26 @@ for (const name of ["coding", "coding-stalled"] as const) {
   SCENARIO_FIXTURES[name] = structuredClone(SCENARIO_FIXTURES.running);
   SCENARIO_FIXTURES[name].scenario = name;
 }
+
+const reviewFindingsBlocked = structuredClone(SCENARIO_FIXTURES.failure);
+reviewFindingsBlocked.scenario = "review-findings-blocked";
+if (reviewFindingsBlocked.deck) {
+  reviewFindingsBlocked.deck.needs_you = [
+    {
+      phase_id: "jarvis-j2-0",
+      plan_id: "plan_default",
+      task_id: "task-jarvis-j2-0",
+      project_id: "nightshift-desktop",
+      headline: "Phase jarvis-j2-0 stopped on review findings",
+      detail: "Unresolved P1 review findings: Missing null guard in session restore handler.",
+      action: "Retry with review fixes",
+      action_kind: "retry_review_findings",
+      retry_count: 0,
+      max_retries: 3,
+    },
+  ];
+}
+SCENARIO_FIXTURES["review-findings-blocked"] = reviewFindingsBlocked;
 
 export function parseScenarioParam(search: string): ScenarioName {
   const params = new URLSearchParams(search);

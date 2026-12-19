@@ -699,6 +699,7 @@ class MergeGate:
         extra_protected_paths: list[str] | None = None,
         case_fold: bool | None = None,
         require_codex_review: bool | None = None,
+        has_pending_review_findings: bool = False,
     ) -> MergeAuthorization:
         """Authorize or block merging ``head_sha`` for ``task``."""
         from nightshift.engine.pipeline_review import (
@@ -845,7 +846,10 @@ class MergeGate:
                     block_reason="codex_review_required",
                     effective_risk_class=effective_risk,
                 )
-        if self.require_independent_reviewer:
+        pending_p1_findings = bool(
+            has_pending_review_findings or str(task.get("pending_review_findings") or "").strip()
+        )
+        if self.require_independent_reviewer or pending_p1_findings:
             if norm_reviewer and norm_reviewer in contributing:
                 return MergeAuthorization(
                     False,
@@ -854,15 +858,20 @@ class MergeGate:
                     block_reason="reviewer_not_independent",
                     effective_risk_class=effective_risk,
                 )
-            if policy.requires_independent_review:
+            if (self.require_independent_reviewer and policy.requires_independent_review) or pending_p1_findings:
                 if not norm_reviewer:
+                    msg = (
+                        "Retried phase with pending P1 review findings requires an independent cross-provider review."
+                        if pending_p1_findings
+                        else f"Risk class '{effective_risk}' requires an independent cross-provider review."
+                    )
                     return MergeAuthorization(
                         False,
-                        f"Risk class '{effective_risk}' requires an independent cross-provider review.",
+                        msg,
                         block_reason="no_independent_reviewer",
                         effective_risk_class=effective_risk,
                     )
-                if policy.requires_strong_reviewer:
+                if self.require_independent_reviewer and policy.requires_independent_review and policy.requires_strong_reviewer:
                     provider_default_tier = {
                         "openai": "standard",
                         "google": "standard",
@@ -956,7 +965,7 @@ class MergeGate:
                         block_reason="missing_verified_screenshots",
                         effective_risk_class=effective_risk,
                     )
-            if require_review_evidence and self.require_independent_reviewer and policy.requires_independent_review:
+            if (require_review_evidence and self.require_independent_reviewer and policy.requires_independent_review) or pending_p1_findings:
                 valid_reviews: list[dict[str, Any]] = []
                 for rec in evidence_records:
                     if (
