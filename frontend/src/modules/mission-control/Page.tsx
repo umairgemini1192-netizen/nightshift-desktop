@@ -70,11 +70,13 @@ function NeedsAttentionRow({
   onAction,
   onDismiss,
   onApplyFix,
+  actionLoading = false,
 }: {
   item: NeedAttentionItem;
   onAction: () => void;
   onDismiss?: () => void;
   onApplyFix?: () => void;
+  actionLoading?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const detail = item.detail ?? "";
@@ -122,7 +124,7 @@ function NeedsAttentionRow({
             Apply known fix
           </Button>
         )}
-        <Button size="sm" variant="secondary" onClick={onAction}>
+        <Button size="sm" variant="secondary" loading={actionLoading} onClick={onAction}>
           {item.action}
         </Button>
       </div>
@@ -155,6 +157,7 @@ export default function MissionControlPage() {
   const [pendingRollback, setPendingRollback] = useState<NeedAttentionItem | null>(null);
   const [governanceBusy, setGovernanceBusy] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null);
   // Warnings stay folded behind a header indicator so the orchestrator stays the main view.
   const [attentionOpen, setAttentionOpen] = useState(false);
   const [attentionShowAll, setAttentionShowAll] = useState(false);
@@ -451,10 +454,13 @@ export default function MissionControlPage() {
       });
       return;
     }
+    if (retryingTaskId === item.task_id) return;
+    setRetryingTaskId(item.task_id);
     try {
       await bridge.call("pipeline.retryReviewFindings", {
         taskId: item.task_id,
         projectId: item.project_id ?? snapshot.activeProjectId ?? undefined,
+        ...(item.repo ? { repo: item.repo } : {}),
       });
       pushToast({
         title: "Phase re-queued for review fixes",
@@ -468,6 +474,8 @@ export default function MissionControlPage() {
         description: err instanceof Error ? err.message : String(err),
         tone: "danger",
       });
+    } finally {
+      setRetryingTaskId(null);
     }
   };
 
@@ -993,6 +1001,11 @@ export default function MissionControlPage() {
                 onAction={() => handleNeedsAttentionAction(item)}
                 onDismiss={() => void handleDismissWarning(item)}
                 onApplyFix={() => handleApplyKnownFix(item)}
+                actionLoading={
+                  item.action_kind === "retry_review_findings" &&
+                  Boolean(item.task_id) &&
+                  retryingTaskId === item.task_id
+                }
               />
             ))}
             {attentionCount > shownAttention && (

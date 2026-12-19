@@ -928,15 +928,13 @@ class TaskOrchestrator:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (retry_key, str(next_retry_count)),
                 )
-                if findings_detail:
-                    pending_payload = json.dumps({"findings": findings_detail, "blocked_sha": blocked_sha})
-                    conn.execute(
-                        "INSERT INTO settings (key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (pending_key, pending_payload),
-                    )
-                else:
-                    conn.execute("DELETE FROM settings WHERE key = ?", (pending_key,))
+                effective_findings = findings_detail or "Prior unresolved P1 review findings."
+                pending_payload = json.dumps({"findings": effective_findings, "blocked_sha": blocked_sha})
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (pending_key, pending_payload),
+                )
 
                 phase_id = str(task.get("phase_id") or "")
                 if phase_id:

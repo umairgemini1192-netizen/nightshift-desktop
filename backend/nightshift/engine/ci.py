@@ -516,6 +516,7 @@ class CiPipelineManager:
         reviewer_label: str,
         changed_files: list[str],
         round_num: int,
+        review_round_num: int | None = None,
         active_engine: str,
         task_id_val: str | None,
         effective_risk_class: str,
@@ -616,8 +617,9 @@ class CiPipelineManager:
                 wall_seconds=round(active_time() - fix_t0, 3),
                 outcome="ok" if fix_res.rc == 0 else "retry",
             )
+        fix_label = review_round_num if review_round_num is not None else round_num + 1
         self.push_fixer_work(
-            worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+            worktree_dir, branch, f"review fix round {fix_label}", before_push=before_push
         )
         return active_engine, None
 
@@ -924,6 +926,7 @@ class CiPipelineManager:
                         reviewer_label="previous review",
                         changed_files=changed_files,
                         round_num=ci_fix_rounds_used,
+                        review_round_num=review_fix_rounds_used,
                         active_engine=active_engine,
                         task_id_val=task_id_val,
                         effective_risk_class=effective_risk_class,
@@ -1252,6 +1255,7 @@ class CiPipelineManager:
                                 reviewer_label=rev_engine_name,
                                 changed_files=changed_files,
                                 round_num=ci_fix_rounds_used,
+                                review_round_num=review_fix_rounds_used,
                                 active_engine=active_engine,
                                 task_id_val=task_id_val,
                                 effective_risk_class=effective_risk_class,
