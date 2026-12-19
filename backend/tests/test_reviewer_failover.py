@@ -445,3 +445,98 @@ async def test_review_fix_fails_over_to_next_engine_on_failure(tmp_path: Path) -
         assert len(qwen_runner.calls) == 1
         assert len(agy_runner.calls) == 1
         assert any(e.kind == "ci.review_fix" and "switching to agy" in e.plain_text.lower() for e in captured)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 1, 2])
+async def test_main_review_records_initial_and_retry_invocations_against_budget(
+    tmp_path: Path, limit: int
+) -> None:
+    """Every review dispatch (initial, retry, failover) must check and record against the run budget."""
+    with Store(tmp_path / "db.sqlite") as store:
+        coder = FakeRunner.success("codex")
+        claude_bad = FakeRunner(
+            "claude",
+            [
+                RunnerResult(rc=0, stdout="not json", stderr=""),
+                RunnerResult(rc=0, stdout="still not json", stderr=""),
+            ],
+        )
+        agy_ok = FakeRunner("agy", [RunnerResult(rc=0, stdout=json.dumps({"verdict": "APPROVE", "findings": []}), stderr="")])
+        vcs, mgr, wt, _captured, contract = _setup_review_env(
+            tmp_path, store, {"codex": coder, "claude": claude_bad, "agy": agy_ok}
+        )
+        store.upsert_engine(engine_id="claude", runner="claude", model="sonnet", cost_tier="standard", enabled=1)
+        store.set_priority_list([{"engine": "claude"}, {"engine": "agy"}, {"engine": "codex"}])
+        vcs.ci_results[42] = [True]
+        mgr.scheduler.max_run_invocations = limit
+
+        res = await mgr.watch_and_heal(
+            repo="o/r", local_repo=tmp_path, worktree_dir=wt, phase_id="p1",
+            phase_title="Phase 1", branch="feat/p1", pr_number=42, initial_engine="codex",
+            risk=RiskAssessment(level="low"), task_contract=contract,
+            require_independent_reviewer=True,
+        )
+
+        assert res.passed is False
+        assert mgr.scheduler.total_invocations_count == limit
+        assert len(claude_bad.calls) == limit
+        assert agy_ok.calls == []
+        if limit == 0:
+            assert res.block_reason == "budget_exhausted"
+        else:
+            assert res.block_reason == "invalid_review_output"
+
+
+@pytest.mark.asyncio
+async def test_legacy_review_fails_over_on_missing_verdict(tmp_path: Path) -> None:
+    """Legacy non-contract review must fail over when a reviewer exits 0 without a verdict."""
+    with Store(tmp_path / "db.sqlite") as store:
+        coder = FakeRunner.success("codex")
+        claude_no_verdict = FakeRunner("claude", [RunnerResult(rc=0, stdout="I could not open the diff", stderr="")])
+        agy_ok = FakeRunner("agy", [RunnerResult(rc=0, stdout="- [P2] Minor nit", stderr="")])
+        vcs, mgr, wt, captured, _contract = _setup_review_env(
+            tmp_path, store, {"codex": coder, "claude": claude_no_verdict, "agy": agy_ok}
+        )
+        store.upsert_engine(engine_id="claude", runner="claude", model="sonnet", cost_tier="standard", enabled=1)
+        store.set_priority_list([{"engine": "claude"}, {"engine": "agy"}, {"engine": "codex"}])
+        vcs.ci_results[42] = [True]
+
+        res = await mgr.watch_and_heal(
+            repo="o/r", local_repo=tmp_path, worktree_dir=wt, phase_id="p1",
+            phase_title="Phase 1", branch="feat/p1", pr_number=42, initial_engine="codex",
+            risk=RiskAssessment(level="low"), task_contract=None,
+        )
+
+        assert res.passed is True
+        assert res.reviewer_engine == "agy"
+        assert len(claude_no_verdict.calls) == 1
+        assert len(agy_ok.calls) == 1
+        assert any(e.kind == "ci.review" and "switching to agy" in e.plain_text.lower() for e in captured)
+
+
+@pytest.mark.asyncio
+async def test_legacy_review_fails_over_on_exception_and_fails_closed_when_all_missing(tmp_path: Path) -> None:
+    """Legacy non-contract review must catch exceptions to fail over and fail closed if all lack a verdict."""
+    with Store(tmp_path / "db.sqlite") as store:
+        coder = FakeRunner.success("codex")
+        claude_crash = _RaisingRunner("claude", RuntimeError("claude crashed"))
+        agy_no_verdict = FakeRunner("agy", [RunnerResult(rc=0, stdout="", stderr="")])
+        vcs, mgr, wt, captured, _contract = _setup_review_env(
+            tmp_path, store, {"codex": coder, "claude": claude_crash, "agy": agy_no_verdict}
+        )
+        store.upsert_engine(engine_id="claude", runner="claude", model="sonnet", cost_tier="standard", enabled=1)
+        store.set_priority_list([{"engine": "claude"}, {"engine": "agy"}, {"engine": "codex"}])
+        vcs.ci_results[42] = [True]
+
+        res = await mgr.watch_and_heal(
+            repo="o/r", local_repo=tmp_path, worktree_dir=wt, phase_id="p1",
+            phase_title="Phase 1", branch="feat/p1", pr_number=42, initial_engine="codex",
+            risk=RiskAssessment(level="low"), task_contract=None,
+        )
+
+        assert res.passed is False
+        assert res.block_reason == "invalid_review_output"
+        assert len(claude_crash.calls) == 1
+        assert len(agy_no_verdict.calls) == 1
+        assert any(e.kind == "ci.review" and "switching to agy" in e.plain_text.lower() for e in captured)
