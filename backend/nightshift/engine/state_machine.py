@@ -2241,6 +2241,10 @@ class EngineStateMachine:
                     "summary": rev.summary,
                     "p1_count": len(rev.p1_findings),
                     "p2_count": len(rev.p2_findings),
+                    "p1_findings": [
+                        f"{f.file}:{f.line} {f.message}".strip(": ") if (f.file or f.line) else f.message
+                        for f in rev.p1_findings
+                    ],
                     "errors": list(rev.errors),
                 },
                 verified=bool(rev.valid and rev.verdict == "APPROVE" and not rev.p1_findings),

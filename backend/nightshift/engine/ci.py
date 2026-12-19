@@ -745,7 +745,6 @@ class CiPipelineManager:
                         pending_findings_text = raw_pending.strip()
                 except Exception:
                     pending_findings_text = raw_pending.strip()
-        prior_fix_attempted = False
         base_risk_for_routing = str(risk_class or (task_contract or {}).get("risk_class") or "business_logic")
         allowed_runner_ids = set(self.runners.keys()) if self.runners else None
         progress = ProgressTracker(no_progress_rounds) if no_progress_rounds else None
@@ -894,9 +893,10 @@ class CiPipelineManager:
                 # If this task was retried after an unresolved_p1_findings block, never let a new
                 # reviewer approve the exact unchanged commit; route into review-fix first.
                 if pending_findings_text and (
-                    (pending_blocked_sha and checked_sha == pending_blocked_sha)
-                    or (not pending_blocked_sha and not prior_fix_attempted)
+                    not pending_blocked_sha or checked_sha == pending_blocked_sha
                 ):
+                    if not pending_blocked_sha:
+                        pending_blocked_sha = checked_sha
                     if review_fix_rounds_used >= effective_max_review_fix_rounds:
                         detail = (
                             pending_findings_text
@@ -916,7 +916,6 @@ class CiPipelineManager:
                             block_reason="unresolved_p1_findings",
                         )
                     review_fix_rounds_used += 1
-                    prior_fix_attempted = True
                     active_engine, fix_err = await self._run_review_fix_round(
                         worktree_dir=worktree_dir,
                         phase_id=phase_id,
@@ -1224,10 +1223,15 @@ class CiPipelineManager:
 
                         if p1_findings or validated.verdict == "CHANGES":
                             if review_fix_rounds_used >= effective_max_review_fix_rounds:
+                                findings_detail_text = (
+                                    "; ".join(f.message for f in (p1_findings or review_findings))
+                                    or validated.summary
+                                    or "Reviewer requested changes"
+                                )
                                 return CiWatchResult(
                                     passed=False,
                                     rounds_used=ci_fix_rounds_used,
-                                    detail="Unresolved P1 review findings: " + "; ".join(f.message for f in p1_findings),
+                                    detail=f"Unresolved P1 review findings: {findings_detail_text}",
                                     last_engine=active_engine,
                                     review_findings=review_findings,
                                     checked_sha=checked_sha,

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from nightshift.engine.ci import CiPipelineManager
-from nightshift.engine.pipeline_contracts import MergeGate
+from nightshift.engine.pipeline_contracts import DiffPathEntry, MergeGate
 from nightshift.engine.pipeline_economics import PipelineEconomics
-from nightshift.engine.pipeline_orchestrator import TaskOrchestrator
+from nightshift.engine.pipeline_orchestrator import InvalidTransitionError, TaskOrchestrator
+from nightshift.engine.verify import RiskAssessment
 from nightshift.engine.scheduler import Scheduler
 from nightshift.engine.vcs import FakeGitGh
 from nightshift.events import EventBus
@@ -25,8 +29,8 @@ def _seed_project(store: Store, *, project_id: str = "proj-1", plan_id: str = "p
     store.upsert_phase(phase_id, plan_id, "Implement feature", "feat/p1", prompt="Write the feature cleanly.")
 
 
-def test_retry_with_empty_block_detail_still_records_pending_findings_and_requires_review(tmp_path: Path) -> None:
-    """Even if block_detail is empty, retrying unresolved_p1_findings keeps pending_review_findings set."""
+def test_retry_with_empty_block_detail_blocks_when_no_findings_and_recovers_when_recorded(tmp_path: Path) -> None:
+    """When block_detail is empty, retry recovers actual findings from records or keeps the task BLOCKED."""
     with Store(tmp_path / "test.db") as store:
         store.migrate()
         _seed_project(store)
@@ -57,12 +61,37 @@ def test_retry_with_empty_block_detail_still_records_pending_findings_and_requir
             allow_unleased=True,
         )
 
+        # Case A: No actual findings anywhere -> task stays BLOCKED.
+        with pytest.raises(InvalidTransitionError, match="no confirmed P1 review findings"):
+            orch.retry_blocked_review_findings("task-empty-detail", actor="owner")
+        still_blocked = store.get_task("task-empty-detail")
+        assert still_blocked is not None
+        assert still_blocked["status"] == "BLOCKED"
+        assert orch.get_pending_review_findings("task-empty-detail") == ("", "")
+
+        # Case B: Actual findings exist in review evidence -> retry recovers them and resumes.
+        store.record_evidence(
+            task_id="task-empty-detail",
+            contract_sha256=str(v1["contract_sha256"]),
+            commit_sha="sha-blocked-1",
+            kind="review",
+            source="review:codex",
+            metadata={
+                "verdict": "CHANGES",
+                "summary": "Null check missing",
+                "p1_count": 1,
+                "p1_findings": ["app.py:2 Null check missing"],
+            },
+            verified=False,
+            rejection_reason="unresolved_p1_findings",
+        )
+
         res = orch.retry_blocked_review_findings("task-empty-detail", actor="owner")
         assert res["retry_count"] == 1
-        assert res["findings_fed"] is False
+        assert res["findings_fed"] is True
 
         findings, blocked_sha = orch.get_pending_review_findings("task-empty-detail")
-        assert findings != ""
+        assert findings == "Unresolved P1 review findings: app.py:2 Null check missing"
         assert blocked_sha == "sha-blocked-1"
 
         # Old frozen contract remains untouched; v2 is appended.
@@ -149,3 +178,121 @@ def test_review_fix_round_uses_review_round_number_in_commit_message(tmp_path: P
         )
         assert err is None
         assert recorded_messages == ["review fix round 3"]
+
+
+class _LocalGitVcs(FakeGitGh):
+    def __init__(self, repo_dir: Path, branch: str) -> None:
+        super().__init__()
+        self.repo_dir = repo_dir
+        self.branch = branch
+
+    def local_head_sha(self, worktree: Path) -> str:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=worktree, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def remote_branch_sha(self, repo_dir: Path, branch: str) -> str:
+        return subprocess.run(
+            ["git", "rev-parse", branch], cwd=repo_dir, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def find_open_pr(self, repo: str, branch: str) -> dict[str, Any]:
+        return {"number": 42, "headRefOid": self.local_head_sha(self.repo_dir)}
+
+    def watch_checks(self, repo: str, pr_number: int) -> tuple[bool, str]:
+        return True, "ok"
+
+    def get_diff(self, worktree: Path, base: str = "main") -> str:
+        return subprocess.run(
+            ["git", "diff", f"{base}...HEAD"], cwd=worktree, check=True, capture_output=True, text=True
+        ).stdout
+
+    def list_changed_files(self, worktree: Path, base: str = "main") -> list[str]:
+        out = subprocess.run(
+            ["git", "diff", "--name-only", f"{base}...HEAD"], cwd=worktree, check=True, capture_output=True, text=True
+        ).stdout
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def list_changed_entries(self, worktree: Path, base: str = "main") -> list[DiffPathEntry]:
+        return [DiffPathEntry(status="M", path=p) for p in self.list_changed_files(worktree, base)]
+
+
+def test_watch_and_heal_empty_blocked_sha_captures_head_and_blocks_unchanged_approval(tmp_path: Path) -> None:
+    """When saved blocked_sha is empty, a failed/no-op fixer must not let the unchanged head pass review."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feat/p1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo_dir, check=True, capture_output=True)
+    unchanged_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    reviewer_prompts: list[str] = []
+
+    def _capture_review(prompt: str, _workdir: Path, _model: str | None, _effort: str) -> None:
+        reviewer_prompts.append(prompt)
+
+    approve_payload = json.dumps({"verdict": "APPROVE", "summary": "Looks good", "findings": []})
+
+    with Store(tmp_path / "empty_sha.db") as store:
+        store.migrate()
+        _seed_project(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-empty-sha",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            budget={
+                "max_tokens": 120000,
+                "max_usd_est": 0.0,
+                "max_attempts": 4,
+                "max_ci_fix_rounds": 10,
+                "max_review_fix_rounds": 1,
+            },
+        )
+        events = EventBus(store=store)
+        sched = Scheduler(store, QuotaLedger(store))
+        vcs = _LocalGitVcs(repo_dir, "feat/p1")
+
+        # Fixer fails and produces no commit; HEAD stays at unchanged_sha.
+        fixer = FakeRunner(name="agy", responses=[RunnerResult(rc=1, stdout="", stderr="failed")])
+        reviewer = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout=approve_payload, stderr="")],
+            on_call=_capture_review,
+        )
+        ci = CiPipelineManager(vcs, store, sched, {"agy": fixer, "codex": reviewer}, events)  # type: ignore[arg-type]
+        ci.push_fixer_work = lambda *_a, **_kw: (False, "nothing to commit")  # type: ignore[method-assign]
+
+        res = asyncio.run(
+            ci.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=contract,
+                contributing_providers={"google"},
+                max_review_fix_rounds=1,
+                prior_review_findings="Unresolved P1 review findings: Fix null check",
+                prior_review_blocked_sha="",
+            )
+        )
+        assert res.passed is False
+        assert res.block_reason == "unresolved_p1_findings"
+        assert res.checked_sha == unchanged_sha
+        assert reviewer_prompts == []

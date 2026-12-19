@@ -804,6 +804,101 @@ class TaskOrchestrator:
         """Remove any saved pending review findings once a new commit passes review."""
         self.store.delete_setting(f"{self.PENDING_REVIEW_FINDINGS_SETTING_PREFIX}{task_id}")
 
+    @staticmethod
+    def _normalize_review_findings_text(raw: str) -> str:
+        """Return non-placeholder review findings text, or empty string if missing/generic."""
+        text = (raw or "").strip()
+        if not text:
+            return ""
+        lowered = text.lower()
+        if lowered in {
+            "prior unresolved p1 review findings.",
+            "prior unresolved p1 review findings",
+            "unresolved p1 review findings:",
+            "unresolved p1 review findings",
+            "unresolved p1",
+            "unresolved_p1_findings",
+        }:
+            return ""
+        return text
+
+    def _recover_review_findings_locked(
+        self,
+        conn: sqlite3.Connection,
+        task: dict[str, Any],
+        *,
+        task_id: str,
+        pending_key: str,
+    ) -> str:
+        """Recover confirmed P1 review findings from task or persisted review/block records."""
+        direct = self._normalize_review_findings_text(str(task.get("block_detail") or ""))
+        if direct:
+            return direct
+
+        raw_pending_row = conn.execute("SELECT value FROM settings WHERE key = ?", (pending_key,)).fetchone()
+        if raw_pending_row is not None and raw_pending_row["value"]:
+            raw_pending = str(raw_pending_row["value"])
+            try:
+                parsed = json.loads(raw_pending)
+                if isinstance(parsed, dict):
+                    cand = self._normalize_review_findings_text(str(parsed.get("findings") or ""))
+                    if cand:
+                        return cand
+            except Exception:
+                cand = self._normalize_review_findings_text(raw_pending)
+                if cand:
+                    return cand
+
+        ev_rows = conn.execute(
+            "SELECT metadata_json FROM evidence_records "
+            "WHERE task_id = ? AND kind = 'review' AND verified = 0 "
+            "ORDER BY id DESC LIMIT 5",
+            (task_id,),
+        ).fetchall()
+        for ev_row in ev_rows:
+            try:
+                meta = json.loads(str(ev_row["metadata_json"] or "{}"))
+            except Exception:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            p1_items = meta.get("p1_findings")
+            if isinstance(p1_items, list):
+                cleaned_items = [str(item).strip() for item in p1_items if str(item).strip()]
+                if cleaned_items:
+                    return "Unresolved P1 review findings: " + "; ".join(cleaned_items)
+            summary = self._normalize_review_findings_text(str(meta.get("summary") or ""))
+            if summary:
+                return summary
+
+        phase_id = str(task.get("phase_id") or "")
+        if phase_id:
+            phase_row = conn.execute("SELECT prompt FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            if phase_row is not None:
+                prompt_text = str(phase_row["prompt"] or "")
+                if self.REVIEW_FINDINGS_PROMPT_MARKER in prompt_text:
+                    marker_tail = prompt_text.split(self.REVIEW_FINDINGS_PROMPT_MARKER, 1)[1]
+                    cand = self._normalize_review_findings_text(marker_tail)
+                    if cand:
+                        return cand
+            parked_row = conn.execute("SELECT reason FROM parked WHERE phase_id = ?", (phase_id,)).fetchone()
+            if parked_row is not None:
+                cand = self._normalize_review_findings_text(str(parked_row["reason"] or ""))
+                if cand:
+                    return cand
+
+        tx_row = conn.execute(
+            "SELECT reason FROM task_transitions WHERE task_id = ? AND to_status = 'BLOCKED' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if tx_row is not None:
+            cand = self._normalize_review_findings_text(str(tx_row["reason"] or ""))
+            if cand:
+                return cand
+
+        return ""
+
     def retry_blocked_review_findings(
         self,
         task_id: str,
@@ -885,7 +980,16 @@ class TaskOrchestrator:
                         )
                     idempotency_key = f"{idempotency_key}:b{block_tx_id}"
 
-                findings_detail = str(task.get("block_detail") or "").strip()
+                findings_detail = self._recover_review_findings_locked(
+                    conn,
+                    task,
+                    task_id=task_id,
+                    pending_key=pending_key,
+                )
+                if not findings_detail:
+                    raise InvalidTransitionError(
+                        f"Cannot retry task {task_id}: no confirmed P1 review findings are recorded; keeping task blocked."
+                    )
                 blocked_sha = str(task.get("head_sha") or "").strip()
                 latest_contract = self.store.get_latest_task_contract(task_id) or contract
                 try:
@@ -928,8 +1032,7 @@ class TaskOrchestrator:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (retry_key, str(next_retry_count)),
                 )
-                effective_findings = findings_detail or "Prior unresolved P1 review findings."
-                pending_payload = json.dumps({"findings": effective_findings, "blocked_sha": blocked_sha})
+                pending_payload = json.dumps({"findings": findings_detail, "blocked_sha": blocked_sha})
                 conn.execute(
                     "INSERT INTO settings (key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -940,17 +1043,14 @@ class TaskOrchestrator:
                 if phase_id:
                     phase_row = conn.execute("SELECT prompt FROM phases WHERE id = ?", (phase_id,)).fetchone()
                     if phase_row is not None:
-                        if findings_detail:
-                            base_prompt = str(phase_row["prompt"] or "")
-                            if self.REVIEW_FINDINGS_PROMPT_MARKER in base_prompt:
-                                base_prompt = base_prompt.split(self.REVIEW_FINDINGS_PROMPT_MARKER, 1)[0]
-                            next_prompt = f"{base_prompt}{self.REVIEW_FINDINGS_PROMPT_MARKER}{findings_detail}"
-                            conn.execute(
-                                "UPDATE phases SET status = 'pending', prompt = ? WHERE id = ?",
-                                (next_prompt, phase_id),
-                            )
-                        else:
-                            conn.execute("UPDATE phases SET status = 'pending' WHERE id = ?", (phase_id,))
+                        base_prompt = str(phase_row["prompt"] or "")
+                        if self.REVIEW_FINDINGS_PROMPT_MARKER in base_prompt:
+                            base_prompt = base_prompt.split(self.REVIEW_FINDINGS_PROMPT_MARKER, 1)[0]
+                        next_prompt = f"{base_prompt}{self.REVIEW_FINDINGS_PROMPT_MARKER}{findings_detail}"
+                        conn.execute(
+                            "UPDATE phases SET status = 'pending', prompt = ? WHERE id = ?",
+                            (next_prompt, phase_id),
+                        )
                     conn.execute("DELETE FROM parked WHERE phase_id = ?", (phase_id,))
 
                 updated_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
