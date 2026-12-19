@@ -831,6 +831,7 @@ class TaskOrchestrator:
         pending_key: str,
     ) -> str:
         """Recover confirmed P1 review findings from task or persisted review/block records."""
+        blocked_sha = str(task.get("head_sha") or "").strip()
         direct = self._normalize_review_findings_text(str(task.get("block_detail") or ""))
         if direct:
             return direct
@@ -841,35 +842,49 @@ class TaskOrchestrator:
             try:
                 parsed = json.loads(raw_pending)
                 if isinstance(parsed, dict):
-                    cand = self._normalize_review_findings_text(str(parsed.get("findings") or ""))
-                    if cand:
-                        return cand
+                    parsed_sha = str(parsed.get("blocked_sha") or "").strip()
+                    if not blocked_sha or not parsed_sha or parsed_sha == blocked_sha:
+                        cand = self._normalize_review_findings_text(str(parsed.get("findings") or ""))
+                        if cand:
+                            return cand
             except Exception:
                 cand = self._normalize_review_findings_text(raw_pending)
                 if cand:
                     return cand
 
-        ev_rows = conn.execute(
-            "SELECT metadata_json FROM evidence_records "
-            "WHERE task_id = ? AND kind = 'review' AND verified = 0 "
-            "ORDER BY id DESC LIMIT 5",
-            (task_id,),
-        ).fetchall()
-        for ev_row in ev_rows:
-            try:
-                meta = json.loads(str(ev_row["metadata_json"] or "{}"))
-            except Exception:
-                continue
-            if not isinstance(meta, dict):
-                continue
-            p1_items = meta.get("p1_findings")
-            if isinstance(p1_items, list):
-                cleaned_items = [str(item).strip() for item in p1_items if str(item).strip()]
-                if cleaned_items:
-                    return "Unresolved P1 review findings: " + "; ".join(cleaned_items)
-            summary = self._normalize_review_findings_text(str(meta.get("summary") or ""))
-            if summary:
-                return summary
+        if blocked_sha:
+            ev_rows = conn.execute(
+                "SELECT metadata_json, rejection_reason FROM evidence_records "
+                "WHERE task_id = ? AND kind = 'review' AND verified = 0 AND commit_sha = ? "
+                "ORDER BY id DESC LIMIT 5",
+                (task_id, blocked_sha),
+            ).fetchall()
+            for ev_row in ev_rows:
+                rejection_reason = str(ev_row["rejection_reason"] or "").strip()
+                if rejection_reason == "invalid_review_output":
+                    continue
+                try:
+                    meta = json.loads(str(ev_row["metadata_json"] or "{}"))
+                except Exception:
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                if meta.get("errors"):
+                    continue
+                p1_items = meta.get("p1_findings")
+                if isinstance(p1_items, list):
+                    cleaned_items = [str(item).strip() for item in p1_items if str(item).strip()]
+                    if cleaned_items:
+                        return "Unresolved P1 review findings: " + "; ".join(cleaned_items)
+                verdict = str(meta.get("verdict") or "").strip().upper()
+                try:
+                    p1_count = int(meta.get("p1_count") or 0)
+                except (TypeError, ValueError):
+                    p1_count = 0
+                if verdict == "CHANGES" or p1_count > 0 or rejection_reason == "unresolved_p1_findings":
+                    summary = self._normalize_review_findings_text(str(meta.get("summary") or ""))
+                    if summary:
+                        return summary
 
         phase_id = str(task.get("phase_id") or "")
         if phase_id:

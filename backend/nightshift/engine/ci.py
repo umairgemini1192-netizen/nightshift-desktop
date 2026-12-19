@@ -218,16 +218,18 @@ class CiPipelineManager:
         label: str,
         *,
         before_push: Callable[[], None] | None = None,
-    ) -> None:
+    ) -> bool:
         """Commit and push a fixer's work, since a fixer without GitHub access only commits locally."""
         try:
             if before_push is not None:
                 before_push()
             self.vcs.create_checkpoint_commit_and_push(worktree_dir, branch, f"nightshift: {label}")
+            return True
         except LeaseConflictError:
             raise
         except Exception as exc:  # a failed push (e.g. flaky network) must not abort the heal loop
             logger.warning("Could not push %s: %s", label, exc)
+            return False
 
     def _runner_for(self, engine: str) -> Runner | None:
         """The runner for an engine, loading it on demand when this run never started it."""
@@ -526,6 +528,7 @@ class CiPipelineManager:
         review_findings: list[ReviewFinding],
         on_status_change: Callable[[str], None] | None,
         before_push: Callable[[], None] | None,
+        checked_sha: str = "",
     ) -> tuple[str, CiWatchResult | None]:
         """Run a single review-fix invocation, push the result, and return ``(active_engine, error_result)``."""
         if on_status_change:
@@ -599,6 +602,7 @@ class CiPipelineManager:
         if fix_prov:
             all_contributing_providers.add(fix_prov)
         fix_t0 = active_time()
+        head_before = self.vcs.local_head_sha(worktree_dir) or ""
         fix_res = await runner_obj.run(
             fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout
         )
@@ -618,9 +622,23 @@ class CiPipelineManager:
                 outcome="ok" if fix_res.rc == 0 else "retry",
             )
         fix_label = review_round_num if review_round_num is not None else round_num + 1
-        self.push_fixer_work(
+        push_res = self.push_fixer_work(
             worktree_dir, branch, f"review fix round {fix_label}", before_push=before_push
         )
+        pushed = bool(push_res[0]) if isinstance(push_res, tuple) else (True if push_res is None else bool(push_res))
+        if not pushed:
+            blocked_commit = checked_sha or head_before
+            return active_engine, CiWatchResult(
+                passed=False,
+                rounds_used=round_num,
+                detail=f"Unresolved P1 review findings (review fix round {fix_label} push failed): {findings_text}",
+                last_engine=active_engine,
+                review_findings=review_findings,
+                checked_sha=blocked_commit,
+                contributing_engines=list(contributing_engines),
+                effective_risk_class=effective_risk_class,
+                block_reason="unresolved_p1_findings",
+            )
         return active_engine, None
 
     async def watch_and_heal(
@@ -935,6 +953,7 @@ class CiPipelineManager:
                         review_findings=review_findings,
                         on_status_change=on_status_change,
                         before_push=before_push,
+                        checked_sha=checked_sha,
                     )
                     if fix_err is not None:
                         return fix_err
@@ -1222,6 +1241,17 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
+                            findings_text = "\n".join(
+                                f"- [{f.priority}] {f.file_path or ''}:{f.line or ''} {f.message}"
+                                for f in (p1_findings or review_findings)
+                            ) or (validated.summary or "Reviewer requested changes")
+                            pending_findings_text = findings_text
+                            pending_blocked_sha = checked_sha
+                            if task_id_val:
+                                self.store.set_setting(
+                                    f"task.pending_review_findings.{task_id_val}",
+                                    json.dumps({"findings": pending_findings_text, "blocked_sha": pending_blocked_sha}),
+                                )
                             if review_fix_rounds_used >= effective_max_review_fix_rounds:
                                 findings_detail_text = (
                                     "; ".join(f.message for f in (p1_findings or review_findings))
@@ -1246,10 +1276,6 @@ class CiPipelineManager:
                                 )
 
                             review_fix_rounds_used += 1
-                            findings_text = "\n".join(
-                                f"- [{f.priority}] {f.file_path or ''}:{f.line or ''} {f.message}"
-                                for f in (p1_findings or review_findings)
-                            )
                             active_engine, fix_err = await self._run_review_fix_round(
                                 worktree_dir=worktree_dir,
                                 phase_id=phase_id,
@@ -1269,6 +1295,7 @@ class CiPipelineManager:
                                 review_findings=review_findings,
                                 on_status_change=on_status_change,
                                 before_push=before_push,
+                                checked_sha=checked_sha,
                             )
                             if fix_err is not None:
                                 return fix_err
@@ -1306,11 +1333,21 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         # P1 gate: any open P1 blocks merge -> trigger one fix round
+                        if p1_findings:
+                            findings_text = "\n".join(f"- {f.message}" for f in p1_findings)
+                            pending_findings_text = findings_text
+                            pending_blocked_sha = checked_sha
+                            if task_id_val:
+                                self.store.set_setting(
+                                    f"task.pending_review_findings.{task_id_val}",
+                                    json.dumps({"findings": pending_findings_text, "blocked_sha": pending_blocked_sha}),
+                                )
                         if p1_findings and review_fix_rounds_used >= effective_max_review_fix_rounds:
                             return CiWatchResult(
                                 passed=False, rounds_used=ci_fix_rounds_used,
                                 detail="Unresolved P1 review findings: " + "; ".join(f.message for f in p1_findings),
                                 last_engine=active_engine, review_findings=review_findings,
+                                checked_sha=checked_sha,
                                 contributing_engines=list(contributing_engines),
                                 block_reason="unresolved_p1_findings",
                             )
@@ -1318,7 +1355,6 @@ class CiPipelineManager:
                             review_fix_rounds_used += 1
                             if on_status_change:
                                 on_status_change("FIXING_REVIEW_P1")
-                            findings_text = "\n".join(f"- {f.message}" for f in p1_findings)
                             fix_review_prompt = (
                                 f"{guardrail_header}\n\nIndependent reviewer ({rev_engine_name}) found blocking [P1] issues:\n"
                                 f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}` (if GitHub is unreachable, commit locally; Night-Shift pushes)."
@@ -1361,9 +1397,21 @@ class CiPipelineManager:
                                 all_contributing_providers.add(fix_prov)
                             await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
                             await asyncio.sleep(0)
-                            self.push_fixer_work(
+                            push_res = self.push_fixer_work(
                                 worktree_dir, branch, f"review fix round {review_fix_rounds_used}", before_push=before_push
                             )
+                            pushed = bool(push_res[0]) if isinstance(push_res, tuple) else (True if push_res is None else bool(push_res))
+                            if not pushed:
+                                return CiWatchResult(
+                                    passed=False,
+                                    rounds_used=ci_fix_rounds_used,
+                                    detail=f"Unresolved P1 review findings (review fix round {review_fix_rounds_used} push failed): {findings_text}",
+                                    last_engine=active_engine,
+                                    review_findings=review_findings,
+                                    checked_sha=checked_sha,
+                                    contributing_engines=list(contributing_engines),
+                                    block_reason="unresolved_p1_findings",
+                                )
                             # Re-verify CI after review fix
                             continue
 
@@ -1655,6 +1703,22 @@ class CiPipelineManager:
                 )
             self.sync_pr_body(repo, pr_number, worktree_dir)
             ci_fix_rounds_used += 1
+
+        if pending_findings_text:
+            detail = (
+                pending_findings_text
+                if pending_findings_text.startswith("Unresolved P1 review findings:")
+                else f"Unresolved P1 review findings: {pending_findings_text}"
+            )
+            return CiWatchResult(
+                passed=False,
+                rounds_used=ci_fix_rounds_used,
+                detail=detail,
+                last_engine=active_engine,
+                checked_sha=pending_blocked_sha,
+                contributing_engines=list(contributing_engines),
+                block_reason="unresolved_p1_findings",
+            )
 
         return CiWatchResult(
             passed=False,

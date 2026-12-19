@@ -296,3 +296,295 @@ def test_watch_and_heal_empty_blocked_sha_captures_head_and_blocks_unchanged_app
         assert res.block_reason == "unresolved_p1_findings"
         assert res.checked_sha == unchanged_sha
         assert reviewer_prompts == []
+
+
+def test_current_run_p1_noop_fixer_does_not_allow_subsequent_reviewer_approval_on_unchanged_head(tmp_path: Path) -> None:
+    """When a reviewer reports a P1 in the current run, a no-op fixer must not let a second reviewer approve the same HEAD."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feat/p1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo_dir, check=True, capture_output=True)
+    unchanged_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    p1_payload = json.dumps({
+        "verdict": "CHANGES",
+        "summary": "Null check missing",
+        "findings": [{"priority": "P1", "file": "app.py", "line": 1, "message": "Add null check"}],
+    })
+    approve_payload = json.dumps({"verdict": "APPROVE", "summary": "Looks good", "findings": []})
+    reviewer_calls = 0
+
+    def _count_review(_prompt: str, _workdir: Path, _model: str | None, _effort: str) -> None:
+        nonlocal reviewer_calls
+        reviewer_calls += 1
+
+    with Store(tmp_path / "current_run_noop.db") as store:
+        store.migrate()
+        _seed_project(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-current-noop",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            budget={
+                "max_tokens": 120000,
+                "max_usd_est": 0.0,
+                "max_attempts": 4,
+                "max_ci_fix_rounds": 10,
+                "max_review_fix_rounds": 2,
+            },
+        )
+        events = EventBus(store=store)
+        sched = Scheduler(store, QuotaLedger(store))
+        vcs = _LocalGitVcs(repo_dir, "feat/p1")
+
+        # Fixer makes no changes (no-op) so HEAD stays unchanged; push_fixer_work returns True.
+        fixer = FakeRunner(
+            name="agy",
+            responses=[
+                RunnerResult(rc=0, stdout="no-op 1", stderr=""),
+                RunnerResult(rc=0, stdout="no-op 2", stderr=""),
+            ],
+        )
+        reviewer = FakeRunner(
+            name="codex",
+            responses=[
+                RunnerResult(rc=0, stdout=p1_payload, stderr=""),
+                RunnerResult(rc=0, stdout=approve_payload, stderr=""),
+            ],
+            on_call=_count_review,
+        )
+        ci = CiPipelineManager(vcs, store, sched, {"agy": fixer, "codex": reviewer}, events)  # type: ignore[arg-type]
+        ci.push_fixer_work = lambda *_a, **_kw: True  # type: ignore[method-assign]
+
+        res = asyncio.run(
+            ci.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=contract,
+                contributing_providers={"google"},
+                max_review_fix_rounds=2,
+            )
+        )
+        assert res.passed is False
+        assert res.block_reason == "unresolved_p1_findings"
+        assert res.checked_sha == unchanged_sha
+        # Only the initial review ran; the second APPROVE review was never called on the unchanged HEAD.
+        assert reviewer_calls == 1
+        saved_pending = json.loads(store.get_setting("task.pending_review_findings.task-current-noop", "{}") or "{}")
+        assert saved_pending.get("blocked_sha") == unchanged_sha
+        assert "Add null check" in str(saved_pending.get("findings") or "")
+
+
+def test_current_run_p1_failed_push_stops_without_re_review(tmp_path: Path) -> None:
+    """When push_fixer_work returns False after a P1 review fix attempt, watch_and_heal fails closed."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feat/p1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo_dir, check=True, capture_output=True)
+    unchanged_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    p1_payload = json.dumps({
+        "verdict": "CHANGES",
+        "summary": "Null check missing",
+        "findings": [{"priority": "P1", "file": "app.py", "line": 1, "message": "Add null check"}],
+    })
+    approve_payload = json.dumps({"verdict": "APPROVE", "summary": "Looks good", "findings": []})
+    reviewer_calls = 0
+
+    def _count_review(_prompt: str, _workdir: Path, _model: str | None, _effort: str) -> None:
+        nonlocal reviewer_calls
+        reviewer_calls += 1
+
+    with Store(tmp_path / "current_run_push_fail.db") as store:
+        store.migrate()
+        _seed_project(store)
+        _task, contract = store.create_task_with_contract(
+            task_id="task-push-fail",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            allowed_globs=["app.py"],
+            budget={
+                "max_tokens": 120000,
+                "max_usd_est": 0.0,
+                "max_attempts": 4,
+                "max_ci_fix_rounds": 10,
+                "max_review_fix_rounds": 2,
+            },
+        )
+        events = EventBus(store=store)
+        sched = Scheduler(store, QuotaLedger(store))
+        vcs = _LocalGitVcs(repo_dir, "feat/p1")
+
+        fixer = FakeRunner(name="agy", responses=[RunnerResult(rc=1, stdout="", stderr="push failed")])
+        reviewer = FakeRunner(
+            name="codex",
+            responses=[
+                RunnerResult(rc=0, stdout=p1_payload, stderr=""),
+                RunnerResult(rc=0, stdout=approve_payload, stderr=""),
+            ],
+            on_call=_count_review,
+        )
+        ci = CiPipelineManager(vcs, store, sched, {"agy": fixer, "codex": reviewer}, events)  # type: ignore[arg-type]
+        ci.push_fixer_work = lambda *_a, **_kw: False  # type: ignore[method-assign]
+
+        res = asyncio.run(
+            ci.watch_and_heal(
+                repo="owner/repo",
+                local_repo=repo_dir,
+                worktree_dir=repo_dir,
+                phase_id="p1",
+                phase_title="Implement feature",
+                branch="feat/p1",
+                pr_number=42,
+                initial_engine="agy",
+                risk=RiskAssessment(level="low", reasons=[]),
+                task_contract=contract,
+                contributing_providers={"google"},
+                max_review_fix_rounds=2,
+            )
+        )
+        assert res.passed is False
+        assert res.block_reason == "unresolved_p1_findings"
+        assert res.checked_sha == unchanged_sha
+        assert reviewer_calls == 1
+
+
+def test_finding_recovery_matches_blocked_sha_and_ignores_invalid_or_nonblocking_reviews(tmp_path: Path) -> None:
+    """_recover_review_findings_locked must ignore older commits and invalid/non-blocking review summaries."""
+    with Store(tmp_path / "recover_sha.db") as store:
+        store.migrate()
+        _seed_project(store)
+        _task, v1 = store.create_task_with_contract(
+            task_id="task-recover-sha",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Implement feature",
+            branch="feat/p1",
+            risk_class="low_risk",
+        )
+        orch = TaskOrchestrator(store)
+        orch.transition("task-recover-sha", "RUNNING", idempotency_key="r1", reason="start", actor="owner")
+        orch.transition("task-recover-sha", "VERIFYING", idempotency_key="r2", reason="verify", actor="owner")
+        orch.transition("task-recover-sha", "REVIEWING", idempotency_key="r3", reason="review", actor="owner")
+        orch.transition(
+            "task-recover-sha",
+            "BLOCKED",
+            idempotency_key="r4",
+            reason="unresolved p1",
+            actor="owner",
+            updates={
+                "blocked_from_status": "REVIEWING",
+                "block_reason": "unresolved_p1_findings",
+                "block_detail": "",
+                "head_sha": "sha-current",
+            },
+            allow_unleased=True,
+        )
+
+        # Older commit's blocking review should NOT be recovered for sha-current.
+        store.record_evidence(
+            task_id="task-recover-sha",
+            contract_sha256=str(v1["contract_sha256"]),
+            commit_sha="sha-older",
+            kind="review",
+            source="review:codex",
+            metadata={
+                "verdict": "CHANGES",
+                "summary": "Old commit issue",
+                "p1_count": 1,
+                "p1_findings": ["old.py:1 Old P1"],
+            },
+            verified=False,
+            rejection_reason="unresolved_p1_findings",
+        )
+        # Invalid review on sha-current should NOT be recovered.
+        store.record_evidence(
+            task_id="task-recover-sha",
+            contract_sha256=str(v1["contract_sha256"]),
+            commit_sha="sha-current",
+            kind="review",
+            source="review:codex",
+            metadata={
+                "verdict": "INVALID",
+                "summary": "Invalid reviewer JSON",
+                "p1_count": 0,
+                "p1_findings": [],
+                "errors": ["invalid json"],
+            },
+            verified=False,
+            rejection_reason="invalid_review_output",
+        )
+        # Non-blocking unverified review on sha-current should NOT be recovered.
+        store.record_evidence(
+            task_id="task-recover-sha",
+            contract_sha256=str(v1["contract_sha256"]),
+            commit_sha="sha-current",
+            kind="review",
+            source="review:codex",
+            metadata={
+                "verdict": "APPROVE",
+                "summary": "Non-blocking summary",
+                "p1_count": 0,
+                "p1_findings": [],
+            },
+            verified=False,
+            rejection_reason="no_independent_reviewer",
+        )
+
+        with pytest.raises(InvalidTransitionError, match="no confirmed P1 review findings"):
+            orch.retry_blocked_review_findings("task-recover-sha", actor="owner")
+
+        # Now record a confirmed blocking review for sha-current -> recovery succeeds with the real P1.
+        store.record_evidence(
+            task_id="task-recover-sha",
+            contract_sha256=str(v1["contract_sha256"]),
+            commit_sha="sha-current",
+            kind="review",
+            source="review:codex",
+            metadata={
+                "verdict": "CHANGES",
+                "summary": "Current P1 summary",
+                "p1_count": 1,
+                "p1_findings": ["current.py:5 Fix real P1"],
+            },
+            verified=False,
+            rejection_reason="unresolved_p1_findings",
+        )
+
+        res = orch.retry_blocked_review_findings("task-recover-sha", actor="owner")
+        assert res["findings_fed"] is True
+        findings, blocked_sha = orch.get_pending_review_findings("task-recover-sha")
+        assert findings == "Unresolved P1 review findings: current.py:5 Fix real P1"
+        assert blocked_sha == "sha-current"

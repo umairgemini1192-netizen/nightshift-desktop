@@ -122,6 +122,10 @@ class _FakeVcs(FakeGitGh):
             subprocess.run(["git", "commit", "-m", message], cwd=worktree, check=True, capture_output=True)
         return True
 
+    def create_checkpoint_commit_and_push(self, worktree: Path, branch: str, message: str) -> str | None:
+        self.push_fixer_work(worktree, branch, message)
+        return self._head()
+
 
 def _setup_blocked_and_retried_task(
     store: Store,
