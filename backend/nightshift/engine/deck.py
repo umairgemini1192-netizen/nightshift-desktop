@@ -176,6 +176,54 @@ def generate_deck_data(
             seen_ids.add(phase_id)
             if proj_repo and tag:
                 seen_ids.add(f"release:{proj_repo}:{tag}")
+        elif block_reason == "unresolved_p1_findings":
+            max_retries = 3
+            raw_retry = store.get_setting(f"task.review_retry_count.{task['id']}", "0") or "0"
+            try:
+                retry_count = max(0, int(raw_retry))
+            except ValueError:
+                retry_count = 0
+            phase_row = store.get_phase(phase_id) or {}
+            plan_id = phase_row.get("plan_id") or task.get("plan_id")
+            pr_num = task.get("pr_number")
+            head_sha = str(task.get("head_sha") or "").strip()
+            detail_text = str(task.get("block_detail") or "").strip()
+            if retry_count < max_retries:
+                item = {
+                    "phase_id": phase_id,
+                    "plan_id": plan_id,
+                    "task_id": str(task["id"]),
+                    "project_id": project_id,
+                    "headline": f"Phase {phase_id} stopped on review findings",
+                    "detail": detail_text or "The independent reviewer found blocking issues that still need fixing.",
+                    "action": "Retry with review fixes",
+                    "action_kind": "retry_review_findings",
+                    "retry_count": retry_count,
+                    "max_retries": max_retries,
+                }
+            else:
+                cap_note = f"All {max_retries} review-fix retries were used and blocking findings remain."
+                item = {
+                    "phase_id": phase_id,
+                    "plan_id": plan_id,
+                    "task_id": str(task["id"]),
+                    "project_id": project_id,
+                    "headline": f"Phase {phase_id} stayed parked after {max_retries} review retries",
+                    "detail": f"{cap_note} {detail_text}".strip(),
+                    "action": "Inspect runs",
+                    "action_kind": "open_runs",
+                    "retry_count": retry_count,
+                    "max_retries": max_retries,
+                    "dismissable": True,
+                }
+            if head_sha:
+                item["head_sha"] = head_sha
+            if pr_num is not None:
+                item["pr_number"] = int(pr_num)
+            if proj_repo:
+                item["repo"] = proj_repo
+            needs_you.append(item)
+            seen_ids.add(phase_id)
 
     if proj_repo:
         for rel in store.list_release_verifications(repo=proj_repo, limit=-1):

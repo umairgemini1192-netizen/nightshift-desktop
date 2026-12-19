@@ -2522,6 +2522,7 @@ class EngineStateMachine:
             final_diff = self.vcs.get_diff(wt_dir)
             final_entries = self.vcs.list_changed_entries(wt_dir)
             final_snapshots = self.vcs.get_test_file_snapshots(wt_dir, final_entries)
+            pending_findings_text, _ = self.task_orchestrator.get_pending_review_findings(task_id)
             auth = self.merge_gate.authorize_merge(
                 task=fresh_task,
                 contract=fresh_contract,
@@ -2540,6 +2541,7 @@ class EngineStateMachine:
                 reviewer_tier=ci_res.reviewer_tier or None,
                 critical_paths=project.critical_paths,
                 require_codex_review=phase.require_codex_review,
+                has_pending_review_findings=bool(pending_findings_text),
             )
             if auth.effective_risk_class and fresh_task.get("risk_class") != auth.effective_risk_class:
                 self.store.update_task_fields(task_id, lease_token=lease_token, risk_class=auth.effective_risk_class)
@@ -2778,6 +2780,8 @@ class EngineStateMachine:
                     f"Cannot mark PR #{pr_number} MERGED from task state {cur_task['status']}"
                 )
             self.store.update_phase(phase.id, status="merged")
+            if pending_findings_text:
+                self.task_orchestrator.clear_pending_review_findings(task_id)
             self.events.emit(Event(
                 kind="phase.merged",
                 plain_text=f"Merged {phase.title} via PR #{pr_number}.",
@@ -3012,6 +3016,7 @@ class EngineStateMachine:
                         },
                         lease_token=effective_lease,
                     )
+                    self.task_orchestrator.clear_pending_review_findings(t_id)
 
             circleci_main = self._uses_circleci_main_check(project)
             with timed_activity(self.events, "ci_wait", phase_id=phase.id, task_id=str(task["id"]) if task else None, engine=runner):

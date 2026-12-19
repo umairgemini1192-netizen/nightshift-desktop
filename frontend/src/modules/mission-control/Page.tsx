@@ -442,9 +442,43 @@ export default function MissionControlPage() {
     navigate("/runs");
   };
 
+  const handleRetryReviewFindings = async (item: NeedAttentionItem) => {
+    if (!item.task_id) {
+      pushToast({
+        title: "Cannot retry phase",
+        description: "Task identifier is missing. Open Runs to inspect the phase.",
+        tone: "danger",
+      });
+      return;
+    }
+    try {
+      await bridge.call("pipeline.retryReviewFindings", {
+        taskId: item.task_id,
+        projectId: item.project_id ?? snapshot.activeProjectId ?? undefined,
+      });
+      pushToast({
+        title: "Phase re-queued for review fixes",
+        description: "Added fresh review-fix rounds and queued the phase for the next run.",
+        tone: "success",
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      pushToast({
+        title: "Could not retry phase",
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    }
+  };
+
   const handleNeedsAttentionAction = (item: NeedAttentionItem) => {
     const kind = item.action_kind;
     const actionLower = item.action.toLowerCase();
+
+    if (kind === "retry_review_findings") {
+      void handleRetryReviewFindings(item);
+      return;
+    }
 
     // "Check GitHub access, then resume": the fix is in place, so the button resumes the run
     // (Start picks up the parked phase) instead of opening Runs & History, which has no resume.
