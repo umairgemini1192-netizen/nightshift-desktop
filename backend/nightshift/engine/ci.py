@@ -524,7 +524,7 @@ class CiPipelineManager:
         contributing_providers: set[str] | None = None,
         risk_class: str | None = None,
         critical_paths: list[str] | None = None,
-        max_review_fix_rounds: int = 2,
+        max_review_fix_rounds: int = 4,
         require_independent_reviewer: bool = True,
         require_codex_review: bool | None = None,
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,

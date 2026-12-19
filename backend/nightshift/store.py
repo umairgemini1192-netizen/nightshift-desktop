@@ -2122,6 +2122,7 @@ class Store:
             "max_ci_fix_rounds": 10,
             "max_wall_minutes": 90,
         })
+        bd.setdefault("max_review_fix_rounds", 4)
         owner_req = bool(owner_approval_required or risk_class in ("governance", "high_risk"))
         canonical, digest = self._build_contract_canonical(
             task_id=task_id,
