@@ -1154,6 +1154,33 @@ export class MockBridge implements Bridge {
         } as T;
       }
 
+      case "pipeline.retryReviewFindings": {
+        const taskId = String(args?.taskId ?? "").trim();
+        if (!taskId) {
+          throw new Error("taskId is required to retry review findings.");
+        }
+        const matched = this.snapshot.deck?.needs_you?.find((item) => item.task_id === taskId);
+        const currentRetries = Number(matched?.retry_count ?? 0);
+        const maxRetries = Number(matched?.max_retries ?? 3);
+        if (currentRetries >= maxRetries) {
+          throw new Error(
+            `All ${maxRetries} review-fix retries have been used for task ${taskId}; the phase stays parked.`,
+          );
+        }
+        if (this.snapshot.deck?.needs_you) {
+          this.snapshot.deck.needs_you = this.snapshot.deck.needs_you.filter(
+            (item) => item.task_id !== taskId,
+          );
+        }
+        return {
+          id: taskId,
+          status: "QUEUED",
+          review_fix_rounds: 0,
+          retry_count: currentRetries + 1,
+          max_retries: maxRetries,
+        } as T;
+      }
+
       case "pipeline.rollbackRelease": {
         const tag = String(args?.tag ?? args?.faultyTag ?? "").trim();
         if (!tag) {

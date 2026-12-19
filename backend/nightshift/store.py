@@ -6,6 +6,7 @@ decision, handoff, login check, guard result, and event is durable across restar
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -1014,6 +1015,10 @@ class Store:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    def delete_setting(self, key: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
     def create_project(
         self,
@@ -2120,6 +2125,7 @@ class Store:
             "max_usd_est": 0.0,
             "max_attempts": 4,
             "max_ci_fix_rounds": 10,
+            "max_review_fix_rounds": 4,
             "max_wall_minutes": 90,
         })
         bd.setdefault("max_review_fix_rounds", 4)
@@ -2318,6 +2324,7 @@ class Store:
         forbidden_globs: list[str] | None = None,
         budget: dict[str, Any] | None = None,
         owner_approval_required: bool | None = None,
+        commit: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Append ``version + 1`` to ``task_contracts`` and invalidate prior evidence, review, and approvals.
 
@@ -2360,7 +2367,8 @@ class Store:
             frozen_at=now,
         )
 
-        with self._conn:
+        ctx = self._conn if commit else contextlib.nullcontext()
+        with ctx:
             self._conn.execute(
                 """
                 INSERT INTO task_contracts (

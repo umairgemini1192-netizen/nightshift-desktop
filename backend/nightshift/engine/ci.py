@@ -505,6 +505,122 @@ class CiPipelineManager:
             return None, None, "Codex is configured but its runner could not be created"
         return chosen, runner, ""
 
+    async def _run_review_fix_round(
+        self,
+        *,
+        worktree_dir: Path,
+        phase_id: str,
+        branch: str,
+        guardrail_header: str,
+        findings_text: str,
+        reviewer_label: str,
+        changed_files: list[str],
+        round_num: int,
+        active_engine: str,
+        task_id_val: str | None,
+        effective_risk_class: str,
+        allowed_runner_ids: set[str] | None,
+        contributing_engines: list[str],
+        all_contributing_providers: set[str],
+        review_findings: list[ReviewFinding],
+        on_status_change: Callable[[str], None] | None,
+        before_push: Callable[[], None] | None,
+    ) -> tuple[str, CiWatchResult | None]:
+        """Run a single review-fix invocation, push the result, and return ``(active_engine, error_result)``."""
+        if on_status_change:
+            on_status_change("FIXING_REVIEW_P1")
+        fix_review_prompt = (
+            f"{guardrail_header}\n\nIndependent reviewer ({reviewer_label}) found blocking [P1] issues:\n"
+            f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}` "
+            "(if GitHub is unreachable, commit locally; Night-Shift pushes)."
+        )
+        prompt_path = worktree_dir / ".nightshift_prompt.md"
+        fix_review_prompt = append_lessons(
+            fix_review_prompt, store=self.store, events=self.events, phase_id=phase_id,
+            task_id=task_id_val, stage="review_fix",
+            context=lambda: task_context(self.store, phase_id, changed_files, "review_p1"),
+        )
+        prompt_path.write_text(fix_review_prompt, encoding="utf-8")
+
+        if not self.scheduler.has_run_budget_remaining():
+            return active_engine, CiWatchResult(
+                passed=False,
+                rounds_used=round_num,
+                detail="Runaway protection: max AI invocations per run reached during review fix.",
+                last_engine=active_engine,
+                review_findings=review_findings,
+                contributing_engines=list(contributing_engines),
+                effective_risk_class=effective_risk_class,
+                block_reason="budget_exhausted",
+            )
+        choice = self.scheduler.select_engine(
+            phase_id=phase_id,
+            step_kind="fix_ci",
+            current_engine=active_engine,
+            task_id=task_id_val,
+            risk_class=effective_risk_class,
+            role="review_fixer",
+            allowed_engines=allowed_runner_ids,
+            enforce_pipeline_safeguards=True,
+        )
+        if not choice:
+            return active_engine, CiWatchResult(
+                passed=False,
+                rounds_used=round_num,
+                detail="No engine available for review fix.",
+                last_engine=active_engine,
+                review_findings=review_findings,
+                contributing_engines=list(contributing_engines),
+                effective_risk_class=effective_risk_class,
+                block_reason="no_fixer_available",
+            )
+        active_engine = choice.engine
+        runner_obj = self._runner_for(active_engine)
+        if not runner_obj:
+            return active_engine, CiWatchResult(
+                passed=False,
+                rounds_used=round_num,
+                detail=f"Selected review fixer {active_engine} is unavailable.",
+                last_engine=active_engine,
+                review_findings=review_findings,
+                contributing_engines=list(contributing_engines),
+                effective_risk_class=effective_risk_class,
+                block_reason="no_fixer_available",
+            )
+        self.scheduler.record_invocation()
+        if task_id_val:
+            self.store.increment_task_counter(task_id_val, "review_fix_rounds")
+        self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
+        timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
+        if active_engine not in contributing_engines:
+            contributing_engines.append(active_engine)
+        fix_prov = provider_for_engine(active_engine)
+        if fix_prov:
+            all_contributing_providers.add(fix_prov)
+        fix_t0 = active_time()
+        fix_res = await runner_obj.run(
+            fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout
+        )
+        await asyncio.sleep(0)
+        if task_id_val:
+            fix_raw_out = fix_res.stdout if fix_res.rc == 0 else fix_res.stderr
+            fix_tin, fix_tout = parse_cli_usage(fix_raw_out or "")
+            self.economics.record_ledger_event(
+                task_id=task_id_val,
+                role="fixer",
+                engine_id=active_engine,
+                model=choice.model or active_engine,
+                risk_class=effective_risk_class,
+                tokens_in=fix_tin or (len(fix_review_prompt) // 4),
+                tokens_out=fix_tout or (len(fix_raw_out or "") // 4),
+                wall_seconds=round(active_time() - fix_t0, 3),
+                outcome="ok" if fix_res.rc == 0 else "retry",
+            )
+        self.push_fixer_work(
+            worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+        )
+        return active_engine, None
+
     async def watch_and_heal(
         self,
         repo: str,
@@ -530,6 +646,8 @@ class CiPipelineManager:
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
         on_ci_observation: Callable[[list[CiObservation]], None] | None = None,
         before_push: Callable[[], None] | None = None,
+        prior_review_findings: str | None = None,
+        prior_review_blocked_sha: str | None = None,
     ) -> CiWatchResult:
         """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
 
@@ -586,6 +704,7 @@ class CiPipelineManager:
         active_engine = initial_engine
         engine_failure_count = 0
         flaky_detected = False
+        effective_max_review_fix_rounds = max_review_fix_rounds
         review_fix_rounds_used = 0
         contributing_engines: list[str] = []
         all_contributing_providers: set[str] = {
@@ -597,6 +716,34 @@ class CiPipelineManager:
                 all_contributing_providers.add(init_prov)
 
         task_id_val = str(task_contract.get("task_id") or "") or None if task_contract is not None else None
+        if task_contract is not None:
+            try:
+                contract_budget = json.loads(str(task_contract.get("budget_json") or "{}"))
+            except Exception:
+                contract_budget = {}
+            if isinstance(contract_budget, dict):
+                contract_max_rev_fix = int(contract_budget.get("max_review_fix_rounds", 4))
+                effective_max_review_fix_rounds = min(effective_max_review_fix_rounds, contract_max_rev_fix)
+        if task_id_val:
+            persisted_task = self.store.get_task(task_id_val)
+            if persisted_task is not None:
+                review_fix_rounds_used = int(persisted_task.get("review_fix_rounds") or 0)
+        pending_findings_text = (prior_review_findings or "").strip()
+        pending_blocked_sha = (prior_review_blocked_sha or "").strip()
+        if not pending_findings_text and task_id_val:
+            raw_pending = self.store.get_setting(f"task.pending_review_findings.{task_id_val}", "") or ""
+            if raw_pending:
+                try:
+                    parsed_pending = json.loads(raw_pending)
+                    if isinstance(parsed_pending, dict):
+                        pending_findings_text = str(parsed_pending.get("findings") or "").strip()
+                        if not pending_blocked_sha:
+                            pending_blocked_sha = str(parsed_pending.get("blocked_sha") or "").strip()
+                    else:
+                        pending_findings_text = raw_pending.strip()
+                except Exception:
+                    pending_findings_text = raw_pending.strip()
+        prior_fix_attempted = False
         base_risk_for_routing = str(risk_class or (task_contract or {}).get("risk_class") or "business_logic")
         allowed_runner_ids = set(self.runners.keys()) if self.runners else None
         progress = ProgressTracker(no_progress_rounds) if no_progress_rounds else None
@@ -697,6 +844,7 @@ class CiPipelineManager:
                 verified_reviewer_provider = ""
                 verified_reviewer_tier = ""
                 validated_review: ValidatedReviewResult | None = None
+                pending_findings_approved = False
                 effective_risk_class = str(risk_class or (task_contract or {}).get("risk_class") or "business_logic")
 
                 diff_text = self.vcs.get_diff(worktree_dir)
@@ -737,6 +885,55 @@ class CiPipelineManager:
                         effective_risk_class=effective_risk_class,
                         block_reason="diff_guard_failed",
                     )
+
+                # If this task was retried after an unresolved_p1_findings block, never let a new
+                # reviewer approve the exact unchanged commit; route into review-fix first.
+                if pending_findings_text and (
+                    (pending_blocked_sha and checked_sha == pending_blocked_sha)
+                    or (not pending_blocked_sha and not prior_fix_attempted)
+                ):
+                    if review_fix_rounds_used >= effective_max_review_fix_rounds or round_num >= max_retries:
+                        detail = (
+                            pending_findings_text
+                            if pending_findings_text.startswith("Unresolved P1 review findings:")
+                            else f"Unresolved P1 review findings: {pending_findings_text}"
+                        )
+                        return CiWatchResult(
+                            passed=False,
+                            rounds_used=round_num,
+                            detail=detail,
+                            last_engine=active_engine,
+                            review_findings=review_findings,
+                            checked_sha=checked_sha,
+                            expected_base_sha=expected_base_sha,
+                            contributing_engines=list(contributing_engines),
+                            effective_risk_class=effective_risk_class,
+                            block_reason="unresolved_p1_findings",
+                        )
+                    review_fix_rounds_used += 1
+                    prior_fix_attempted = True
+                    active_engine, fix_err = await self._run_review_fix_round(
+                        worktree_dir=worktree_dir,
+                        phase_id=phase_id,
+                        branch=branch,
+                        guardrail_header=guardrail_header,
+                        findings_text=pending_findings_text,
+                        reviewer_label="previous review",
+                        changed_files=changed_files,
+                        round_num=round_num,
+                        active_engine=active_engine,
+                        task_id_val=task_id_val,
+                        effective_risk_class=effective_risk_class,
+                        allowed_runner_ids=allowed_runner_ids,
+                        contributing_engines=contributing_engines,
+                        all_contributing_providers=all_contributing_providers,
+                        review_findings=review_findings,
+                        on_status_change=on_status_change,
+                        before_push=before_push,
+                    )
+                    if fix_err is not None:
+                        return fix_err
+                    continue
 
                 if task_contract is not None:
                     raw_factors = task_contract.get("risk_factors_json")
@@ -842,7 +1039,8 @@ class CiPipelineManager:
                             contract_canonical_json=contract_json,
                             raw_diff=diff_text,
                             head_sha=checked_sha,
-                        standards_section=reviewer_standards(self.store, self.events, phase_id),
+                            standards_section=reviewer_standards(self.store, self.events, phase_id),
+                            prior_blocking_findings=pending_findings_text,
                         )
                         rev_t0 = active_time()
                         rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
@@ -866,6 +1064,7 @@ class CiPipelineManager:
                                 head_sha=checked_sha,
                                 standards_section=reviewer_standards(self.store, self.events, phase_id),
                                 retry_validation_errors=retry_errors,
+                                prior_blocking_findings=pending_findings_text,
                             )
                             rev_t1 = active_time()
                             rev_res = await reviewer.run(retry_prompt, worktree_dir, effort="low", timeout_seconds=900)
@@ -1018,7 +1217,7 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
-                            if review_fix_rounds_used >= max_review_fix_rounds or round_num >= max_retries:
+                            if review_fix_rounds_used >= effective_max_review_fix_rounds or round_num >= max_retries:
                                 return CiWatchResult(
                                     passed=False,
                                     rounds_used=round_num,
@@ -1037,104 +1236,38 @@ class CiPipelineManager:
                                 )
 
                             review_fix_rounds_used += 1
-                            if on_status_change:
-                                on_status_change("FIXING_REVIEW_P1")
                             findings_text = "\n".join(
                                 f"- [{f.priority}] {f.file_path or ''}:{f.line or ''} {f.message}"
                                 for f in (p1_findings or review_findings)
                             )
-                            fix_review_prompt = (
-                                f"{guardrail_header}\n\nIndependent reviewer ({rev_engine_name}) found blocking [P1] issues:\n"
-                                f"{findings_text}\n\nFix all P1 issues, commit, and push to `{branch}` (if GitHub is unreachable, commit locally; Night-Shift pushes)."
-                            )
-                            prompt_path = worktree_dir / ".nightshift_prompt.md"
-                            fix_review_prompt = append_lessons(
-                                fix_review_prompt, store=self.store, events=self.events, phase_id=phase_id,
-                                task_id=task_id_val, stage="review_fix",
-                                context=lambda: task_context(self.store, phase_id, changed_files, "review_p1"),
-                            )
-                            prompt_path.write_text(fix_review_prompt, encoding="utf-8")
-
-                            if not self.scheduler.has_run_budget_remaining():
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail="Runaway protection: max AI invocations per run reached during review fix.",
-                                    last_engine=active_engine,
-                                    review_findings=review_findings,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="budget_exhausted",
-                                )
-                            choice = self.scheduler.select_engine(
+                            active_engine, fix_err = await self._run_review_fix_round(
+                                worktree_dir=worktree_dir,
                                 phase_id=phase_id,
-                                step_kind="fix_ci",
-                                current_engine=active_engine,
-                                task_id=task_id_val,
-                                risk_class=effective_risk_class,
-                                role="review_fixer",
-                                allowed_engines=allowed_runner_ids,
-                                enforce_pipeline_safeguards=True,
+                                branch=branch,
+                                guardrail_header=guardrail_header,
+                                findings_text=findings_text,
+                                reviewer_label=rev_engine_name,
+                                changed_files=changed_files,
+                                round_num=round_num,
+                                active_engine=active_engine,
+                                task_id_val=task_id_val,
+                                effective_risk_class=effective_risk_class,
+                                allowed_runner_ids=allowed_runner_ids,
+                                contributing_engines=contributing_engines,
+                                all_contributing_providers=all_contributing_providers,
+                                review_findings=review_findings,
+                                on_status_change=on_status_change,
+                                before_push=before_push,
                             )
-                            if not choice:
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail="No engine available for review fix.",
-                                    last_engine=active_engine,
-                                    review_findings=review_findings,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="no_fixer_available",
-                                )
-                            active_engine = choice.engine
-                            runner_obj = self._runner_for(active_engine)
-                            if not runner_obj:
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail=f"Selected review fixer {active_engine} is unavailable.",
-                                    last_engine=active_engine,
-                                    review_findings=review_findings,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="no_fixer_available",
-                                )
-                            self.scheduler.record_invocation()
-                            if task_id_val:
-                                self.store.increment_task_counter(task_id_val, "review_fix_rounds")
-                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
-                            timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
-                            if active_engine not in contributing_engines:
-                                contributing_engines.append(active_engine)
-                            fix_prov = provider_for_engine(active_engine)
-                            if fix_prov:
-                                all_contributing_providers.add(fix_prov)
-                            fix_t0 = active_time()
-                            fix_res = await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
-                            await asyncio.sleep(0)
-                            if task_id_val:
-                                fix_raw_out = fix_res.stdout if fix_res.rc == 0 else fix_res.stderr
-                                fix_tin, fix_tout = parse_cli_usage(fix_raw_out or "")
-                                self.economics.record_ledger_event(
-                                    task_id=task_id_val,
-                                    role="fixer",
-                                    engine_id=active_engine,
-                                    model=choice.model or active_engine,
-                                    risk_class=effective_risk_class,
-                                    tokens_in=fix_tin or (len(fix_review_prompt) // 4),
-                                    tokens_out=fix_tout or (len(fix_raw_out or "") // 4),
-                                    wall_seconds=round(active_time() - fix_t0, 3),
-                                    outcome="ok" if fix_res.rc == 0 else "retry",
-                                )
-                            self.push_fixer_work(
-                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
-                            )
+                            if fix_err is not None:
+                                return fix_err
                             continue
 
                         verified_reviewer_engine = rev_engine_name
                         verified_reviewer_provider = rev_provider
                         verified_reviewer_tier = rev_tier
+                        if validated_review.valid and validated_review.verdict == "APPROVE" and not p1_findings:
+                            pending_findings_approved = True
                 else:
                     # Legacy non-contract review mode (still enforces provider independence, no self-fallback)
                     rev_engine_name, reviewer = self.select_reviewer(
@@ -1144,10 +1277,16 @@ class CiPipelineManager:
                     if reviewer and rev_engine_name:
                         if on_status_change:
                             on_status_change(f"REVIEWING ({rev_engine_name})")
+                        prior_note = (
+                            f"\nPrior blocking findings (verify every item is resolved before approving):\n{pending_findings_text}\n"
+                            if pending_findings_text
+                            else ""
+                        )
                         review_prompt = (
                             f"Perform an independent code review of this PR branch `{branch}`.\n"
                             f"Check for bugs, crash hazards, accessibility issues (<48dp), and security flaws.\n"
                             f"Mark any blocking issues with [P1] and non-blocking nits with [P2].\n"
+                            f"{prior_note}"
                             f"Diff:\n```\n{diff_text[-3000:]}\n```"
                         )
                         rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
@@ -1219,6 +1358,7 @@ class CiPipelineManager:
                             verified_reviewer_engine = rev_engine_name
                             verified_reviewer_provider = provider_for_engine(rev_engine_name)
                             verified_reviewer_tier = tier_for_engine(rev_engine_name)
+                            pending_findings_approved = True
 
                 pr_snap = self.vcs.find_open_pr(repo, branch)
                 if not checked_sha or not pr_snap or str(pr_snap.get("headRefOid") or "") != checked_sha:
@@ -1246,6 +1386,8 @@ class CiPipelineManager:
                         block_reason="ci_results_unreadable",
                         next_step="Check the CI provider is reachable, then run the phase again",
                     )
+                if task_id_val and pending_findings_text and pending_findings_approved:
+                    self.store.delete_setting(f"task.pending_review_findings.{task_id_val}")
                 return CiWatchResult(
                     passed=True,
                     flaky=flaky_detected,

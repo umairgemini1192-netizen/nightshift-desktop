@@ -658,6 +658,7 @@ def build_isolated_review_prompt(
     retry_validation_errors: list[str] | None = None,
     standards_section: str = "",
     file_line_counts: dict[str, int] | None = None,
+    prior_blocking_findings: str = "",
 ) -> str:
     """Build a strictly input-isolated independent reviewer prompt (AGENT_PIPELINE §9.2).
 
@@ -691,6 +692,12 @@ def build_isolated_review_prompt(
             "line numbers, not positions inside the diff):\n"
             f"{rows}\n\n"
         )
+    prior_block = ""
+    if prior_blocking_findings.strip():
+        prior_block = (
+            "PRIOR BLOCKING REVIEW FINDINGS (verify every item is resolved in the current diff/worktree before approving):\n"
+            f"{prior_blocking_findings.strip()}\n\n"
+        )
     return (
         f"You are an independent cross-provider code reviewer inspecting a repository checkout{sha_note}.\n"
         "You have READ-ONLY access to the checked-out worktree to verify callers and context.\n"
@@ -700,6 +707,7 @@ def build_isolated_review_prompt(
         "RAW GIT DIFF:\n"
         f"```diff\n{packed_diff}\n```\n\n"
         f"{standards_block}"
+        f"{prior_block}"
         f"{limits_block}"
         "REVIEW RULES:\n"
         "- P1 = blocking defect (bug, crash, data loss, security/privacy flaw, broken accessibility, "
