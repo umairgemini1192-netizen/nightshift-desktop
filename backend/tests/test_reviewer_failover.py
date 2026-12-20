@@ -445,3 +445,40 @@ async def test_review_fix_failover_respects_free_only_and_budget(tmp_path: Path)
         assert err == "No engine available for review fix."
         assert block == "no_fixer_available"
         assert deepseek_runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_review_fix_failover_respects_allowed_runner_ids(tmp_path: Path) -> None:
+    with Store(tmp_path / "db.sqlite") as store:
+        store.migrate()
+        codex_runner = FakeRunner.crash("codex", rc=1, stderr="codex failed")
+        agy_runner = FakeRunner.success("agy", stdout="Fixed P1 issue")
+        runners = {
+            "codex": codex_runner,
+            "agy": agy_runner,
+        }
+        mgr, _vcs, wt = _make_manager(tmp_path, store, runners)
+
+        ok, final_engine, err, block = await mgr._run_review_fix_with_failover(
+            phase_id="p1",
+            branch="feat/p1",
+            round_num=0,
+            worktree_dir=wt,
+            fix_review_prompt="Fix P1",
+            active_engine="codex",
+            task_id_val=None,
+            risk_class="business_logic",
+            allowed_runner_ids={"codex"},
+            contributing_engines=["codex"],
+            all_contributing_providers={"openai"},
+            before_push=None,
+            record_ledger=False,
+        )
+
+        assert ok is False
+        assert final_engine == "codex"
+        assert err == "No engine available for review fix."
+        assert block == "no_fixer_available"
+        assert len(codex_runner.calls) == 1
+        assert agy_runner.calls == []
+
