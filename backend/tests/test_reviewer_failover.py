@@ -120,6 +120,8 @@ def _make_manager(
         ),
     ]
     scheduler = Scheduler(store, QuotaLedger(store), max_run_invocations=max_run_invocations, runners=runners)
+    if scheduler.router is not None:
+        scheduler.router.is_engine_installed = lambda _runner: True  # type: ignore[method-assign]
     mgr = CiPipelineManager(
         vcs=vcs,
         store=store,
