@@ -332,23 +332,96 @@ class CiPipelineManager:
         changed = self.vcs.list_changed_files(worktree_dir)
 
         async def look_reviewer(folder: Path, screen: str) -> LookVerdict:
-            if not self.scheduler.has_run_budget_remaining():
-                return LookVerdict(
-                    approved=False,
-                    error="Runaway protection: the run reached its maximum AI calls before the look review "
-                    "(raise Max AI calls per run in Settings, or resume in a new run).",
+            failed_providers: set[str] = set()
+            tried_engines: set[str] = set()
+            prev_engine: str | None = None
+            last_verdict: LookVerdict | None = None
+
+            while True:
+                if not self.scheduler.has_run_budget_remaining():
+                    return LookVerdict(
+                        approved=False,
+                        error="Runaway protection: the run reached its maximum AI calls before the look review "
+                        "(raise Max AI calls per run in Settings, or resume in a new run).",
+                    )
+                engine, runner = self.select_reviewer(
+                    active_engine,
+                    contributing_providers=set(contributing_providers or set()) | failed_providers,
+                    risk_class=risk_class,
+                    task_id=task_id,
                 )
-            engine, runner = self.select_reviewer(
-                active_engine, contributing_providers=contributing_providers, risk_class=risk_class, task_id=task_id
-            )
-            if not engine or runner is None:
-                return LookVerdict(approved=False, error="No independent reviewer engine is available.")
-            self.scheduler.record_invocation()
-            timeout = self.scheduler.invocation_timeout_seconds(phase_id, engine, 900)
-            res = await runner.run(look_review_prompt(phase_title, changed, screen), folder,
-                                   effort="medium", timeout_seconds=timeout)
-            await asyncio.sleep(0)
-            return parse_look_verdict(f"{res.stdout}\n{res.stderr}", engine)
+                if not engine or runner is None:
+                    if prev_engine is None:
+                        return LookVerdict(approved=False, error="No independent reviewer engine is available.")
+                    return last_verdict or LookVerdict(
+                        approved=False,
+                        reviewer_engine=prev_engine,
+                        error="The reviewer did not return a verdict.",
+                    )
+                if engine in tried_engines:
+                    return last_verdict or LookVerdict(
+                        approved=False,
+                        reviewer_engine=prev_engine or engine,
+                        error="The reviewer did not return a verdict.",
+                    )
+                tried_engines.add(engine)
+
+                if prev_engine is not None:
+                    switch_msg = f"Reviewer {prev_engine} gave no verdict; switching to {engine}."
+                    logger.info(switch_msg)
+                    self.events.emit(
+                        Event(
+                            kind="ci.evidence",
+                            phase_id=phase_id,
+                            plain_text=switch_msg,
+                            payload={"from_engine": prev_engine, "to_engine": engine, "head": head},
+                        )
+                    )
+
+                self.scheduler.record_invocation()
+                timeout = self.scheduler.invocation_timeout_seconds(phase_id, engine, 900)
+                try:
+                    res = await runner.run(
+                        look_review_prompt(phase_title, changed, screen),
+                        folder,
+                        effort="medium",
+                        timeout_seconds=timeout,
+                    )
+                    await asyncio.sleep(0)
+                except Exception as exc:
+                    logger.warning("Look reviewer %s failed: %s", engine, exc)
+                    last_verdict = LookVerdict(
+                        approved=False,
+                        reviewer_engine=engine,
+                        error="The reviewer did not return a verdict.",
+                    )
+                    prov = provider_for_engine(engine)
+                    if prov:
+                        failed_providers.add(prov)
+                    prev_engine = engine
+                    continue
+
+                if res.timed_out or res.rc != 0:
+                    last_verdict = LookVerdict(
+                        approved=False,
+                        reviewer_engine=engine,
+                        error="The reviewer did not return a verdict.",
+                    )
+                    prov = provider_for_engine(engine)
+                    if prov:
+                        failed_providers.add(prov)
+                    prev_engine = engine
+                    continue
+
+                verdict = parse_look_verdict(f"{res.stdout}\n{res.stderr}", engine)
+                if verdict.error:
+                    last_verdict = verdict
+                    prov = provider_for_engine(engine)
+                    if prov:
+                        failed_providers.add(prov)
+                    prev_engine = engine
+                    continue
+                return verdict
 
         try:
             return await recover_ui_evidence(
@@ -370,6 +443,124 @@ class CiPipelineManager:
             logger.exception("Evidence step failed")
             return EvidenceOutcome("park", f"The evidence step failed: {exc}", block_reason="evidence_step_failed",
                                    next_step="Resume to try the evidence step again")
+
+    async def _run_review_fix_with_failover(
+        self,
+        *,
+        phase_id: str,
+        branch: str,
+        round_num: int,
+        worktree_dir: Path,
+        fix_review_prompt: str,
+        active_engine: str,
+        task_id_val: str | None,
+        risk_class: str,
+        allowed_runner_ids: set[str] | None,
+        contributing_engines: list[str],
+        all_contributing_providers: set[str],
+        before_push: Callable[[], None] | None,
+        record_ledger: bool,
+    ) -> tuple[bool, str, str, str]:
+        """Run the review-fix step with bounded failover across available engines."""
+        failed_fixers: set[str] = set()
+        prev_fixer: str | None = None
+        max_attempts = max(len(self.runners), len(self.store.list_engines()), 1) + 1
+
+        for _ in range(max_attempts):
+            if not self.scheduler.has_run_budget_remaining():
+                return (
+                    False,
+                    active_engine,
+                    "Runaway protection: max AI invocations per run reached during review fix.",
+                    "budget_exhausted",
+                )
+            choice = self.scheduler.select_engine(
+                phase_id=phase_id,
+                step_kind="fix_ci",
+                current_engine=active_engine,
+                exclude_engines=failed_fixers,
+                task_id=task_id_val,
+                risk_class=risk_class,
+                role="review_fixer",
+                allowed_engines=allowed_runner_ids,
+                enforce_pipeline_safeguards=True,
+            )
+            if not choice:
+                return False, active_engine, "No engine available for review fix.", "no_fixer_available"
+
+            runner_obj = self._runner_for(choice.engine)
+            if not runner_obj:
+                failed_fixers.add(choice.engine)
+                prev_fixer = prev_fixer or choice.engine
+                continue
+
+            if prev_fixer is not None:
+                switch_msg = f"Review fixer {prev_fixer} unavailable or failed; switching to {choice.engine}."
+                logger.info(switch_msg)
+                self.events.emit(
+                    Event(
+                        kind="ci.review_fix",
+                        phase_id=phase_id,
+                        plain_text=switch_msg,
+                        payload={"from_engine": prev_fixer, "to_engine": choice.engine},
+                    )
+                )
+
+            active_engine = choice.engine
+            self.scheduler.record_invocation()
+            if task_id_val:
+                self.store.increment_task_counter(task_id_val, "review_fix_rounds")
+            self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
+            timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
+
+            fix_t0 = active_time()
+            try:
+                fix_res = await runner_obj.run(
+                    fix_review_prompt,
+                    worktree_dir,
+                    model=choice.model or None,
+                    effort=choice.effort,
+                    timeout_seconds=timeout,
+                )
+                await asyncio.sleep(0)
+            except Exception as exc:
+                logger.warning("Review fixer %s failed: %s", active_engine, exc)
+                failed_fixers.add(active_engine)
+                prev_fixer = active_engine
+                continue
+
+            ok_run = fix_res.rc == 0 and not fix_res.timed_out
+            if record_ledger and task_id_val:
+                fix_raw_out = fix_res.stdout if fix_res.rc == 0 else fix_res.stderr
+                fix_tin, fix_tout = parse_cli_usage(fix_raw_out or "")
+                self.economics.record_ledger_event(
+                    task_id=task_id_val,
+                    role="fixer",
+                    engine_id=active_engine,
+                    model=choice.model or active_engine,
+                    risk_class=risk_class,
+                    tokens_in=fix_tin or (len(fix_review_prompt) // 4),
+                    tokens_out=fix_tout or (len(fix_raw_out or "") // 4),
+                    wall_seconds=round(active_time() - fix_t0, 3),
+                    outcome="ok" if ok_run else "retry",
+                )
+
+            if not ok_run:
+                failed_fixers.add(active_engine)
+                prev_fixer = active_engine
+                continue
+
+            if active_engine not in contributing_engines:
+                contributing_engines.append(active_engine)
+            fix_prov = provider_for_engine(active_engine)
+            if fix_prov:
+                all_contributing_providers.add(fix_prov)
+            self.push_fixer_work(
+                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
+            )
+            return True, active_engine, "", ""
+
+        return False, active_engine, "No engine available for review fix.", "no_fixer_available"
 
     def save_stall_lesson(
         self, phase_id: str, phase_title: str, signature: str, failed_log: str, engines: list[str]
@@ -1055,81 +1246,32 @@ class CiPipelineManager:
                             )
                             prompt_path.write_text(fix_review_prompt, encoding="utf-8")
 
-                            if not self.scheduler.has_run_budget_remaining():
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail="Runaway protection: max AI invocations per run reached during review fix.",
-                                    last_engine=active_engine,
-                                    review_findings=review_findings,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="budget_exhausted",
-                                )
-                            choice = self.scheduler.select_engine(
+                            fix_ok, active_engine, fix_err, fix_block = await self._run_review_fix_with_failover(
                                 phase_id=phase_id,
-                                step_kind="fix_ci",
-                                current_engine=active_engine,
-                                task_id=task_id_val,
+                                branch=branch,
+                                round_num=round_num,
+                                worktree_dir=worktree_dir,
+                                fix_review_prompt=fix_review_prompt,
+                                active_engine=active_engine,
+                                task_id_val=task_id_val,
                                 risk_class=effective_risk_class,
-                                role="review_fixer",
-                                allowed_engines=allowed_runner_ids,
-                                enforce_pipeline_safeguards=True,
+                                allowed_runner_ids=set(self.runners.keys()) if self.runners else allowed_runner_ids,
+                                contributing_engines=contributing_engines,
+                                all_contributing_providers=all_contributing_providers,
+                                before_push=before_push,
+                                record_ledger=True,
                             )
-                            if not choice:
+                            if not fix_ok:
                                 return CiWatchResult(
                                     passed=False,
                                     rounds_used=round_num,
-                                    detail="No engine available for review fix.",
+                                    detail=fix_err,
                                     last_engine=active_engine,
                                     review_findings=review_findings,
                                     contributing_engines=list(contributing_engines),
                                     effective_risk_class=effective_risk_class,
-                                    block_reason="no_fixer_available",
+                                    block_reason=fix_block,
                                 )
-                            active_engine = choice.engine
-                            runner_obj = self._runner_for(active_engine)
-                            if not runner_obj:
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail=f"Selected review fixer {active_engine} is unavailable.",
-                                    last_engine=active_engine,
-                                    review_findings=review_findings,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="no_fixer_available",
-                                )
-                            self.scheduler.record_invocation()
-                            if task_id_val:
-                                self.store.increment_task_counter(task_id_val, "review_fix_rounds")
-                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
-                            timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
-                            if active_engine not in contributing_engines:
-                                contributing_engines.append(active_engine)
-                            fix_prov = provider_for_engine(active_engine)
-                            if fix_prov:
-                                all_contributing_providers.add(fix_prov)
-                            fix_t0 = active_time()
-                            fix_res = await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
-                            await asyncio.sleep(0)
-                            if task_id_val:
-                                fix_raw_out = fix_res.stdout if fix_res.rc == 0 else fix_res.stderr
-                                fix_tin, fix_tout = parse_cli_usage(fix_raw_out or "")
-                                self.economics.record_ledger_event(
-                                    task_id=task_id_val,
-                                    role="fixer",
-                                    engine_id=active_engine,
-                                    model=choice.model or active_engine,
-                                    risk_class=effective_risk_class,
-                                    tokens_in=fix_tin or (len(fix_review_prompt) // 4),
-                                    tokens_out=fix_tout or (len(fix_raw_out or "") // 4),
-                                    wall_seconds=round(active_time() - fix_t0, 3),
-                                    outcome="ok" if fix_res.rc == 0 else "retry",
-                                )
-                            self.push_fixer_work(
-                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
-                            )
                             continue
 
                         verified_reviewer_engine = rev_engine_name
@@ -1179,39 +1321,23 @@ class CiPipelineManager:
                             )
                             prompt_path.write_text(fix_review_prompt, encoding="utf-8")
 
-                            if not self.scheduler.has_run_budget_remaining():
-                                return CiWatchResult(passed=False, rounds_used=round_num, detail="Runaway protection: max AI invocations per run reached during review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
-                            choice = self.scheduler.select_engine(
+                            fix_ok, active_engine, fix_err, _fix_block = await self._run_review_fix_with_failover(
                                 phase_id=phase_id,
-                                step_kind="fix_ci",
-                                current_engine=active_engine,
-                                task_id=task_id_val,
+                                branch=branch,
+                                round_num=round_num,
+                                worktree_dir=worktree_dir,
+                                fix_review_prompt=fix_review_prompt,
+                                active_engine=active_engine,
+                                task_id_val=task_id_val,
                                 risk_class=base_risk_for_routing,
-                                role="review_fixer",
-                                allowed_engines=allowed_runner_ids,
-                                enforce_pipeline_safeguards=True,
+                                allowed_runner_ids=set(self.runners.keys()) if self.runners else allowed_runner_ids,
+                                contributing_engines=contributing_engines,
+                                all_contributing_providers=all_contributing_providers,
+                                before_push=before_push,
+                                record_ledger=False,
                             )
-                            if not choice:
-                                return CiWatchResult(passed=False, rounds_used=round_num, detail="No engine available for review fix.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
-                            active_engine = choice.engine
-                            runner_obj = self._runner_for(active_engine)
-                            if not runner_obj:
-                                return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected review fixer {active_engine} is unavailable.", last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
-                            self.scheduler.record_invocation()
-                            if task_id_val:
-                                self.store.increment_task_counter(task_id_val, "review_fix_rounds")
-                            self.scheduler.quota_ledger.record_usage(active_engine, choice.model, event="dispatch")
-                            timeout = self.scheduler.invocation_timeout_seconds(phase_id, active_engine, 1800)
-                            if active_engine not in contributing_engines:
-                                contributing_engines.append(active_engine)
-                            fix_prov = provider_for_engine(active_engine)
-                            if fix_prov:
-                                all_contributing_providers.add(fix_prov)
-                            await runner_obj.run(fix_review_prompt, worktree_dir, model=choice.model or None, effort=choice.effort, timeout_seconds=timeout)
-                            await asyncio.sleep(0)
-                            self.push_fixer_work(
-                                worktree_dir, branch, f"review fix round {round_num + 1}", before_push=before_push
-                            )
+                            if not fix_ok:
+                                return CiWatchResult(passed=False, rounds_used=round_num, detail=fix_err, last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             # Re-verify CI after review fix
                             continue
 
