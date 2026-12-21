@@ -34,7 +34,10 @@ from nightshift.engine.lesson_prompts import append_lessons
 from nightshift.standards import startup_standards
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.pipeline_contracts import MergeGate, provider_for_engine
-from nightshift.engine.pipeline_economics import PipelineEconomics
+from nightshift.engine.pipeline_economics import (
+    PipelineEconomics,
+    ensure_review_fix_extra_rounds_on_resume,
+)
 from nightshift.engine.pipeline_evidence import (
     DEFAULT_GATE_JOB_NAMES,
     DEFAULT_MIN_BUILD_DURATION_S,
@@ -1666,6 +1669,7 @@ class EngineStateMachine:
                     updates={"pr_number": pr_number, "head_sha": existing_pr.get("headRefOid")},
                     lease_token=lease_token,
                 )
+                ensure_review_fix_extra_rounds_on_resume(self.store, task_id)
             self.store.update_phase(phase.id, status="watching_ci", pr_number=pr_number)
             self.events.emit(Event(
                 kind="phase.resumed",
