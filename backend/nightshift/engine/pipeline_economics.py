@@ -14,7 +14,7 @@ from typing import Any
 from nightshift.engine.pipeline_contracts import provider_for_engine
 from nightshift.engine.pipeline_review import tier_for_engine
 from nightshift.events import Event, EventBus
-from nightshift.store import Store
+from nightshift.store import DEFAULT_REVIEW_FIX_ROUNDS, REVIEW_FIX_MAX_CEILING, Store
 
 # Reliability thresholds per risk class (AGENT_PIPELINE §6.2)
 RISK_RELIABILITY_THRESHOLDS: dict[str, float] = {
@@ -646,7 +646,12 @@ class PipelineEconomics:
                 max_usd = 0.0 if free_only else float(budget.get("max_usd_est", 0.50))
                 max_attempts = int(budget.get("max_attempts", 4))
                 max_ci_fix = int(budget.get("max_ci_fix_rounds", 10))
-                max_rev_fix = int(budget.get("max_review_fix_rounds", 4))
+                max_rev_fix = int(budget.get("max_review_fix_rounds", DEFAULT_REVIEW_FIX_ROUNDS))
+                extra_rev_fix = max(
+                    int(task.get("review_fix_extra_rounds") or 0),
+                    self.store.get_review_fix_extra_rounds(task_id),
+                )
+                effective_rev_fix_cap = min(REVIEW_FIX_MAX_CEILING, max_rev_fix + extra_rev_fix)
                 max_wall_min = float(budget.get("max_wall_minutes", 90.0))
 
                 norm_role = (role or "coder").strip().lower()
@@ -662,11 +667,15 @@ class PipelineEconomics:
                         scope="task",
                         reason=f"Task {task_id} reached max CI-fix rounds ({task['ci_fix_rounds']}/{max_ci_fix}).",
                     )
-                if norm_role == "review_fixer" and int(task.get("review_fix_rounds") or 0) >= max_rev_fix:
+                if norm_role == "review_fixer" and int(task.get("review_fix_rounds") or 0) >= effective_rev_fix_cap:
+                    used_rev_fix = int(task.get("review_fix_rounds") or 0)
                     return BudgetCheckResult(
                         allowed=False,
                         scope="task",
-                        reason=f"Task {task_id} reached max review-fix rounds ({task['review_fix_rounds']}/{max_rev_fix}).",
+                        reason=(
+                            f"Review fixes used {used_rev_fix} of {effective_rev_fix_cap} rounds. "
+                            "Start a fresh attempt to continue."
+                        ),
                     )
 
                 task_rows = self.store.list_pipeline_ledger(task_id=task_id, limit=1000)

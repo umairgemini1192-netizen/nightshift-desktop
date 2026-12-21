@@ -50,12 +50,50 @@ from nightshift.engine.vcs import GitGhClient
 from nightshift.engine.verify import RiskAssessment, check_diff_guards
 from nightshift.quota.usage import parse_cli_usage
 from nightshift.runners.base import Runner, RunnerResult
-from nightshift.store import Store
+from nightshift.store import (
+    DEFAULT_REVIEW_FIX_ROUNDS,
+    REVIEW_FIX_EXTENSION_BLOCK,
+    REVIEW_FIX_MAX_CEILING,
+    Store,
+)
 
 logger = logging.getLogger(__name__)
 
 
 _ROUTINE_ROUTE_REJECTIONS = ("not in allowed ladder", "is disabled by owner", "excluded for this step")
+
+
+def _verdict_rank(verdict: str) -> int:
+    return {"APPROVE": 2, "CHANGES": 1}.get((verdict or "").strip().upper(), 0)
+
+
+def _review_improved(
+    prev: tuple[int, int, str] | None,
+    cur: tuple[int, int, str],
+) -> bool:
+    """Return True when the latest review-fix round reduced open findings or improved verdict."""
+    if prev is None:
+        return False
+    _, prev_total, prev_verdict = prev
+    _, cur_total, cur_verdict = cur
+    if _verdict_rank(cur_verdict) > _verdict_rank(prev_verdict):
+        return True
+    return cur_total < prev_total
+
+
+def _contract_review_fix_cap(task_contract: dict[str, Any] | None, *, default: int) -> int:
+    if not task_contract:
+        return default
+    raw_budget = task_contract.get("budget_json")
+    if not raw_budget:
+        return default
+    try:
+        budget = json.loads(str(raw_budget))
+    except Exception:
+        return default
+    if isinstance(budget, dict) and budget.get("max_review_fix_rounds") is not None:
+        return min(default, int(budget["max_review_fix_rounds"]))
+    return default
 
 
 def _actionable_route_reasons(reason: str) -> str:
@@ -460,6 +498,7 @@ class CiPipelineManager:
         all_contributing_providers: set[str],
         before_push: Callable[[], None] | None,
         record_ledger: bool,
+        review_round_cap: int | None = None,
     ) -> tuple[bool, str, str, str]:
         """Run the review-fix step with bounded failover across available engines."""
         failed_fixers: set[str] = set()
@@ -467,6 +506,15 @@ class CiPipelineManager:
         max_attempts = max(len(self.runners), len(self.store.list_engines()), 1) + 1
 
         for _ in range(max_attempts):
+            if task_id_val and review_round_cap is not None:
+                task = self.store.get_task(task_id_val) or {}
+                used = int(task.get("review_fix_rounds") or 0)
+                if used >= review_round_cap:
+                    return (
+                        False, active_engine,
+                        f"Review fixes used {used} of {review_round_cap} rounds. Start a fresh attempt to continue.",
+                        "unresolved_p1_findings",
+                    )
             if not self.scheduler.has_run_budget_remaining():
                 return (
                     False,
@@ -715,7 +763,7 @@ class CiPipelineManager:
         contributing_providers: set[str] | None = None,
         risk_class: str | None = None,
         critical_paths: list[str] | None = None,
-        max_review_fix_rounds: int = 4,
+        max_review_fix_rounds: int = DEFAULT_REVIEW_FIX_ROUNDS,
         require_independent_reviewer: bool = True,
         require_codex_review: bool | None = None,
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
@@ -777,7 +825,10 @@ class CiPipelineManager:
         active_engine = initial_engine
         engine_failure_count = 0
         flaky_detected = False
+        ci_fix_rounds_used = 0
         review_fix_rounds_used = 0
+        local_extra_review_rounds = 0
+        prev_review_snapshot: tuple[int, int, str] | None = None
         contributing_engines: list[str] = []
         all_contributing_providers: set[str] = {
             provider_for_engine(p) for p in (contributing_providers or set()) if p
@@ -796,9 +847,10 @@ class CiPipelineManager:
         look_feedback = ""
         self.sync_pr_body(repo, pr_number, worktree_dir)
 
-        for round_num in range(max_retries + 1):
+        max_total_iterations = max_retries + REVIEW_FIX_MAX_CEILING + 1
+        for round_num in range(max_total_iterations):
             if on_status_change:
-                on_status_change(f"WATCHING_CI ({round_num + 1}/{max_retries + 1})")
+                on_status_change(f"WATCHING_CI ({ci_fix_rounds_used + 1}/{max_retries + 1})")
 
             failure: FailureClass | None = None
             while True:
@@ -1209,24 +1261,75 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
-                            if review_fix_rounds_used >= max_review_fix_rounds or round_num >= max_retries:
-                                return CiWatchResult(
-                                    passed=False,
-                                    rounds_used=round_num,
-                                    detail="Unresolved P1 review findings: " + "; ".join(f.message for f in p1_findings),
-                                    last_engine=active_engine,
-                                    review_findings=review_findings,
-                                    checked_sha=checked_sha,
-                                    expected_base_sha=expected_base_sha,
-                                    reviewer_engine=rev_engine_name,
-                                    reviewer_provider=rev_provider,
-                                    reviewer_tier=rev_tier,
-                                    contributing_engines=list(contributing_engines),
-                                    effective_risk_class=effective_risk_class,
-                                    block_reason="unresolved_p1_findings",
-                                    review_result=validated,
-                                )
+                            cur_snapshot = (len(p1_findings), len(review_findings), validated.verdict)
+                            improved = _review_improved(prev_review_snapshot, cur_snapshot)
+                            task_row = self.store.get_task(task_id_val) if task_id_val else None
+                            task_rounds_used = int(task_row.get("review_fix_rounds") or 0) if task_row else 0
+                            task_extra = (
+                                self.store.get_review_fix_extra_rounds(task_id_val)
+                                if task_id_val
+                                else local_extra_review_rounds
+                            )
+                            base_cap = _contract_review_fix_cap(task_contract, default=max_review_fix_rounds)
+                            effective_cap = min(REVIEW_FIX_MAX_CEILING, base_cap + task_extra)
+                            used_rounds = max(review_fix_rounds_used, task_rounds_used)
 
+                            if used_rounds >= effective_cap:
+                                if improved and effective_cap < REVIEW_FIX_MAX_CEILING:
+                                    grant = (
+                                        min(REVIEW_FIX_MAX_CEILING, effective_cap + REVIEW_FIX_EXTENSION_BLOCK)
+                                        - effective_cap
+                                    )
+                                    if task_id_val:
+                                        self.store.increment_review_fix_extra_rounds(task_id_val, grant)
+                                    else:
+                                        local_extra_review_rounds += grant
+                                    effective_cap += grant
+                                    self.events.emit(
+                                        Event(
+                                            kind="ci.review_fix",
+                                            phase_id=phase_id,
+                                            plain_text=(
+                                                f"Review findings decreased. Granting {grant} more review-fix "
+                                                f"rounds (up to {effective_cap} of {REVIEW_FIX_MAX_CEILING})."
+                                            ),
+                                            payload={
+                                                "granted": grant,
+                                                "effective_cap": effective_cap,
+                                                "ceiling": REVIEW_FIX_MAX_CEILING,
+                                            },
+                                        )
+                                    )
+                                else:
+                                    if effective_cap >= REVIEW_FIX_MAX_CEILING:
+                                        park_detail = (
+                                            f"Review fixes used all {used_rounds} of {effective_cap} rounds, "
+                                            "and blocking findings still remain. Start a fresh attempt to continue."
+                                        )
+                                    else:
+                                        park_detail = (
+                                            f"Review fixes used {used_rounds} of {effective_cap} rounds "
+                                            "without reducing open findings. Start a fresh attempt to continue."
+                                        )
+                                    return CiWatchResult(
+                                        passed=False,
+                                        rounds_used=round_num,
+                                        detail=park_detail,
+                                        last_engine=active_engine,
+                                        review_findings=review_findings,
+                                        checked_sha=checked_sha,
+                                        expected_base_sha=expected_base_sha,
+                                        reviewer_engine=rev_engine_name,
+                                        reviewer_provider=rev_provider,
+                                        reviewer_tier=rev_tier,
+                                        contributing_engines=list(contributing_engines),
+                                        effective_risk_class=effective_risk_class,
+                                        block_reason="unresolved_p1_findings",
+                                        next_step="Start a fresh attempt to continue",
+                                        review_result=validated,
+                                    )
+
+                            prev_review_snapshot = cur_snapshot
                             review_fix_rounds_used += 1
                             if on_status_change:
                                 on_status_change("FIXING_REVIEW_P1")
@@ -1260,6 +1363,7 @@ class CiPipelineManager:
                                 all_contributing_providers=all_contributing_providers,
                                 before_push=before_push,
                                 record_ledger=True,
+                                review_round_cap=effective_cap,
                             )
                             if not fix_ok:
                                 return CiWatchResult(
@@ -1271,6 +1375,7 @@ class CiPipelineManager:
                                     contributing_engines=list(contributing_engines),
                                     effective_risk_class=effective_risk_class,
                                     block_reason=fix_block,
+                                    next_step="Start a fresh attempt to continue" if fix_block == "unresolved_p1_findings" else "",
                                 )
                             continue
 
@@ -1391,7 +1496,7 @@ class CiPipelineManager:
                 )
 
             # CI failed: check if retries exhausted
-            if round_num >= max_retries:
+            if ci_fix_rounds_used >= max_retries:
                 return CiWatchResult(
                     passed=False,
                     rounds_used=round_num,
@@ -1572,6 +1677,7 @@ class CiPipelineManager:
 
             sha_before = self.vcs.remote_branch_sha(local_repo, branch)
             self.scheduler.record_invocation()
+            ci_fix_rounds_used += 1
             if task_id_val:
                 self.store.increment_task_counter(task_id_val, "ci_fix_rounds")
             if active_engine not in contributing_engines:

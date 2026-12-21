@@ -18,6 +18,9 @@ from typing import Any
 MigrationFn = Callable[[sqlite3.Connection], None]
 
 GENESIS_HASH = "0" * 64
+DEFAULT_REVIEW_FIX_ROUNDS = 10
+REVIEW_FIX_EXTENSION_BLOCK = 3
+REVIEW_FIX_MAX_CEILING = 20
 
 
 class LeaseConflictError(RuntimeError):
@@ -2122,7 +2125,7 @@ class Store:
             "max_ci_fix_rounds": 10,
             "max_wall_minutes": 90,
         })
-        bd.setdefault("max_review_fix_rounds", 4)
+        bd.setdefault("max_review_fix_rounds", DEFAULT_REVIEW_FIX_ROUNDS)
         owner_req = bool(owner_approval_required or risk_class in ("governance", "high_risk"))
         canonical, digest = self._build_contract_canonical(
             task_id=task_id,
@@ -2580,6 +2583,28 @@ class Store:
                 raise KeyError(f"Unknown task_id: {task_id}")
             row = self._conn.execute(f"SELECT {field} FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return int(row[0] or 0) if row is not None else 0
+
+    def get_review_fix_extra_rounds(self, task_id: str) -> int:
+        """Return extra review-fix rounds granted for a task without altering its frozen contract."""
+        raw = self.get_setting(f"task:{task_id}:review_fix_extra_rounds")
+        if raw is None:
+            return 0
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+
+    def increment_review_fix_extra_rounds(self, task_id: str, delta: int) -> int:
+        """Atomically add extra review-fix rounds for a task."""
+        with self._lock:
+            updated = max(0, self.get_review_fix_extra_rounds(task_id) + int(delta))
+            self.set_setting(f"task:{task_id}:review_fix_extra_rounds", str(updated))
+            return updated
+
+    def reset_review_fix_extra_rounds(self, task_id: str) -> None:
+        """Clear extra review-fix rounds when a fresh attempt resets task counters."""
+        with self._conn:
+            self._conn.execute("DELETE FROM settings WHERE key = ?", (f"task:{task_id}:review_fix_extra_rounds",))
 
     def record_evidence(
         self,

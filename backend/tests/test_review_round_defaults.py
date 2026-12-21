@@ -20,9 +20,9 @@ def _setup(store: Store, tmp_path: Path, phases: list[str]) -> None:
         store.upsert_phase(phase, "plan", phase, f"feat/{phase}")
 
 
-def test_ci_review_fix_default_is_four() -> None:
+def test_ci_review_fix_default_is_ten() -> None:
     parameter = inspect.signature(CiPipelineManager.watch_and_heal).parameters["max_review_fix_rounds"]
-    assert parameter.default == 4
+    assert parameter.default == 10
 
 
 def test_economics_default_and_explicit_limit(tmp_path: Path) -> None:
@@ -33,7 +33,7 @@ def test_economics_default_and_explicit_limit(tmp_path: Path) -> None:
             task_id="task", phase_id="phase", plan_id="plan", title="Task", branch="feat/task"
         )
         economics = PipelineEconomics(store)
-        for limit, rounds, expected in [(None, 3, True), (None, 4, False), (2, 2, False)]:
+        for limit, rounds, expected in [(None, 9, True), (None, 10, False), (2, 2, False)]:
             budget = {} if limit is None else {"max_review_fix_rounds": limit}
             with patch.object(store, "get_task", return_value={**task, "review_fix_rounds": rounds}), patch.object(
                 store, "get_task_contract", return_value={**contract, "budget_json": json.dumps(budget)}
@@ -45,7 +45,7 @@ def test_new_contract_freezes_default_and_preserves_explicit_limit(tmp_path: Pat
     with Store(tmp_path / "new.db") as store:
         store.migrate()
         _setup(store, tmp_path, ["default", "partial", "explicit"])
-        for suffix, budget, expected in [("default", None, 4), ("partial", {"max_attempts": 3}, 4),
+        for suffix, budget, expected in [("default", None, 10), ("partial", {"max_attempts": 3}, 10),
                                          ("explicit", {"max_review_fix_rounds": 2}, 2)]:
             task, contract = store.create_task_with_contract(
                 task_id=suffix, phase_id=suffix, plan_id="plan", title=suffix, branch=f"feat/{suffix}", budget=budget
