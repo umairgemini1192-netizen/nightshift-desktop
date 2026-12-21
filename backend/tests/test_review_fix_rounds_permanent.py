@@ -160,7 +160,7 @@ def test_missing_extra_counter_handled_gracefully(tmp_path: Path) -> None:
 
 def test_review_improved_helper() -> None:
     assert _review_improved(None, (2, 2, "CHANGES")) is False
-    assert _review_improved((3, 3, "CHANGES"), (2, 3, "CHANGES")) is True
+    assert _review_improved((3, 3, "CHANGES"), (2, 3, "CHANGES")) is False
     assert _review_improved((2, 4, "CHANGES"), (2, 2, "CHANGES")) is True
     assert _review_improved((2, 2, "INVALID"), (2, 2, "CHANGES")) is True
     assert _review_improved((2, 2, "CHANGES"), (2, 2, "CHANGES")) is False
@@ -359,5 +359,30 @@ def test_respects_free_only_mode_and_engine_budgets(tmp_path: Path) -> None:
         )
         assert tok_check.allowed is False
         assert "token budget exceeded" in tok_check.reason.lower()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_failover_at_cap_reports_rounds_without_dispatch(tmp_path: Path) -> None:
+    store, task, _, wt, vcs = _setup_task(tmp_path)
+    try:
+        for _ in range(20):
+            store.increment_task_counter(task["id"], "review_fix_rounds")
+        fixer = _CountingFixer()
+        runners = {"agy": fixer}
+        sched = Scheduler(store, QuotaLedger(store), runners=runners)
+        manager = CiPipelineManager(vcs=vcs, store=store, scheduler=sched, runners=runners)
+        ok, _, detail, reason = await manager._run_review_fix_with_failover(
+            phase_id="p1", branch="feat/rev-perm", round_num=20, worktree_dir=wt,
+            fix_review_prompt="Fix findings", active_engine="agy", task_id_val=task["id"],
+            risk_class="business_logic", allowed_runner_ids=None, contributing_engines=[],
+            all_contributing_providers=set(), before_push=None, record_ledger=True, review_round_cap=20,
+        )
+        assert not ok
+        assert fixer.calls == 0
+        assert "20 of 20 rounds" in detail
+        assert "fresh attempt" in detail
+        assert reason == "unresolved_p1_findings"
     finally:
         store.close()

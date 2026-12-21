@@ -74,13 +74,11 @@ def _review_improved(
     """Return True when the latest review-fix round reduced open findings or improved verdict."""
     if prev is None:
         return False
-    prev_p1, prev_total, prev_verdict = prev
-    cur_p1, cur_total, cur_verdict = cur
+    _, prev_total, prev_verdict = prev
+    _, cur_total, cur_verdict = cur
     if _verdict_rank(cur_verdict) > _verdict_rank(prev_verdict):
         return True
-    if cur_p1 < prev_p1:
-        return True
-    return cur_p1 == prev_p1 and cur_total < prev_total
+    return cur_total < prev_total
 
 
 def _contract_review_fix_cap(task_contract: dict[str, Any] | None, *, default: int) -> int:
@@ -500,6 +498,7 @@ class CiPipelineManager:
         all_contributing_providers: set[str],
         before_push: Callable[[], None] | None,
         record_ledger: bool,
+        review_round_cap: int | None = None,
     ) -> tuple[bool, str, str, str]:
         """Run the review-fix step with bounded failover across available engines."""
         failed_fixers: set[str] = set()
@@ -507,6 +506,15 @@ class CiPipelineManager:
         max_attempts = max(len(self.runners), len(self.store.list_engines()), 1) + 1
 
         for _ in range(max_attempts):
+            if task_id_val and review_round_cap is not None:
+                task = self.store.get_task(task_id_val) or {}
+                used = int(task.get("review_fix_rounds") or 0)
+                if used >= review_round_cap:
+                    return (
+                        False, active_engine,
+                        f"Review fixes used {used} of {review_round_cap} rounds. Start a fresh attempt to continue.",
+                        "unresolved_p1_findings",
+                    )
             if not self.scheduler.has_run_budget_remaining():
                 return (
                     False,
@@ -1355,6 +1363,7 @@ class CiPipelineManager:
                                 all_contributing_providers=all_contributing_providers,
                                 before_push=before_push,
                                 record_ledger=True,
+                                review_round_cap=effective_cap,
                             )
                             if not fix_ok:
                                 return CiWatchResult(
@@ -1366,6 +1375,7 @@ class CiPipelineManager:
                                     contributing_engines=list(contributing_engines),
                                     effective_risk_class=effective_risk_class,
                                     block_reason=fix_block,
+                                    next_step="Start a fresh attempt to continue" if fix_block == "unresolved_p1_findings" else "",
                                 )
                             continue
 
