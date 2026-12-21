@@ -761,6 +761,7 @@ class TaskOrchestrator:
             updates["attempt_count"] = 0
             updates["ci_fix_rounds"] = 0
             updates["review_fix_rounds"] = 0
+            self.store.reset_review_fix_extra_rounds(task_id)
         retry_marker = f"f{fail_tx_id}:{task.get('failure_reason') or ''}"
         key = effective_idempotency_key or f"retry:{task_id}:{retry_marker}"
         return self.transition(
