@@ -2125,6 +2125,108 @@ class BridgeAPI:
             )
             return {"ok": True, "data": asdict(res)}
 
+        if method == "pipeline.retryReviewFix":
+            from nightshift.engine.deck import MAX_REVIEW_FIX_RETRIES
+            from nightshift.engine.pipeline_orchestrator import InvalidTransitionError, TaskOrchestrator
+
+            task_id = str(payload.get("taskId") or "").strip()
+            phase_id_arg = str(payload.get("phaseId") or "").strip()
+            req_project_id = str(payload.get("projectId") or "").strip()
+
+            task = self._store.get_task(task_id) if task_id else None
+            if task is None and phase_id_arg:
+                task = self._store.get_task(f"task-{phase_id_arg}")
+                if task is None:
+                    task = next(
+                        (
+                            t
+                            for t in self._store.list_tasks(status="BLOCKED")
+                            if str(t.get("phase_id") or "") == phase_id_arg
+                        ),
+                        None,
+                    )
+            if task is None:
+                return {"ok": False, "error": f"Task not found: {task_id or phase_id_arg}"}
+            task_id = str(task["id"])
+            task_project_id = self._store.get_task_project_id(task_id)
+            expected_project_id = req_project_id or (self._active_project_id or "")
+            if expected_project_id and task_project_id and task_project_id != expected_project_id:
+                return {
+                    "ok": False,
+                    "error": f"Task '{task_id}' does not belong to project '{expected_project_id}'.",
+                }
+            if str(task.get("status") or "") != "BLOCKED":
+                return {"ok": False, "error": f"Task '{task_id}' is {task.get('status')}, not BLOCKED."}
+            if str(task.get("block_reason") or "") != "unresolved_p1_findings":
+                return {
+                    "ok": False,
+                    "error": f"Task '{task_id}' is blocked for '{task.get('block_reason')}', not unresolved_p1_findings.",
+                }
+            retries_used = int(task.get("review_fix_retries") or 0)
+            if retries_used >= MAX_REVIEW_FIX_RETRIES:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"All {MAX_REVIEW_FIX_RETRIES} review-fix retries have been used. "
+                        "This phase stays parked; inspect the run logs and findings."
+                    ),
+                }
+
+            phase_id = str(task.get("phase_id") or phase_id_arg or "")
+            parked_rec = self._store.get_parked(phase_id) if phase_id else None
+            findings_detail = str(
+                task.get("block_detail")
+                or (parked_rec.get("reason") if parked_rec else "")
+                or ""
+            ).strip()
+
+            try:
+                orch = TaskOrchestrator(self._store)
+                updated, revised_contract, new_retry_count = orch.retry_review_fix(
+                    task_id,
+                    max_retries=MAX_REVIEW_FIX_RETRIES,
+                    phase_id=phase_id,
+                    findings_detail=findings_detail,
+                    actor="owner",
+                )
+            except InvalidTransitionError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            run_active = bool(
+                (self._run_thread and self._run_thread.is_alive())
+                or (self._engine and getattr(self._engine, "is_running", False))
+            )
+            if run_active and self._engine is not None and phase_id:
+                notify = getattr(self._engine, "notify_phase_requeued", None)
+                if callable(notify):
+                    notify(phase_id)
+
+            self._events.emit(
+                Event(
+                    kind="pipeline.review_fix_retried",
+                    plain_text=(
+                        f"Re-queued {phase_id or task_id} with fresh review-fix rounds "
+                        f"(retry {new_retry_count} of {MAX_REVIEW_FIX_RETRIES})."
+                    ),
+                    level="info",
+                    phase_id=phase_id or None,
+                    payload={
+                        "task_id": task_id,
+                        "retry_count": new_retry_count,
+                        "contract_id": revised_contract["id"],
+                    },
+                )
+            )
+            return {
+                "ok": True,
+                "data": {
+                    **updated,
+                    "review_fix_retries": new_retry_count,
+                    "contract_id": revised_contract["id"],
+                    "run_active": run_active,
+                },
+            }
+
         handler = self._registry.resolve(method)
         if handler is None:
             return {"ok": False, "error": f"Unknown bridge method: {method}"}

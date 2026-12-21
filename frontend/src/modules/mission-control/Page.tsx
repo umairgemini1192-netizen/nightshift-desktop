@@ -442,9 +442,60 @@ export default function MissionControlPage() {
     navigate("/runs");
   };
 
+  const handleRetryReviewFix = async (item: NeedAttentionItem) => {
+    if (!item.task_id && !item.phase_id) {
+      pushToast({
+        title: "Cannot retry review fixes",
+        description: "Task identifier is missing. Open Runs to inspect the logs.",
+        tone: "danger",
+      });
+      return;
+    }
+    setGovernanceBusy(true);
+    try {
+      const result = await bridge.call<{ run_active?: boolean }>("pipeline.retryReviewFix", {
+        taskId: item.task_id,
+        phaseId: item.phase_id,
+        projectId: item.project_id ?? snapshot.activeProjectId,
+      });
+      await refreshSnapshot();
+      const latestRunState = useAppStore.getState().snapshot.runState;
+      if (latestRunState !== "running") {
+        pushToast({
+          title: "Review fixes queued",
+          description: "The phase is queued with fresh review-fix rounds.",
+          tone: "success",
+        });
+        handleStartRun(item.plan_id ?? null);
+      } else {
+        pushToast({
+          title: "Review fixes queued",
+          description: result?.run_active === false
+            ? "The phase is queued with fresh review-fix rounds."
+            : "The active run will pick up this phase.",
+          tone: "success",
+        });
+      }
+    } catch (err) {
+      pushToast({
+        title: "Could not retry review fixes",
+        description: err instanceof Error ? err.message : "Retry failed.",
+        tone: "danger",
+      });
+      await refreshSnapshot();
+    } finally {
+      setGovernanceBusy(false);
+    }
+  };
+
   const handleNeedsAttentionAction = (item: NeedAttentionItem) => {
     const kind = item.action_kind;
     const actionLower = item.action.toLowerCase();
+
+    if (kind === "retry_review_fix") {
+      void handleRetryReviewFix(item);
+      return;
+    }
 
     // "Check GitHub access, then resume": the fix is in place, so the button resumes the run
     // (Start picks up the parked phase) instead of opening Runs & History, which has no resume.
