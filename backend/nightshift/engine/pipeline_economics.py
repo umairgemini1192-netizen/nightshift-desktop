@@ -16,6 +16,83 @@ from nightshift.engine.pipeline_review import tier_for_engine
 from nightshift.events import Event, EventBus
 from nightshift.store import Store
 
+DEFAULT_REVIEW_FIX_CAP: int = 4
+AUTO_REVIEW_FIX_LIMIT: int = 10
+IMPROVING_REVIEW_FIX_BLOCK: int = 3
+MAX_REVIEW_FIX_CEILING: int = 20
+
+
+def review_fix_extra_rounds_key(task_id: str) -> str:
+    """Return the settings key storing extra review-fix rounds for a task."""
+    return f"task:{task_id}:review_fix_extra_rounds"
+
+
+def parse_non_negative_int(value: Any, default: int = 0) -> int:
+    """Safely parse a non-negative integer, returning default on missing or invalid values."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def get_review_fix_extra_rounds(store: Store, task_id: str | None) -> int:
+    """Read the per-task extra review-fix round allowance from settings."""
+    if not task_id:
+        return 0
+    return parse_non_negative_int(store.get_setting(review_fix_extra_rounds_key(task_id)), 0)
+
+
+def set_review_fix_extra_rounds(store: Store, task_id: str | None, extra: int) -> int:
+    """Persist the per-task extra review-fix round allowance in settings."""
+    clamped = max(0, int(extra))
+    if not task_id:
+        return clamped
+    store.set_setting(review_fix_extra_rounds_key(task_id), str(clamped))
+    return clamped
+
+
+def reset_review_fix_extra_rounds(store: Store, task_id: str | None) -> None:
+    """Reset the per-task extra review-fix round allowance on a fresh attempt."""
+    if not task_id:
+        return
+    store.set_setting(review_fix_extra_rounds_key(task_id), "0")
+
+
+def effective_review_fix_limit(store: Store, task_id: str | None, contract_cap: int) -> int:
+    """Compute effective review-fix round limit = contract cap + stored extra allowance."""
+    base_cap = parse_non_negative_int(contract_cap, DEFAULT_REVIEW_FIX_CAP)
+    extra = get_review_fix_extra_rounds(store, task_id)
+    effective = base_cap + extra
+    if base_cap == DEFAULT_REVIEW_FIX_CAP:
+        return min(MAX_REVIEW_FIX_CEILING, effective)
+    return effective
+
+
+def ensure_review_fix_extra_rounds_on_resume(store: Store, task_id: str | None) -> int:
+    """Grant extra rounds up to 10 when resuming a cap-4 task whose rounds are used up."""
+    if not task_id:
+        return 0
+    task = store.get_task(task_id)
+    if task is None:
+        return 0
+    contract = store.get_task_contract(str(task.get("contract_id") or "")) or {}
+    try:
+        budget = json.loads(str(contract.get("budget_json") or "{}"))
+    except Exception:
+        budget = {}
+    contract_cap = parse_non_negative_int(budget.get("max_review_fix_rounds"), DEFAULT_REVIEW_FIX_CAP)
+    if contract_cap != DEFAULT_REVIEW_FIX_CAP:
+        return get_review_fix_extra_rounds(store, task_id)
+    used = parse_non_negative_int(task.get("review_fix_rounds"), 0)
+    effective = effective_review_fix_limit(store, task_id, contract_cap)
+    if used >= effective and effective < AUTO_REVIEW_FIX_LIMIT:
+        return set_review_fix_extra_rounds(store, task_id, AUTO_REVIEW_FIX_LIMIT - contract_cap)
+    return get_review_fix_extra_rounds(store, task_id)
+
+
 # Reliability thresholds per risk class (AGENT_PIPELINE §6.2)
 RISK_RELIABILITY_THRESHOLDS: dict[str, float] = {
     "docs_format": 0.80,
@@ -646,7 +723,8 @@ class PipelineEconomics:
                 max_usd = 0.0 if free_only else float(budget.get("max_usd_est", 0.50))
                 max_attempts = int(budget.get("max_attempts", 4))
                 max_ci_fix = int(budget.get("max_ci_fix_rounds", 10))
-                max_rev_fix = int(budget.get("max_review_fix_rounds", 4))
+                max_rev_fix = parse_non_negative_int(budget.get("max_review_fix_rounds"), DEFAULT_REVIEW_FIX_CAP)
+                effective_rev_fix = effective_review_fix_limit(self.store, task_id, max_rev_fix)
                 max_wall_min = float(budget.get("max_wall_minutes", 90.0))
 
                 norm_role = (role or "coder").strip().lower()
@@ -662,11 +740,12 @@ class PipelineEconomics:
                         scope="task",
                         reason=f"Task {task_id} reached max CI-fix rounds ({task['ci_fix_rounds']}/{max_ci_fix}).",
                     )
-                if norm_role == "review_fixer" and int(task.get("review_fix_rounds") or 0) >= max_rev_fix:
+                used_rev_fix = parse_non_negative_int(task.get("review_fix_rounds"), 0)
+                if norm_role == "review_fixer" and used_rev_fix >= effective_rev_fix:
                     return BudgetCheckResult(
                         allowed=False,
                         scope="task",
-                        reason=f"Task {task_id} reached max review-fix rounds ({task['review_fix_rounds']}/{max_rev_fix}).",
+                        reason=f"Task {task_id} reached max review-fix rounds ({used_rev_fix}/{effective_rev_fix}).",
                     )
 
                 task_rows = self.store.list_pipeline_ledger(task_id=task_id, limit=1000)

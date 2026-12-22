@@ -23,6 +23,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, TypeVar
 
 from nightshift.engine.pipeline_contracts import verify_contract_integrity
+from nightshift.engine.pipeline_economics import (
+    ensure_review_fix_extra_rounds_on_resume,
+    reset_review_fix_extra_rounds,
+)
 from nightshift.engine.pipeline_evidence import validate_evidence_record_trust
 from nightshift.store import LeaseConflictError, Store
 
@@ -714,7 +718,7 @@ class TaskOrchestrator:
             target = "QUEUED"
 
         key = effective_idempotency_key or f"resume:{task_id}:{blocked_from or 'unknown'}:{target}:{block_marker}"
-        return self.transition(
+        resumed = self.transition(
             task_id,
             target,
             idempotency_key=key,
@@ -724,6 +728,8 @@ class TaskOrchestrator:
             lease_token=lease_token,
             allow_unleased=allow_unleased,
         )
+        ensure_review_fix_extra_rounds_on_resume(self.store, task_id)
+        return resumed
 
     def retry_failed_task(
         self,
@@ -763,7 +769,7 @@ class TaskOrchestrator:
             updates["review_fix_rounds"] = 0
         retry_marker = f"f{fail_tx_id}:{task.get('failure_reason') or ''}"
         key = effective_idempotency_key or f"retry:{task_id}:{retry_marker}"
-        return self.transition(
+        retried = self.transition(
             task_id,
             "QUEUED",
             idempotency_key=key,
@@ -773,6 +779,9 @@ class TaskOrchestrator:
             lease_token=lease_token,
             allow_unleased=allow_unleased,
         )
+        if reset_counters:
+            reset_review_fix_extra_rounds(self.store, task_id)
+        return retried
 
     # ------------------------------------------------------------------
     # Durable remote_operations outbox & side-effect reconciliation

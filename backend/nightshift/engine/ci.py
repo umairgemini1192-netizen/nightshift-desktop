@@ -26,7 +26,16 @@ from nightshift.incidents import SafeRecorder
 from nightshift.events import Event, EventBus, timed_activity
 from nightshift.store import LeaseConflictError
 from nightshift.engine.pipeline_contracts import canonical_contract_json, provider_for_engine
-from nightshift.engine.pipeline_economics import PipelineEconomics
+from nightshift.engine.pipeline_economics import (
+    AUTO_REVIEW_FIX_LIMIT,
+    DEFAULT_REVIEW_FIX_CAP,
+    IMPROVING_REVIEW_FIX_BLOCK,
+    MAX_REVIEW_FIX_CEILING,
+    PipelineEconomics,
+    effective_review_fix_limit,
+    parse_non_negative_int,
+    set_review_fix_extra_rounds,
+)
 from nightshift.engine.pipeline_review import (
     ValidatedReviewResult,
     build_isolated_review_prompt,
@@ -56,6 +65,63 @@ logger = logging.getLogger(__name__)
 
 
 _ROUTINE_ROUTE_REJECTIONS = ("not in allowed ladder", "is disabled by owner", "excluded for this step")
+
+
+@dataclass(frozen=True)
+class _ReviewProgressSnapshot:
+    p1_count: int
+    total_count: int
+    verdict: str
+
+
+def _verdict_rank(verdict: str) -> int:
+    v = (verdict or "").strip().upper()
+    if v == "APPROVE":
+        return 2
+    if v == "CHANGES":
+        return 1
+    return 0
+
+
+def _review_improved(prev: _ReviewProgressSnapshot, curr: _ReviewProgressSnapshot) -> bool:
+    if _verdict_rank(curr.verdict) > _verdict_rank(prev.verdict):
+        return True
+    if curr.p1_count < prev.p1_count:
+        return True
+    if curr.p1_count == prev.p1_count and curr.total_count < prev.total_count:
+        return True
+    return False
+
+
+def _resolve_contract_review_fix_cap(task_contract: dict[str, Any] | None, fallback_cap: int) -> int:
+    if task_contract is not None:
+        try:
+            budget = json.loads(str(task_contract.get("budget_json") or "{}"))
+        except Exception:
+            budget = {}
+        if isinstance(budget, dict) and "max_review_fix_rounds" in budget:
+            return parse_non_negative_int(budget.get("max_review_fix_rounds"), DEFAULT_REVIEW_FIX_CAP)
+    return parse_non_negative_int(fallback_cap, DEFAULT_REVIEW_FIX_CAP)
+
+
+def _review_fix_stop_message(used_rounds: int, stop_reason: str) -> tuple[str, str]:
+    rounds_label = "1 round" if used_rounds == 1 else f"{used_rounds} rounds"
+    if stop_reason == "not_improving":
+        detail = (
+            f"Review fixes stopped after {rounds_label} because the latest round did not reduce "
+            "the open review issues. Start a fresh attempt to continue."
+        )
+    elif stop_reason == "ceiling_reached":
+        detail = (
+            f"Review fixes stopped after {rounds_label} (the maximum for one attempt) with "
+            "review issues still open. Start a fresh attempt to continue."
+        )
+    else:
+        detail = (
+            f"Review fixes stopped after {rounds_label} with review issues still open. "
+            "Start a fresh attempt to continue."
+        )
+    return detail, "Start a fresh attempt"
 
 
 def _actionable_route_reasons(reason: str) -> str:
@@ -778,6 +844,9 @@ class CiPipelineManager:
         engine_failure_count = 0
         flaky_detected = False
         review_fix_rounds_used = 0
+        ci_fix_rounds_used = 0
+        local_extra_rounds = 0
+        prev_review_snapshot: _ReviewProgressSnapshot | None = None
         contributing_engines: list[str] = []
         all_contributing_providers: set[str] = {
             provider_for_engine(p) for p in (contributing_providers or set()) if p
@@ -788,6 +857,7 @@ class CiPipelineManager:
                 all_contributing_providers.add(init_prov)
 
         task_id_val = str(task_contract.get("task_id") or "") or None if task_contract is not None else None
+        contract_cap = _resolve_contract_review_fix_cap(task_contract, max_review_fix_rounds)
         base_risk_for_routing = str(risk_class or (task_contract or {}).get("risk_class") or "business_logic")
         allowed_runner_ids = set(self.runners.keys()) if self.runners else None
         progress = ProgressTracker(no_progress_rounds) if no_progress_rounds else None
@@ -796,9 +866,70 @@ class CiPipelineManager:
         look_feedback = ""
         self.sync_pr_body(repo, pr_number, worktree_dir)
 
-        for round_num in range(max_retries + 1):
+        def _current_review_fix_usage() -> tuple[int, int]:
+            if task_id_val:
+                task_row = self.store.get_task(task_id_val)
+                used = (
+                    parse_non_negative_int(task_row.get("review_fix_rounds"), 0)
+                    if task_row is not None
+                    else review_fix_rounds_used
+                )
+                eff = effective_review_fix_limit(self.store, task_id_val, contract_cap)
+                return used, eff
+            eff = (
+                min(MAX_REVIEW_FIX_CEILING, contract_cap + local_extra_rounds)
+                if contract_cap == DEFAULT_REVIEW_FIX_CAP
+                else contract_cap
+            )
+            return review_fix_rounds_used, eff
+
+        def _try_grant_extra_rounds(curr_snapshot: _ReviewProgressSnapshot) -> tuple[bool, int, str]:
+            nonlocal local_extra_rounds
+            used, eff = _current_review_fix_usage()
+            if used < eff:
+                return True, eff, ""
+            if contract_cap != DEFAULT_REVIEW_FIX_CAP:
+                return False, eff, "explicit_cap"
+            if eff < AUTO_REVIEW_FIX_LIMIT:
+                new_extra = AUTO_REVIEW_FIX_LIMIT - contract_cap
+                if task_id_val:
+                    set_review_fix_extra_rounds(self.store, task_id_val, new_extra)
+                else:
+                    local_extra_rounds = new_extra
+                self.events.emit(
+                    Event(
+                        kind="ci.review_fix",
+                        phase_id=phase_id,
+                        plain_text=f"Granted extra review-fix rounds up to {AUTO_REVIEW_FIX_LIMIT} for {phase_title}.",
+                    )
+                )
+                return True, AUTO_REVIEW_FIX_LIMIT, ""
+            if eff >= MAX_REVIEW_FIX_CEILING:
+                return False, eff, "ceiling_reached"
+            if prev_review_snapshot is not None and _review_improved(prev_review_snapshot, curr_snapshot):
+                new_limit = min(MAX_REVIEW_FIX_CEILING, eff + IMPROVING_REVIEW_FIX_BLOCK)
+                new_extra = new_limit - contract_cap
+                if task_id_val:
+                    set_review_fix_extra_rounds(self.store, task_id_val, new_extra)
+                else:
+                    local_extra_rounds = new_extra
+                self.events.emit(
+                    Event(
+                        kind="ci.review_fix",
+                        phase_id=phase_id,
+                        plain_text=(
+                            f"Review findings improved; granted {new_limit - eff} more review-fix rounds "
+                            f"(limit {new_limit})."
+                        ),
+                    )
+                )
+                return True, new_limit, ""
+            return False, eff, "not_improving"
+
+        max_loop_iterations = max(0, max_retries) + max(MAX_REVIEW_FIX_CEILING, contract_cap) + 2
+        for round_num in range(max_loop_iterations):
             if on_status_change:
-                on_status_change(f"WATCHING_CI ({round_num + 1}/{max_retries + 1})")
+                on_status_change(f"WATCHING_CI ({min(ci_fix_rounds_used + 1, max_retries + 1)}/{max_retries + 1})")
 
             failure: FailureClass | None = None
             while True:
@@ -1209,11 +1340,19 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
-                            if review_fix_rounds_used >= max_review_fix_rounds or round_num >= max_retries:
+                            curr_snapshot = _ReviewProgressSnapshot(
+                                p1_count=len(p1_findings),
+                                total_count=len(review_findings),
+                                verdict=validated.verdict,
+                            )
+                            allowed_more, _eff_limit, stop_reason = _try_grant_extra_rounds(curr_snapshot)
+                            if not allowed_more:
+                                used_now, _ = _current_review_fix_usage()
+                                stop_detail, stop_next = _review_fix_stop_message(used_now, stop_reason)
                                 return CiWatchResult(
                                     passed=False,
                                     rounds_used=round_num,
-                                    detail="Unresolved P1 review findings: " + "; ".join(f.message for f in p1_findings),
+                                    detail=stop_detail,
                                     last_engine=active_engine,
                                     review_findings=review_findings,
                                     checked_sha=checked_sha,
@@ -1225,8 +1364,10 @@ class CiPipelineManager:
                                     effective_risk_class=effective_risk_class,
                                     block_reason="unresolved_p1_findings",
                                     review_result=validated,
+                                    next_step=stop_next,
                                 )
 
+                            prev_review_snapshot = curr_snapshot
                             review_fix_rounds_used += 1
                             if on_status_change:
                                 on_status_change("FIXING_REVIEW_P1")
@@ -1391,10 +1532,10 @@ class CiPipelineManager:
                 )
 
             # CI failed: check if retries exhausted
-            if round_num >= max_retries:
+            if ci_fix_rounds_used >= max_retries:
                 return CiWatchResult(
                     passed=False,
-                    rounds_used=round_num,
+                    rounds_used=ci_fix_rounds_used,
                     detail=f"CI failed after {max_retries} fix attempts. Last error: {ci_msg}",
                     last_engine=active_engine,
                 )
@@ -1612,6 +1753,7 @@ class CiPipelineManager:
                     worktree_dir, branch, f"auto-fix round {round_num + 1}", before_push=before_push
                 )
             self.sync_pr_body(repo, pr_number, worktree_dir)
+            ci_fix_rounds_used += 1
 
         return CiWatchResult(
             passed=False,
