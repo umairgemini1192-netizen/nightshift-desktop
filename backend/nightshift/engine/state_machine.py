@@ -1349,10 +1349,14 @@ class EngineStateMachine:
 
     def _parked_waiting_for_reviewer(self, phase: PhaseDefinition) -> bool:
         """True when the phase is parked only because no independent reviewer is available right now."""
-        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}")
+        task = self.store.get_task(f"task-{phase.id}") or self.store.get_task_by_branch(phase.branch)
         if not task or task.get("status") != "BLOCKED":
             return False
-        return str(task.get("block_reason") or "") in REVIEWER_WAIT_BLOCK_REASONS
+        if str(task.get("block_reason") or "") not in REVIEWER_WAIT_BLOCK_REASONS:
+            return False
+        # The park reason of this run must say the same thing, so an old BLOCKED row cannot hide a new failure.
+        parked_reason = str((self.store.get_parked(phase.id) or {}).get("reason") or "").lower()
+        return "independent reviewer" in parked_reason or ("reviewer" in parked_reason and "available" in parked_reason)
 
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)

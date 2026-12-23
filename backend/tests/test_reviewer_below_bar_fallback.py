@@ -63,8 +63,15 @@ def test_reviewer_fallback_never_picks_an_author(tmp_path: Path) -> None:
         route = _router(store).route_pipeline_task(
             role="reviewer", risk_class="governance", contributing_providers=AUTHORS | {"anthropic"},
         )
-        assert route.blocked or route.chosen_id != "claude"
+        assert route.blocked, route.reason  # google, openai and anthropic all wrote it: nobody independent is left
         assert route.below_reliability_bar is False
+        assert route.chosen_id == ""
+
+        # Only google and openai wrote it: the chosen reviewer is never one of them.
+        only_two = _router(store).route_pipeline_task(
+            role="reviewer", risk_class="governance", contributing_providers=AUTHORS,
+        )
+        assert only_two.provider not in AUTHORS
 
 
 def test_a_reviewer_above_the_bar_is_not_flagged(tmp_path: Path) -> None:
@@ -97,7 +104,10 @@ def _engine(store: Store) -> EngineStateMachine:
     return EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=FakeGitGh(), runners={})
 
 
-def _park_task(store: Store, phase_id: str, branch: str, block_reason: str) -> PhaseDefinition:
+def _park_task(
+    store: Store, phase_id: str, branch: str, block_reason: str,
+    parked_reason: str = "No independent reviewer is available for this exact head",
+) -> PhaseDefinition:
     store.create_project("proj", "P", "o/r", "/tmp")
     store.create_plan("plan", "proj", "Plan")
     store.upsert_phase(phase_id, "plan", "Phase", branch)
@@ -106,15 +116,56 @@ def _park_task(store: Store, phase_id: str, branch: str, block_reason: str) -> P
         store._conn.execute(
             "UPDATE tasks SET status = 'BLOCKED', block_reason = ? WHERE id = ?", (block_reason, f"task-{phase_id}"),
         )
+    store.park_phase(phase_id, reason=parked_reason, next_step="Wait for a reviewer")
     return PhaseDefinition(id=phase_id, title="Phase", branch=branch)
 
 
-def test_reviewer_wait_parks_are_not_failures(tmp_path: Path) -> None:
+def test_every_reviewer_wait_reason_is_not_a_failure(tmp_path: Path) -> None:
+    assert REVIEWER_WAIT_BLOCK_REASONS == {"no_independent_reviewer", "codex_review_required", "no_look_reviewer"}
+    for reason in sorted(REVIEWER_WAIT_BLOCK_REASONS):
+        with _store(tmp_path / reason) as store:
+            engine = _engine(store)
+            phase = _park_task(store, "w1", "feat/w1", reason)
+            assert engine._parked_waiting_for_reviewer(phase) is True, reason
+
+
+def test_a_stale_reviewer_block_cannot_hide_a_new_failure(tmp_path: Path) -> None:
     with _store(tmp_path) as store:
         engine = _engine(store)
-        phase = _park_task(store, "w1", "feat/w1", "no_independent_reviewer")
-        assert "no_independent_reviewer" in REVIEWER_WAIT_BLOCK_REASONS
-        assert engine._parked_waiting_for_reviewer(phase) is True
+        phase = _park_task(
+            store, "s1", "feat/s1", "no_independent_reviewer", parked_reason="Diff guard failed: files outside the allowed list",
+        )
+        assert engine._parked_waiting_for_reviewer(phase) is False
+
+
+def test_the_below_bar_note_is_posted_once_per_head(tmp_path: Path) -> None:
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.scheduler import Scheduler
+
+    with _store(tmp_path) as store:
+        vcs = FakeGitGh()
+        ci = CiPipelineManager(vcs, store, Scheduler(store, QuotaLedger(store)), runners={})
+        ci.last_reviewer_below_bar = "No independent engine reached 90%; claude (60%) reviews instead."
+        ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")
+        ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")  # same head: no second comment
+        assert len(vcs.pr_comments) == 1
+        number, body = vcs.pr_comments[0]
+        assert number == 7 and "below the usual reliability bar" in body and "claude (60%)" in body
+        ci._note_reviewer_below_bar("o/r", 7, "sha2", "claude")  # a new head gets its own note
+        assert len(vcs.pr_comments) == 2
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert kinds.count("review.below_bar") == 2
+
+
+def test_no_note_when_the_reviewer_is_above_the_bar(tmp_path: Path) -> None:
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.scheduler import Scheduler
+
+    with _store(tmp_path) as store:
+        vcs = FakeGitGh()
+        ci = CiPipelineManager(vcs, store, Scheduler(store, QuotaLedger(store)), runners={})
+        ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")
+        assert not getattr(vcs, "pr_comments", [])
 
 
 def test_real_failures_still_count(tmp_path: Path) -> None:

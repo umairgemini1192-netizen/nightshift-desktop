@@ -1124,6 +1124,17 @@ class SubprocessGitGh:
                 pass
         return None
 
+    def comment_on_pr(self, repo: str, pr_number: int, body: str) -> bool:
+        """Post a plain comment on a pull request. Returns False when GitHub refuses; never raises."""
+        try:
+            rc, _, _, _ = run_subprocess_with_timeout(
+                ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", body],
+                timeout_seconds=60,
+            )
+        except Exception:
+            return False
+        return rc == 0
+
     def find_merged_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
         rc, out, _, _ = run_subprocess_with_timeout(
             ["gh", "pr", "list", "--repo", repo, "--head", branch, "--state", "merged", "--json", "number,url,mergeCommit", "--limit", "1"],
@@ -2344,6 +2355,11 @@ class FakeGitGh:
 
     def find_open_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
         return self.prs.get(branch)
+
+    def comment_on_pr(self, repo: str, pr_number: int, body: str) -> bool:
+        self.pr_comments = getattr(self, "pr_comments", [])
+        self.pr_comments.append((pr_number, body))
+        return True
 
     def find_merged_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
         return self.merged_prs.get(branch)
