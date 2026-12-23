@@ -109,6 +109,12 @@ TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "invalid_review_output",
     "base_branch_moved",
 })
+def is_transient_preflight_message(message: str) -> bool:
+    """True for a pre-flight failure caused by the network or by git/gh reaching GitHub, not by the phase."""
+    lowered = (message or "").lower()
+    return "network" in lowered or "git" in lowered
+
+
 # Parks that only mean "no independent reviewer is free right now". They are not failures, so they never
 # count toward the circuit breaker and never stop other independent phases from running.
 REVIEWER_WAIT_BLOCK_REASONS: frozenset[str] = frozenset({
@@ -828,7 +834,7 @@ class EngineStateMachine:
                 pf_ok, pf_msg = self.pre_flight_checks(project)
                 if not pf_ok:
                     # Network or git/gh auth loss backoff: pause without burning attempts (BLUEPRINT 5d, 5f)
-                    if "network" in pf_msg.lower() or "git" in pf_msg.lower():
+                    if is_transient_preflight_message(pf_msg):
                         logger.warning("Transient pre-flight issue, pausing %.1fs without burning attempts: %s", self._network_backoff_seconds, pf_msg)
                         self.events.emit(Event(
                             kind="preflight.backoff",
@@ -845,7 +851,10 @@ class EngineStateMachine:
                     if not pf_ok:
                         self._park_phase(project.id, phase, reason=f"Pre-flight failed: {pf_msg}", next_step="Fix pre-flight issue")
                         parked_ids.add(phase.id)
-                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                        # A dropped connection is not a failing phase: no AI ran and none was wasted, so it never
+                        # counts toward the circuit breaker. The parked phase is retried later in the run (M1).
+                        if not is_transient_preflight_message(pf_msg):
+                            self.scheduler.circuit_breaker.record_phase_result(parked=True)
                         summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": pf_msg})
                         continue
 
