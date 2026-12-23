@@ -82,6 +82,7 @@ def create_app_components(
         store=store,
         event_bus=events,
         quota_ledger=QuotaLedger(store),
+        data_dir=resolved_db.parent if str(resolved_db) != ":memory:" else data_dir,
     )
     bridge = BridgeAPI(store=store, events=events, registry=registry, engine=resolved_engine)
     return store, events, registry, bridge, resolved_engine

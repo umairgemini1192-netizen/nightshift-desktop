@@ -787,6 +787,7 @@ class CiPipelineManager:
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
         on_ci_observation: Callable[[list[CiObservation]], None] | None = None,
         before_push: Callable[[], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> CiWatchResult:
         """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
 
@@ -928,6 +929,14 @@ class CiPipelineManager:
 
         max_loop_iterations = max(0, max_retries) + max(MAX_REVIEW_FIX_CEILING, contract_cap) + 2
         for round_num in range(max_loop_iterations):
+            if should_stop is not None and should_stop():
+                return CiWatchResult(
+                    passed=False,
+                    rounds_used=round_num,
+                    detail="stopped by STOP.flag",
+                    last_engine=active_engine,
+                    next_step="Remove STOP.flag and resume",
+                )
             if on_status_change:
                 on_status_change(f"WATCHING_CI ({min(ci_fix_rounds_used + 1, max_retries + 1)}/{max_retries + 1})")
 
@@ -949,6 +958,15 @@ class CiPipelineManager:
                 await asyncio.sleep(0)
                 if moved_to:
                     return CiWatchResult(passed=False, detail="PR head changed while CI was running.", last_engine=active_engine)
+                if should_stop is not None and should_stop():
+                    return CiWatchResult(
+                        passed=False,
+                        rounds_used=round_num,
+                        detail="stopped by STOP.flag",
+                        last_engine=active_engine,
+                        checked_sha=checked_sha,
+                        next_step="Remove STOP.flag and resume",
+                    )
                 if wake_clock.jumped() and self.scheduler.login_checker is not None:
                     self.scheduler.login_checker.check_all(repo=repo, force=True)
 
