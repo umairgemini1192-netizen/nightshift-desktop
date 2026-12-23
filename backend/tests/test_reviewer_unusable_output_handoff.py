@@ -67,5 +67,33 @@ async def test_junk_from_every_independent_engine_still_parks_with_the_raw_text_
         assert res.passed is False and res.block_reason == "invalid_review_output"
         assert len(codex_bad.calls) == 2 and len(claude_bad.calls) == 1, "nobody is asked again after failing"
         excerpts = " ".join(str(i.get("untrusted_excerpt") or "") for i in IncidentLog(store).list_incidents())
-        assert "not json" in excerpts, excerpts  # the first reviewer's junk
+        assert "still not json" in excerpts or "not json" in excerpts, excerpts  # the first reviewer's junk
         assert "Sorry, here is some prose" in excerpts, excerpts  # and the last reviewer's
+
+
+def test_the_kept_text_hides_secrets_and_keeps_stderr() -> None:
+    from nightshift.engine.ci import review_output_excerpt
+
+    leaked = (
+        "token ghp_abcdefghijklmnop1234 mail me at umair@example.com "
+        "see C:\\Users\\Someone\\secret.txt and sk-abcdefghijklmnopqrstuv"
+    )
+    text = review_output_excerpt(RunnerResult(rc=0, stdout="   ", stderr=leaked))
+    for secret in ("ghp_abcdefghijklmnop1234", "umair@example.com", "Someone", "sk-abcdefghijklmnopqrstuv"):
+        assert secret not in text, text
+    assert "[hidden]" in text
+    both = review_output_excerpt(RunnerResult(rc=0, stdout="partial reply", stderr="usage limit reached"))
+    assert "partial reply" in both and "usage limit reached" in both
+
+
+@pytest.mark.asyncio
+async def test_an_engine_that_already_failed_is_never_asked_again(tmp_path: Path) -> None:
+    codex_bad = FakeRunner(
+        name="codex",
+        responses=[RunnerResult(rc=0, stdout="junk one", stderr=""), RunnerResult(rc=0, stdout="junk two", stderr="")],
+    )
+    claude_bad = FakeRunner(name="claude", responses=[RunnerResult(rc=0, stdout="junk three", stderr="")])
+    store, res = await _review(tmp_path, {"codex": codex_bad, "claude": claude_bad}, "feat/once", 303)
+    with store:
+        assert res.passed is False
+        assert len(codex_bad.calls) == 2 and len(claude_bad.calls) == 1

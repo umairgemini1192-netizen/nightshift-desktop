@@ -10,7 +10,7 @@ import pytest
 
 from nightshift.engine.logins import LoginHealthChecker
 from nightshift.engine.planner import PhaseDefinition
-from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig, is_transient_preflight_message
+from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
 from nightshift.engine.vcs import FakeGitGh
 from nightshift.events import EventBus
 from nightshift.quota.ledger import QuotaLedger
@@ -41,18 +41,37 @@ def _engine(store: Store) -> EngineStateMachine:
     return engine
 
 
-def test_which_messages_are_transient() -> None:
-    assert is_transient_preflight_message("Git pre-flight failed: Unknown (network)")
-    assert is_transient_preflight_message("network unreachable")
-    assert not is_transient_preflight_message("Low disk space: 1.0 GB free (< 5 GB required)")
-    assert not is_transient_preflight_message("")
+def _git_state(engine: EngineStateMachine, state: str, detail: str) -> tuple[bool, str]:
+    class _Stat:
+        pass
+
+    stat = _Stat()
+    stat.state, stat.detail = state, detail  # type: ignore[attr-defined]
+    engine.logins.check_tool = lambda tool, **kw: stat  # type: ignore[method-assign]
+    return engine.pre_flight_checks(ProjectConfig(id="p", name="P", repo="o/r", local_path=Path("."), output_dir=Path(".")))
 
 
-async def _run_three(tmp_path: Path, message: str) -> EngineStateMachine:
+def test_only_a_lost_connection_counts_as_network_down(tmp_path: Path) -> None:
+    store = Store(tmp_path / "x.db")
+    store.migrate()
+    engine = _engine(store)
+    ok, msg = _git_state(engine, "Unknown (network)", "could not reach github.com")
+    assert ok is False and engine._preflight_network_down is True
+    # a login failure, even with "git" or "network" in its words, is not a dropped connection
+    ok, msg = _git_state(engine, "Logged out", "git: 401 bad credentials, network proxy asked for a password")
+    assert ok is False and engine._preflight_network_down is False
+    store.close()
+
+
+async def _run_three(tmp_path: Path, message: str, network_down: bool) -> EngineStateMachine:
     store = Store(tmp_path / "pf.db")
     store.migrate()
     engine = _engine(store)
-    engine.pre_flight_checks = lambda project: (False, message)  # type: ignore[method-assign]
+    def failing(project):  # noqa: ANN001
+        engine._preflight_network_down = network_down
+        return False, message
+
+    engine.pre_flight_checks = failing  # type: ignore[method-assign]
     project = ProjectConfig(id="p-pf", name="P", repo="o/r", local_path=tmp_path, output_dir=tmp_path / "out")
     phases = [PhaseDefinition(id=f"pf{i}", title=f"Phase {i}", branch=f"feat/pf{i}") for i in range(3)]
     with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
@@ -62,7 +81,7 @@ async def _run_three(tmp_path: Path, message: str) -> EngineStateMachine:
 
 @pytest.mark.asyncio
 async def test_network_drops_do_not_trip_the_breaker(tmp_path: Path) -> None:
-    engine = await _run_three(tmp_path, "Git pre-flight failed: Unknown (network)")
+    engine = await _run_three(tmp_path, "Git pre-flight failed: Unknown (network)", True)
     assert engine.scheduler.circuit_breaker.is_tripped is False
     assert engine.scheduler.circuit_breaker.consecutive_parked_count == 0
     for i in range(3):  # every phase was still parked, nothing was lost
@@ -72,6 +91,13 @@ async def test_network_drops_do_not_trip_the_breaker(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_other_preflight_failures_still_trip_the_breaker(tmp_path: Path) -> None:
-    engine = await _run_three(tmp_path, "Low disk space: 1.0 GB free (< 5 GB required)")
+    engine = await _run_three(tmp_path, "Low disk space: 1.0 GB free (< 5 GB required)", False)
+    assert engine.scheduler.circuit_breaker.is_tripped is True
+    engine.store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_git_login_failure_still_trips_the_breaker(tmp_path: Path) -> None:
+    engine = await _run_three(tmp_path, "Git pre-flight failed: git 401 bad credentials", False)
     assert engine.scheduler.circuit_breaker.is_tripped is True
     engine.store.close()

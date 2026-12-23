@@ -109,12 +109,6 @@ TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "invalid_review_output",
     "base_branch_moved",
 })
-def is_transient_preflight_message(message: str) -> bool:
-    """True for a pre-flight failure caused by the network or by git/gh reaching GitHub, not by the phase."""
-    lowered = (message or "").lower()
-    return "network" in lowered or "git" in lowered
-
-
 # Parks that only mean "no independent reviewer is free right now". They are not failures, so they never
 # count toward the circuit breaker and never stop other independent phases from running.
 REVIEWER_WAIT_BLOCK_REASONS: frozenset[str] = frozenset({
@@ -479,6 +473,8 @@ class EngineStateMachine:
         self._refresh_from_main: set[str] = set()
         # Phases whose latest park this run was only "no independent reviewer is available" (never a failure).
         self._reviewer_wait_parks: set[str] = set()
+        # Set by the last pre-flight check: True only when git could not reach GitHub (the connection dropped).
+        self._preflight_network_down = False
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -585,8 +581,10 @@ class EngineStateMachine:
             pass
 
         # 2. Network and VCS health
+        self._preflight_network_down = False
         git_stat = self.logins.check_tool("git", repo=project.repo, force=True)
         if git_stat.state in ("Logged out", "Unknown (network)"):
+            self._preflight_network_down = git_stat.state == "Unknown (network)"
             return False, f"Git pre-flight failed: {git_stat.detail}"
 
         gh_stat = self.logins.check_tool("gh", repo=project.repo, force=True)
@@ -834,7 +832,7 @@ class EngineStateMachine:
                 pf_ok, pf_msg = self.pre_flight_checks(project)
                 if not pf_ok:
                     # Network or git/gh auth loss backoff: pause without burning attempts (BLUEPRINT 5d, 5f)
-                    if is_transient_preflight_message(pf_msg):
+                    if "network" in pf_msg.lower() or "git" in pf_msg.lower():
                         logger.warning("Transient pre-flight issue, pausing %.1fs without burning attempts: %s", self._network_backoff_seconds, pf_msg)
                         self.events.emit(Event(
                             kind="preflight.backoff",
@@ -853,7 +851,9 @@ class EngineStateMachine:
                         parked_ids.add(phase.id)
                         # A dropped connection is not a failing phase: no AI ran and none was wasted, so it never
                         # counts toward the circuit breaker. The parked phase is retried later in the run (M1).
-                        if not is_transient_preflight_message(pf_msg):
+                        # Only a real connectivity loss qualifies (git reported "Unknown (network)"); a git or gh
+                        # login failure, low disk and every other pre-flight failure still count.
+                        if not self._preflight_network_down:
                             self.scheduler.circuit_breaker.record_phase_result(parked=True)
                         summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": pf_msg})
                         continue

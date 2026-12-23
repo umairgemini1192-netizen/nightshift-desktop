@@ -63,6 +63,23 @@ from nightshift.store import Store
 
 logger = logging.getLogger(__name__)
 
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-|xox[abp]-|AKIA)[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?i)\b(?:bearer|token|password|secret|api[_-]?key)\b\s*[:=]?\s*\S+"),
+    re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
+    re.compile(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\\s]+"),
+)
+
+
+def review_output_excerpt(result: Any, limit: int = 2000) -> str:
+    """What a reviewer said, kept for diagnosis: stdout and stderr, with secret-like text masked."""
+    parts = [str(getattr(result, "stdout", "") or "").strip(), str(getattr(result, "stderr", "") or "").strip()]
+    text = " | ".join(p for p in parts if p)[:limit]
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[hidden]", text)
+    return text
+
+
 # How many other independent reviewers a review may be handed to when one gives no usable output.
 MAX_REVIEWER_HANDOFFS = 3
 
@@ -1269,6 +1286,7 @@ class CiPipelineManager:
                         # Stop audit M3: a reviewer whose output stays invalid after its retry hands the
                         # review to another independent AI (up to MAX_REVIEWER_HANDOFFS, never one that already failed)
                         tried_review_providers = {rev_provider}
+                        tried_review_engines = {rev_engine_name}
                         for _handoff in range(MAX_REVIEWER_HANDOFFS):
                             if not (rev_res.rc != 0 or rev_res.timed_out or not validated.valid):
                                 break
@@ -1278,8 +1296,9 @@ class CiPipelineManager:
                                 risk_class=effective_risk_class,
                                 task_id=task_id_val,
                             )
-                            if alt_runner is not None and alt_name and alt_name != rev_engine_name:
+                            if alt_runner is not None and alt_name and alt_name not in tried_review_engines:
                                 tried_review_providers.add(provider_for_engine(alt_name))
+                                tried_review_engines.add(alt_name)
                                 logger.info("%s gave an invalid review; %s reviews instead", rev_engine_name, alt_name)
                                 if on_status_change:
                                     on_status_change(f"REVIEWING ({alt_name})")
@@ -1289,7 +1308,7 @@ class CiPipelineManager:
                                 rev_t2 = active_time()
                                 handoff_attempt = SafeRecorder(self.store).begin(
                                     "M3_reviewer_handoff", f"hand the review to {alt_name}", category="invalid_output",
-                                    value="invalid_review_output", excerpt=(rev_res.stdout or rev_res.stderr or "")[:2000],
+                                    value="invalid_review_output", excerpt=review_output_excerpt(rev_res),
                                     phase_id=phase_id, task_id=task_id_val,
                                 )
                                 try:
@@ -1361,7 +1380,7 @@ class CiPipelineManager:
                             final_attempt = SafeRecorder(self.store).begin(
                                 "review_output_unusable", f"park: {rev_engine_name} gave no usable review",
                                 category="invalid_output", value=f"final:{rev_engine_name}",
-                                excerpt=(rev_res.stdout or rev_res.stderr or "")[:2000],
+                                excerpt=review_output_excerpt(rev_res),
                                 phase_id=phase_id, task_id=task_id_val,
                             )
                             SafeRecorder(self.store).finish(final_attempt, "FAILED", evidence=err_detail[:500])
