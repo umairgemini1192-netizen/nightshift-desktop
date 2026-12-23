@@ -415,8 +415,8 @@ def generate_deck_data(
         "token_savings_tonight": token_savings_tonight,
         "handoff_count": handoff_count,
         "time_errors": time_errors_text(latest_project_summary(store, project_id)),
-        "phase_run_log": phase_run_records(store, project_id=project_id),
-        "weekly_halt_report": weekly_halt_report(store, project_id=project_id),
+        "phase_run_log": (phase_log := phase_run_records(store, project_id=project_id)),
+        "weekly_halt_report": weekly_halt_report(store, project_id=project_id, phase_records=phase_log),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 

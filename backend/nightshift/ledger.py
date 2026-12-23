@@ -45,25 +45,17 @@ _STAGE_KINDS = {'CODE': 'coding', 'CODING': 'coding', 'REVIEW': 'review',
 _WAITING = {'ci_wait', 'owner_wait', 'quota_wait', 'internet_down', 'sleep_pause'}
 
 
-def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
-    """Return a non-overlapping partition for a completed run identified by start event ID.
-
-    A missing start or end produces no result. Ties use event insertion order;
-    overlapping attempts are resolved deterministically by latest start then ID.
-    """
-    rows = [dict(r) for r in store.connection.execute(
-        'SELECT * FROM events WHERE id >= ? ORDER BY id', (run_start_id,))]
-    if not rows or rows[0]['id'] != run_start_id or rows[0]['kind'] != 'run.started':
+def _derive_timeline_from_events(store: Store, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Derive a non-overlapping timeline partition from a pre-sliced completed run's events."""
+    if not events or events[0]['kind'] != 'run.started':
         return []
-    end_index = next((i for i, row in enumerate(rows[1:], 1)
-                      if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')), None)
-    if end_index is None or rows[end_index]['kind'] == 'run.started':
+    if events[-1]['kind'] not in ('run.finished', 'run.stopped', 'run.paused'):
         return []
-    events = rows[:end_index + 1]
-    start, end = _time(events[0]['ts']), _time(events[-1]['ts'])
+    event_times = [_time(e['ts']) for e in events]
+    start, end = event_times[0], event_times[-1]
     if end <= start:
         return []
-    if any(_time(a['ts']) > _time(b['ts']) for a, b in zip(events, events[1:])):
+    if any(a > b for a, b in zip(event_times, event_times[1:])):
         raise ValueError('run events are not in timestamp order')
     phase_ids = {e['phase_id'] for e in events if e['phase_id']}
     tasks = [t for phase in phase_ids for t in store.list_tasks_for_phase(phase)]
@@ -80,36 +72,44 @@ def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
     # Pair markers by activity and phase. An unmatched start remains unknown until
     # the run ends; a partial observation is not evidence of its duration.
     timing_kinds = _WAITING | {'ci_run', 'ci_rerun', 'merge', 'release'}
-    pending: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+    pending: dict[tuple[str, str | None], list[tuple[datetime, dict[str, Any]]]] = {}
     timed = []
-    for event in events:
+    for event, ev_ts in zip(events, event_times):
         parts = event['kind'].split('.')
         if len(parts) != 3 or parts[0] != 'timing' or parts[1] not in timing_kinds:
             continue
         key = (parts[1], event['phase_id'])
         if parts[2] == 'start':
-            pending.setdefault(key, []).append(event)
+            pending.setdefault(key, []).append((ev_ts, event))
         elif parts[2] == 'end' and pending.get(key):
-            begin = pending[key].pop()
-            timed.append((_time(begin['ts']), _time(event['ts']), parts[1], begin))
+            begin_ts, begin = pending[key].pop()
+            timed.append((begin_ts, ev_ts, parts[1], begin))
     for (activity, _), starts in pending.items():
-        for begin in starts:
-            timed.append((_time(begin['ts']), end, 'unattributed', begin))
+        for begin_ts, begin in starts:
+            timed.append((begin_ts, end, 'unattributed', begin))
     boundaries = {start, end}
-    boundaries.update(_time(e['ts']) for e in events)
+    boundaries.update(event_times)
     for a_start, a_end, _, _ in attempts:
         boundaries.update((max(start, a_start), min(end, a_end)))
     points = sorted(boundaries)
     result: list[dict[str, Any]] = []
+    ev_idx = 0
+    num_events = len(events)
+    state = None
+    state_ts: datetime | None = None
+    last_timing_ts: datetime | None = None
     for left, right in zip(points, points[1:]):
         if right <= left:
             continue
-        state = None
-        for event in events:
-            if _time(event['ts']) > left:
-                break
-            if event['kind'] in _EVENT_STATES:
-                state = event
+        while ev_idx < num_events and event_times[ev_idx] <= left:
+            ev = events[ev_idx]
+            ev_ts = event_times[ev_idx]
+            if ev['kind'] in _EVENT_STATES:
+                state = ev
+                state_ts = ev_ts
+            if ev['kind'].startswith('timing.'):
+                last_timing_ts = ev_ts
+            ev_idx += 1
         kind = _EVENT_STATES[state['kind']] if state else 'unattributed'
         phase = state['phase_id'] if state else None
         task_id = stage = engine = attempt_id = None
@@ -117,8 +117,7 @@ def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
         if markers:
             _, _, kind, marker = max(markers, key=lambda t: (t[0], t[3]['id']))
             phase = marker['phase_id']
-        elif state and any(e['kind'].startswith('timing.') and _time(e['ts']) <= left
-                           and _time(e['ts']) >= _time(state['ts']) for e in events):
+        elif state and state_ts is not None and last_timing_ts is not None and last_timing_ts >= state_ts:
             kind, phase = 'unattributed', None
         active = [a for a in attempts if a[0] <= left and a[1] >= right]
         if active:
@@ -133,6 +132,25 @@ def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
         else:
             result.append(item)
     return result
+
+
+def derive_timeline(store: Store, run_start_id: int) -> list[dict[str, Any]]:
+    """Return a non-overlapping partition for a completed run identified by start event ID.
+
+    A missing start or end produces no result. Ties use event insertion order;
+    overlapping attempts are resolved deterministically by latest start then ID.
+    """
+    end_row = store.connection.execute(
+        "SELECT id, kind FROM events WHERE id > ? AND kind IN ('run.finished', 'run.stopped', 'run.paused', 'run.started') ORDER BY id LIMIT 1",
+        (run_start_id,),
+    ).fetchone()
+    if end_row is None or end_row['kind'] == 'run.started':
+        return []
+    events = [dict(r) for r in store.connection.execute(
+        'SELECT * FROM events WHERE id >= ? AND id <= ? ORDER BY id', (run_start_id, end_row['id']))]
+    if not events or events[0]['id'] != run_start_id or events[0]['kind'] != 'run.started':
+        return []
+    return _derive_timeline_from_events(store, events)
 
 
 _ERROR_ALIASES = {
@@ -221,16 +239,17 @@ def classify_errors(records: list[dict[str, Any]]) -> dict[str, list[dict[str, A
 
 def derive_errors(store: Store, run_start_id: int) -> dict[str, list[dict[str, Any]]]:
     """Collect persisted errors within a completed run, retaining unknowns."""
-    rows = [dict(r) for r in store.connection.execute(
-        'SELECT * FROM events WHERE id >= ? ORDER BY id', (run_start_id,))]
     empty = {'classified': [], 'unclassified': []}
-    if not rows or rows[0]['id'] != run_start_id or rows[0]['kind'] != 'run.started':
+    end_row = store.connection.execute(
+        "SELECT id, kind FROM events WHERE id > ? AND kind IN ('run.finished', 'run.stopped', 'run.paused', 'run.started') ORDER BY id LIMIT 1",
+        (run_start_id,),
+    ).fetchone()
+    if end_row is None or end_row['kind'] == 'run.started':
         return empty
-    end_index = next ( (i for i, row in enumerate(rows[1:], 1)
-                       if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')), None)
-    if end_index is None or rows[end_index]['kind'] == 'run.started':
+    events = [dict(r) for r in store.connection.execute(
+        'SELECT * FROM events WHERE id >= ? AND id <= ? ORDER BY id', (run_start_id, end_row['id']))]
+    if not events or events[0]['id'] != run_start_id or events[0]['kind'] != 'run.started':
         return empty
-    events = rows[:end_index + 1]
     start, end = _time(events[0]['ts']), _time(events[-1]['ts'])
     records: list[dict[str, Any]] = []
     for event in events:
@@ -701,6 +720,39 @@ def _phase_record_from_store(
     }
 
 
+def _partition_completed_runs(
+    store: Store,
+    project_id: str | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Load events once and partition them into completed runs matching ``project_id``."""
+    project = store.get_project(project_id) if project_id else None
+    if project_id and not project:
+        return []
+    markers = (
+        {
+            f"Started run for {project['name']} (project {project_id}).",
+            f"Started run for {project['name']}.",
+        }
+        if project
+        else None
+    )
+    runs: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] | None = None
+    for row in store.connection.execute('SELECT * FROM events ORDER BY id'):
+        ev = dict(row)
+        kind = ev['kind']
+        if kind == 'run.started':
+            current = [ev] if (markers is None or ev['plain_text'] in markers) else None
+        elif kind in ('run.finished', 'run.stopped', 'run.paused'):
+            if current is not None:
+                current.append(ev)
+                runs.append(current)
+                current = None
+        elif current is not None:
+            current.append(ev)
+    return runs
+
+
 def phase_run_records(
     store: Store,
     *,
@@ -709,6 +761,7 @@ def phase_run_records(
     project_id: str | None = None,
     phase_id: str | None = None,
     night_date: str | None = None,
+    statuses: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build one complete run-log record per phase from existing ledger and incident data."""
     plan_project_map = {
@@ -720,29 +773,46 @@ def phase_run_records(
     run_errors_by_phase: dict[str, list[dict[str, Any]]] = {}
 
     if run_start_id is not None:
-        rows = [dict(r) for r in store.connection.execute(
-            'SELECT * FROM events WHERE id >= ? ORDER BY id', (run_start_id,)
-        )]
-        if not rows or rows[0]['id'] != run_start_id or rows[0]['kind'] != 'run.started':
+        end_row = store.connection.execute(
+            "SELECT id, kind FROM events WHERE id > ? AND kind IN ('run.finished', 'run.stopped', 'run.paused', 'run.started') ORDER BY id LIMIT 1",
+            (run_start_id,),
+        ).fetchone()
+        if end_row is not None and end_row['kind'] != 'run.started':
+            run_events = [dict(r) for r in store.connection.execute(
+                'SELECT * FROM events WHERE id >= ? AND id <= ? ORDER BY id',
+                (run_start_id, end_row['id']),
+            )]
+        else:
+            run_events = [dict(r) for r in store.connection.execute(
+                'SELECT * FROM events WHERE id >= ? ORDER BY id', (run_start_id,)
+            )]
+            end_index = next(
+                (i for i, row in enumerate(run_events[1:], 1)
+                 if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')),
+                None,
+            )
+            if end_index is not None:
+                run_events = run_events[:end_index + 1]
+        if not run_events or run_events[0]['id'] != run_start_id or run_events[0]['kind'] != 'run.started':
             return []
-        end_index = next(
-            (i for i, row in enumerate(rows[1:], 1)
-             if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')),
-            None,
-        )
-        run_events = rows[:end_index + 1] if end_index is not None else rows
-        for item in derive_timeline(store, run_start_id):
-            pid = item.get('phase')
-            if pid:
-                timeline_seconds_by_phase[pid] = (
-                    timeline_seconds_by_phase.get(pid, 0.0)
-                    + _elapsed_seconds(item.get('start'), item.get('end'))
-                )
-        errs = derive_errors(store, run_start_id)
-        for err in errs['classified'] + errs['unclassified']:
-            pid = _error_phase(store, err)
-            if pid:
-                run_errors_by_phase.setdefault(pid, []).append(err)
+        try:
+            for item in _derive_timeline_from_events(store, run_events):
+                pid = item.get('phase')
+                if pid:
+                    timeline_seconds_by_phase[pid] = (
+                        timeline_seconds_by_phase.get(pid, 0.0)
+                        + _elapsed_seconds(item.get('start'), item.get('end'))
+                    )
+        except ValueError:
+            pass
+        try:
+            errs = derive_errors(store, run_start_id)
+            for err in errs['classified'] + errs['unclassified']:
+                pid = _error_phase(store, err)
+                if pid:
+                    run_errors_by_phase.setdefault(pid, []).append(err)
+        except ValueError:
+            pass
         seen_ids: list[str] = []
         for ev in run_events:
             pid = ev.get('phase_id')
@@ -753,41 +823,37 @@ def phase_run_records(
             phases = [ph for ph in phases if str(ph['id']) == phase_id]
     elif night_date is not None:
         matching_runs = [
-            rid for rid in run_ids(store, project_id)
-            if (ev := store.connection.execute('SELECT ts FROM events WHERE id = ?', (rid,)).fetchone())
-            and str(ev['ts'])[:10] == night_date
+            run_events
+            for run_events in _partition_completed_runs(store, project_id)
+            if str(run_events[0].get('ts') or '')[:10] == night_date
         ]
         if not matching_runs:
             return []
         seen_ids = []
-        for rid in matching_runs:
-            rows = [dict(r) for r in store.connection.execute(
-                'SELECT * FROM events WHERE id >= ? ORDER BY id', (rid,)
-            )]
-            if not rows or rows[0]['kind'] != 'run.started':
-                continue
-            end_index = next(
-                (i for i, row in enumerate(rows[1:], 1)
-                 if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')),
-                None,
-            )
-            run_events = rows[:end_index + 1] if end_index is not None else rows
+        for run_events in matching_runs:
+            rid = int(run_events[0]['id'])
             for ev in run_events:
                 pid = ev.get('phase_id')
                 if pid and pid not in seen_ids:
                     seen_ids.append(pid)
-            for item in derive_timeline(store, rid):
-                pid = item.get('phase')
-                if pid:
-                    timeline_seconds_by_phase[pid] = (
-                        timeline_seconds_by_phase.get(pid, 0.0)
-                        + _elapsed_seconds(item.get('start'), item.get('end'))
-                    )
-            errs = derive_errors(store, rid)
-            for err in errs['classified'] + errs['unclassified']:
-                pid = _error_phase(store, err)
-                if pid:
-                    run_errors_by_phase.setdefault(pid, []).append(err)
+            try:
+                for item in _derive_timeline_from_events(store, run_events):
+                    pid = item.get('phase')
+                    if pid:
+                        timeline_seconds_by_phase[pid] = (
+                            timeline_seconds_by_phase.get(pid, 0.0)
+                            + _elapsed_seconds(item.get('start'), item.get('end'))
+                        )
+            except ValueError:
+                pass
+            try:
+                errs = derive_errors(store, rid)
+                for err in errs['classified'] + errs['unclassified']:
+                    pid = _error_phase(store, err)
+                    if pid:
+                        run_errors_by_phase.setdefault(pid, []).append(err)
+            except ValueError:
+                pass
         phases = [ph for pid in seen_ids if (ph := store.get_phase(pid)) is not None]
         if phase_id is not None:
             phases = [ph for ph in phases if str(ph['id']) == phase_id]
@@ -796,35 +862,43 @@ def phase_run_records(
             ph = store.get_phase(phase_id)
             phases = [ph] if ph is not None else []
             target_proj = project_id or (plan_project_map.get(str(ph['plan_id'])) if ph is not None else None)
-            for rid in run_ids(store, target_proj):
-                for item in derive_timeline(store, rid):
-                    pid = item.get('phase')
-                    if pid == phase_id:
-                        timeline_seconds_by_phase[pid] = (
-                            timeline_seconds_by_phase.get(pid, 0.0)
-                            + _elapsed_seconds(item.get('start'), item.get('end'))
-                        )
+        elif plan_id is not None:
+            phases = store.list_phases(plan_id)
+            target_proj = project_id or plan_project_map.get(str(plan_id))
+        elif project_id is not None:
+            phases = [
+                ph
+                for p in store.list_plans(project_id=project_id)
+                for ph in store.list_phases(p['id'])
+            ]
+            target_proj = project_id
         else:
-            if plan_id is not None:
-                phases = store.list_phases(plan_id)
-            elif project_id is not None:
-                phases = [
-                    ph
-                    for p in store.list_plans(project_id=project_id)
-                    for ph in store.list_phases(p['id'])
-                ]
-            else:
-                phases = [dict(r) for r in store.connection.execute(
-                    'SELECT * FROM phases ORDER BY position, id'
-                )]
-            for rid in run_ids(store, project_id):
-                for item in derive_timeline(store, rid):
-                    pid = item.get('phase')
-                    if pid:
-                        timeline_seconds_by_phase[pid] = (
-                            timeline_seconds_by_phase.get(pid, 0.0)
-                            + _elapsed_seconds(item.get('start'), item.get('end'))
-                        )
+            phases = [dict(r) for r in store.connection.execute(
+                'SELECT * FROM phases ORDER BY position, id'
+            )]
+            target_proj = None
+
+        if statuses is not None:
+            phases = [ph for ph in phases if str(ph.get('status') or '').strip().lower() in statuses]
+
+        target_phase_ids = {str(ph['id']) for ph in phases}
+        if target_phase_ids:
+            for run_events in _partition_completed_runs(store, target_proj):
+                if not any(ev.get('phase_id') in target_phase_ids for ev in run_events):
+                    continue
+                try:
+                    for item in _derive_timeline_from_events(store, run_events):
+                        pid = item.get('phase')
+                        if pid in target_phase_ids:
+                            timeline_seconds_by_phase[pid] = (
+                                timeline_seconds_by_phase.get(pid, 0.0)
+                                + _elapsed_seconds(item.get('start'), item.get('end'))
+                            )
+                except ValueError:
+                    pass
+
+    if statuses is not None:
+        phases = [ph for ph in phases if str(ph.get('status') or '').strip().lower() in statuses]
 
     seen_phase_ids: set[str] = set()
     records: list[dict[str, Any]] = []
@@ -851,6 +925,7 @@ def weekly_halt_report(
     project_id: str | None = None,
     days: int = 7,
     now: datetime | None = None,
+    phase_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return the weekly top-3 halt-cause report with one plain-English proposed fix each.
 
@@ -915,6 +990,27 @@ def weekly_halt_report(
         _add_halt(str(row['phase_id'] or ''), category, ts_dt)
 
     # 2. Explicit phase halt events (phase.parked / phase.blocked / phase.failed) inside the window.
+    phase_task_reasons: dict[str, list[str]] = {}
+    for row in store.connection.execute(
+        """
+        SELECT t.phase_id, t.block_reason, t.failure_reason
+        FROM tasks t
+        JOIN plans pl ON t.plan_id = pl.id
+        WHERE (? IS NULL OR pl.project_id = ?)
+          AND ((t.block_reason IS NOT NULL AND t.block_reason <> '')
+               OR (t.failure_reason IS NOT NULL AND t.failure_reason <> ''))
+        ORDER BY t.updated_at DESC, t.id DESC
+        """,
+        (project_id, project_id),
+    ):
+        pid_key = str(row['phase_id'] or '')
+        if not pid_key:
+            continue
+        for field in ('failure_reason', 'block_reason'):
+            val = str(row[field] or '').strip()
+            if val:
+                phase_task_reasons.setdefault(pid_key, []).append(val)
+
     for row in store.connection.execute(
         """
         SELECT kind, phase_id, plain_text, ts
@@ -944,10 +1040,26 @@ def weekly_halt_report(
         elif reason_text.startswith('Parked ') and ':' in reason_text:
             reason_text = reason_text.split(':', 1)[1].strip()
         category = _classify_halt_reason(reason_text)
+        if category == 'unclassified':
+            if pid and any(
+                prev_pid == pid and abs((ts_dt - prev_dt).total_seconds()) <= 60.0
+                for prev_pid, _prev_cat, prev_dt in recorded_halts
+            ):
+                continue
+            for fallback_reason in phase_task_reasons.get(pid, ()):
+                fallback_cat = _classify_halt_reason(fallback_reason)
+                if fallback_cat != 'unclassified':
+                    category = fallback_cat
+                    break
         _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
 
     # 3. Currently parked, blocked, or failed phases inside the window (if not already counted above).
-    for rec in phase_run_records(store, project_id=project_id):
+    records = (
+        phase_records
+        if phase_records is not None
+        else phase_run_records(store, project_id=project_id, statuses=_HALT_STATUSES)
+    )
+    for rec in records:
         if str(rec.get('status') or '').strip().lower() not in _HALT_STATUSES:
             continue
         if not rec.get('halt_cause'):

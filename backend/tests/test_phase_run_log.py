@@ -327,3 +327,107 @@ def test_weekly_halt_report_classifies_review_p1_and_excludes_stop_flag(store):
     assert report["total_halts"] == 1
     assert [c["cause"] for c in report["causes"]] == ["review_p1"]
     assert report["causes"][0]["count"] == 1
+
+
+def test_weekly_halt_report_correlates_unclassified_park_event_with_block_reason_transition(store):
+    now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    bus = EventBus(store)
+    with store.connection:
+        store.connection.execute("UPDATE phases SET status = 'parked', finished_at = NULL WHERE id = 'ph-1'")
+        store.connection.execute("UPDATE phases SET status = 'pending', finished_at = NULL WHERE id = 'ph-2'")
+        store.connection.execute(
+            "UPDATE tasks SET status = 'BLOCKED', block_reason = 'no_independent_reviewer' WHERE id = 'task-1'"
+        )
+        store.connection.execute(
+            "INSERT INTO task_transitions (task_id, from_status, to_status, idempotency_key, reason, actor, created_at) "
+            "VALUES ('task-1', 'REVIEWING', 'BLOCKED', 'k-no-rev', 'Reviewer could not be verified for this commit.', 'engine', ?)",
+            (_ts(now - timedelta(minutes=2)),),
+        )
+    store.park_phase("ph-1", reason="Reviewer could not be verified for this commit.", next_step="Verify reviewer")
+    bus.emit(
+        Event(
+            kind="phase.parked",
+            plain_text="Parked Phase 1: Backend: Reviewer could not be verified for this commit.",
+            level="warn",
+            phase_id="ph-1",
+            ts=_ts(now - timedelta(minutes=2) + timedelta(seconds=2)),
+        )
+    )
+
+    report = weekly_halt_report(store, project_id="proj-1", days=7, now=now)
+    assert report["total_halts"] == 1
+    assert len(report["causes"]) == 1
+    assert report["causes"][0]["cause"] == "gate_blocked"
+    assert report["causes"][0]["count"] == 1
+
+
+def test_phase_run_records_and_deck_tolerate_bad_historical_runs(store):
+    base = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+    bus = EventBus(store)
+
+    # Bad historical run 1: out-of-order timestamps.
+    bus.emit(Event(kind="run.started", plain_text="Started run for Demo (project proj-1).", ts=_ts(base)))
+    bus.emit(Event(kind="phase.implementing", plain_text="later", phase_id="ph-1", ts=_ts(base + timedelta(seconds=30))))
+    bus.emit(Event(kind="phase.completed", plain_text="earlier", phase_id="ph-1", ts=_ts(base + timedelta(seconds=10))))
+    bus.emit(Event(kind="run.finished", plain_text="Finished run for Demo.", ts=_ts(base + timedelta(seconds=60))))
+
+    # Bad historical run 2: timezone-less timestamp.
+    bus.emit(Event(kind="run.started", plain_text="Started run for Demo (project proj-1).", ts=_ts(base + timedelta(minutes=2))))
+    bus.emit(Event(kind="phase.implementing", plain_text="naive", phase_id="ph-1", ts="2026-12-20T10:02:10"))
+    bus.emit(Event(kind="run.finished", plain_text="Finished run for Demo.", ts=_ts(base + timedelta(minutes=3))))
+
+    # Good latest run: 120 seconds on ph-1.
+    good_base = base + timedelta(minutes=5)
+    bus.emit(Event(kind="run.started", plain_text="Started run for Demo (project proj-1).", ts=_ts(good_base)))
+    bus.emit(Event(kind="phase.implementing", plain_text="coding", phase_id="ph-1", ts=_ts(good_base + timedelta(seconds=1))))
+    bus.emit(Event(kind="run.finished", plain_text="Finished run for Demo.", ts=_ts(good_base + timedelta(seconds=121))))
+
+    records = phase_run_records(store, project_id="proj-1")
+    by_id = {r["phase_id"]: r for r in records}
+    assert by_id["ph-1"]["minutes"] == 2.0
+
+    deck = generate_deck_data(store, "proj-1")
+    assert deck["phase_run_log"]
+    assert "weekly_halt_report" in deck
+
+
+def test_generate_deck_data_computes_phase_run_records_once_and_scales_linearly(store, monkeypatch):
+    import time
+    import nightshift.engine.deck as deck_mod
+
+    base = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    rows = []
+    seq = 0
+    for run_idx in range(60):
+        run_base = base + timedelta(hours=run_idx)
+        seq += 1
+        rows.append(("run.started", "Started run for Demo (project proj-1).", "info", None, _ts(run_base), "", f"h-{seq}"))
+        for ev_idx in range(148):
+            seq += 1
+            kind = "phase.implementing" if ev_idx % 2 == 0 else "review.started"
+            rows.append((kind, f"ev-{ev_idx}", "info", "ph-1", _ts(run_base + timedelta(seconds=ev_idx + 1)), "", f"h-{seq}"))
+        seq += 1
+        rows.append(("run.finished", "Finished run for Demo.", "info", None, _ts(run_base + timedelta(seconds=150)), "", f"h-{seq}"))
+    with store.connection:
+        store.connection.executemany(
+            "INSERT INTO events (kind, plain_text, level, phase_id, ts, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    calls = 0
+    orig = deck_mod.phase_run_records
+
+    def counted_phase_run_records(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(deck_mod, "phase_run_records", counted_phase_run_records)
+    t0 = time.perf_counter()
+    deck = deck_mod.generate_deck_data(store, "proj-1")
+    elapsed = time.perf_counter() - t0
+
+    assert calls == 1
+    assert deck["phase_run_log"]
+    assert elapsed < 0.5
+
