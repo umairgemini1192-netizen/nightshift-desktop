@@ -163,6 +163,9 @@ class BridgeAPI:
         store = store or self._store
         waited_for_pause = False
         while not self._shutdown.is_set():
+            if self._stop_flag_present():
+                store.set_setting("restart.active", "")
+                return False
             tasks = store.list_tasks(status="BLOCKED", project_id=project_id)
             reasons = {task.get("block_reason") for task in tasks}
             if reasons & {"owner_pause", "asleep"}:
@@ -640,6 +643,7 @@ class BridgeAPI:
 
         if method in ("engine.start", "engine.resume"):
             if self._stop_flag_present():
+                self._store.set_setting("restart.active", "")
                 return {
                     "ok": False,
                     "error": "STOP.flag is in the Night-Shift data folder. Remove STOP.flag before starting or resuming a run.",
@@ -683,7 +687,7 @@ class BridgeAPI:
                                 return
                             reset_breaker, owner_started = owner_started, False
                             try:
-                                asyncio.run(
+                                rows = asyncio.run(
                                     self._engine.execute_plan(
                                         config, phases, plan_id=plan["id"], reset_breaker=reset_breaker
                                     )
@@ -693,6 +697,10 @@ class BridgeAPI:
                                 self._record_run_crash(exc)
                                 automatic = True
                                 continue
+                            if self._stop_flag_present() or any(row.get("stop_flag") for row in (rows or [])):
+                                if not self._shutdown.is_set():
+                                    recovery_store.set_setting("restart.active", "")
+                                return
                             reasons = {task.get("block_reason") for task in recovery_store.list_tasks(status="BLOCKED", project_id=project_id)}
                             if reasons & {"daily_ci_guard", "quota_cooldown", "internet_down"}:
                                 automatic = True

@@ -1899,6 +1899,8 @@ class EngineStateMachine:
                         if not waited:
                             self.recovery.finish(cooldown_attempt, "INCONCLUSIVE", evidence="wait ended by stop or pause")
                             cooldown_attempt = None
+                            if self.is_stop_flag_present():
+                                return self._park_for_stop_flag(project, phase)
                         if waited:
                             continue
                     route = getattr(self.scheduler, "last_route_decision", None)
@@ -2344,8 +2346,6 @@ class EngineStateMachine:
             )
 
         if not ci_res.passed:
-            if ci_res.detail == STOP_FLAG_REASON or self.is_stop_flag_present():
-                return self._park_for_stop_flag(project, phase, ci_res.last_engine or active_runner_name)
             if ci_res.block_reason:
                 cur_t = self.store.get_task(task_id)
                 if cur_t and cur_t["status"] != "BLOCKED":
@@ -2363,6 +2363,8 @@ class EngineStateMachine:
                         },
                         lease_token=lease_token,
                     )
+            if ci_res.stopped_by_flag or ci_res.detail == STOP_FLAG_REASON:
+                return self._park_for_stop_flag(project, phase, ci_res.last_engine or active_runner_name)
             self._park_phase(project.id, phase, reason=ci_res.detail,
                              next_step=ci_res.next_step or "Fix remaining CI or review failure")
             return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": ci_res.detail}
