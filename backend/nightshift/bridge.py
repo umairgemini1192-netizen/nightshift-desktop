@@ -447,10 +447,37 @@ class BridgeAPI:
         """Dispatch a ``<module>.<action>`` or ``app.<action>`` RPC call."""
         payload = args or {}
         if method.startswith("ledger."):
-            from nightshift.ledger import derive_timeline, scoped_ledger, summarize_ledger
+            from nightshift.ledger import (
+                derive_timeline,
+                phase_run_records,
+                scoped_ledger,
+                summarize_ledger,
+                weekly_halt_report,
+            )
             try:
                 if method == "ledger.timeline":
                     return {"ok": True, "data": derive_timeline(self._store, int(payload["runId"]))}
+                if method == "ledger.phase_log":
+                    run_id = payload.get("runId")
+                    return {
+                        "ok": True,
+                        "data": phase_run_records(
+                            self._store,
+                            run_start_id=int(run_id) if run_id is not None else None,
+                            plan_id=payload.get("planId"),
+                            project_id=payload.get("projectId"),
+                        ),
+                    }
+                if method == "ledger.weekly_report":
+                    days = int(payload.get("days", 7))
+                    return {
+                        "ok": True,
+                        "data": weekly_halt_report(
+                            self._store,
+                            project_id=payload.get("projectId"),
+                            days=days,
+                        ),
+                    }
                 if method in ("ledger.summary", "ledger.errors"):
                     scope, identifier = payload["scope"], payload["id"]
                     if method == "ledger.summary":
@@ -1227,10 +1254,16 @@ class BridgeAPI:
             phases = self._store.list_phases(plan.get("id"))
             proj = self._store.get_project(plan.get("project_id", ""))
             repo = proj.get("repo", "") if proj else ""
+            from nightshift.ledger import phase_run_records
+            records_by_phase = {
+                r["phase_id"]: r
+                for r in phase_run_records(self._store, plan_id=plan.get("id"))
+            }
             formatted_phases = []
             for ph in phases:
                 steps = self._store.list_steps(ph["id"])
-                runner = str(steps[-1]["runner"]) if steps and steps[-1].get("runner") else "-"
+                rec = records_by_phase.get(ph["id"], {})
+                runner = rec.get("engine") or (str(steps[-1]["runner"]) if steps and steps[-1].get("runner") else "-")
                 pr_num = ph.get("pr_number")
                 ph_secs = 0.0
                 for s in steps:
@@ -1241,12 +1274,18 @@ class BridgeAPI:
                             ph_secs += max(0.0, (dt1 - dt0).total_seconds())
                         except Exception:
                             pass
-                ph_dur = f"{max(1, int(round(ph_secs / 60.0)))} m" if ph_secs > 0 else "-"
+                ph_dur = f"{max(1, int(round(ph_secs / 60.0)))} m" if ph_secs > 0 else (
+                    f"{rec['minutes']} m" if rec.get("minutes") else "-"
+                )
                 formatted_phases.append({
                     "id": ph["id"],
                     "title": ph.get("title", ph["id"]),
                     "status": ph.get("status", "pending"),
                     "runner": runner,
+                    "reviewer": rec.get("reviewer", ""),
+                    "retries": rec.get("retries", 0),
+                    "minutes": rec.get("minutes", 0),
+                    "halt_cause": rec.get("halt_cause", ""),
                     "pr_number": pr_num,
                     "pr_url": f"https://github.com/{repo}/pull/{pr_num}" if (pr_num and repo) else None,
                     "branch": ph.get("branch", ""),

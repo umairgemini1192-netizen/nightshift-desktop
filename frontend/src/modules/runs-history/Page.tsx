@@ -216,13 +216,22 @@ export default function RunsHistoryPage() {
             <div className="flex flex-col gap-5 lg:col-span-6">
               <GlassCard title="Per-Phase Timeline" icon="Layers">
                 <PhaseTimeline
-                  items={detail.phases.map<PhaseTimelineItem>((p) => ({
-                    id: p.id,
-                    title: p.title,
-                    status: mapTimelineStatus(p.status),
-                    detail: `Runner: ${p.runner}${p.pr_number ? ` · PR #${p.pr_number}` : ""}`,
-                    duration: p.duration,
-                  }))}
+                  items={detail.phases.map<PhaseTimelineItem>((p) => {
+                    const parts = [
+                      `Runner: ${p.runner}`,
+                      p.reviewer ? `Reviewer: ${p.reviewer}` : null,
+                      typeof p.retries === "number" ? `Retries: ${p.retries}` : null,
+                      p.pr_number ? `PR #${p.pr_number}` : null,
+                      p.halt_cause ? `Halt: ${p.halt_cause}` : null,
+                    ].filter(Boolean);
+                    return {
+                      id: p.id,
+                      title: p.title,
+                      status: mapTimelineStatus(p.status),
+                      detail: parts.join(" · "),
+                      duration: p.duration,
+                    };
+                  })}
                 />
 
                 {/* Pull requests link section */}

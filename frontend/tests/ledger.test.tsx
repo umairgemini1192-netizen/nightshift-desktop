@@ -23,8 +23,14 @@ describe("Time and errors ledger", () => {
     expect(screen.getByText("coding: 120 seconds")).toBeInTheDocument();
     expect(screen.getByText("codex: 2")).toBeInTheDocument();
     expect(screen.getByText("timeout: timeout (2 occurrences)")).toBeInTheDocument();
+    expect(screen.getAllByText("Tests failed in CI").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/Proposed fix:/).length).toBe(2);
+    expect(screen.getByText("Phase 1: Core engine")).toBeInTheDocument();
+    expect(screen.getByText("Phase 2: UI polish")).toBeInTheDocument();
     expect(screen.getByText(/unexpected_failure \(source: event\)/)).toBeInTheDocument();
     expect(spy).toHaveBeenCalledWith("ledger.errors", { scope: "project", id: "nightshift-desktop" });
+    expect(spy).toHaveBeenCalledWith("ledger.phase_log", { projectId: "nightshift-desktop" });
+    expect(spy).toHaveBeenCalledWith("ledger.weekly_report", { projectId: "nightshift-desktop", days: 7 });
   });
   it("shows an empty state", async () => {
     mount("empty");

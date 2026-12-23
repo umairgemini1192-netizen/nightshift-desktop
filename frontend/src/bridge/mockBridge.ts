@@ -285,6 +285,74 @@ export class MockBridge implements Bridge {
       case "ledger.errors":
         if (this.scenario === "failure") throw new Error("Could not load errors.");
         return structuredClone(this.scenario === "empty" ? { classified: [], unclassified: [] } : LEDGER_ERRORS) as T;
+      case "ledger.phase_log":
+        if (this.scenario === "failure") throw new Error("Could not load phase run log.");
+        if (this.scenario === "empty") return [] as T;
+        return [
+          {
+            phase_id: "phase-1",
+            phase_title: "Phase 1: Core engine",
+            plan_id: "plan-1",
+            project_id: "nightshift-desktop",
+            status: "merged",
+            engine: "codex",
+            reviewer: "claude",
+            retries: 1,
+            minutes: 2.0,
+            halt_cause: "",
+            halt_category: "",
+            recorded_at: "2026-11-30T00:05:00Z",
+          },
+          {
+            phase_id: "phase-2",
+            phase_title: "Phase 2: UI polish",
+            plan_id: "plan-1",
+            project_id: "nightshift-desktop",
+            status: "parked",
+            engine: "gemini",
+            reviewer: "codex",
+            retries: 2,
+            minutes: 1.5,
+            halt_cause: "Tests failed in CI",
+            halt_category: "ci_test_failure",
+            recorded_at: "2026-11-30T00:10:00Z",
+          },
+        ] as T;
+      case "ledger.weekly_report":
+        if (this.scenario === "failure") throw new Error("Could not load weekly halt report.");
+        if (this.scenario === "empty") {
+          return {
+            window_days: 7,
+            generated_at: "2026-11-30T00:10:00Z",
+            total_halts: 0,
+            causes: [],
+            plain_text: "No phase halts recorded in the last 7 days.",
+          } as T;
+        }
+        return {
+          window_days: 7,
+          generated_at: "2026-11-30T00:10:00Z",
+          total_halts: 3,
+          causes: [
+            {
+              cause: "ci_test_failure",
+              title: "Tests failed in CI",
+              count: 2,
+              affected_phases: 2,
+              summary: "Halted 2 times across 2 phases in the last 7 days.",
+              proposed_fix: "Run the failing test command locally or inspect the failed CI step log before resuming the phase.",
+            },
+            {
+              cause: "quota",
+              title: "AI engine hit its usage limit",
+              count: 1,
+              affected_phases: 1,
+              summary: "Halted 1 time across 1 phase in the last 7 days.",
+              proposed_fix: "Add another fallback engine to the ladder or wait until the engine reset time before resuming.",
+            },
+          ],
+          plain_text: "1. Tests failed in CI (2): Run the failing test command locally or inspect the failed CI step log before resuming the phase.",
+        } as T;
       case "lessons.list": {
         if (this.scenario === "failure") throw new Error("Could not load lessons.");
         if (this.scenario === "empty") return [] as T;
@@ -753,11 +821,11 @@ export class MockBridge implements Bridge {
             "- **Claude Code**: 4,500 tokens (Complex fallback)",
           ].join("\n"),
           phases: [
-            { id: "p1", title: "Foundation & Schema Migrations", status: "completed", runner: "agy", pr_number: 10, pr_url: "https://github.com/owner/repo/pull/10", duration: "18 m" },
-            { id: "p2", title: "Engine Core State Machine", status: "completed", runner: "agy", pr_number: 11, pr_url: "https://github.com/owner/repo/pull/11", duration: "25 m" },
-            { id: "p3", title: "Design Tokens & Primitives", status: "completed", runner: "gemini", pr_number: 12, pr_url: "https://github.com/owner/repo/pull/12", duration: "20 m" },
-            { id: "p4", title: "Mission Control Live Deck", status: "completed", runner: "codex", pr_number: 13, pr_url: "https://github.com/owner/repo/pull/13", duration: "22 m" },
-            { id: "p5", title: "Release Verification & Packaging", status: "completed", runner: "claude", pr_number: 14, pr_url: "https://github.com/owner/repo/pull/14", duration: "17 m" },
+            { id: "p1", title: "Foundation & Schema Migrations", status: "completed", runner: "agy", reviewer: "claude", retries: 0, minutes: 18, halt_cause: "", pr_number: 10, pr_url: "https://github.com/owner/repo/pull/10", duration: "18 m" },
+            { id: "p2", title: "Engine Core State Machine", status: "completed", runner: "agy", reviewer: "codex", retries: 1, minutes: 25, halt_cause: "", pr_number: 11, pr_url: "https://github.com/owner/repo/pull/11", duration: "25 m" },
+            { id: "p3", title: "Design Tokens & Primitives", status: "completed", runner: "gemini", reviewer: "claude", retries: 0, minutes: 20, halt_cause: "", pr_number: 12, pr_url: "https://github.com/owner/repo/pull/12", duration: "20 m" },
+            { id: "p4", title: "Mission Control Live Deck", status: "completed", runner: "codex", reviewer: "claude", retries: 1, minutes: 22, halt_cause: "", pr_number: 13, pr_url: "https://github.com/owner/repo/pull/13", duration: "22 m" },
+            { id: "p5", title: "Release Verification & Packaging", status: "completed", runner: "claude", reviewer: "codex", retries: 0, minutes: 17, halt_cause: "", pr_number: 14, pr_url: "https://github.com/owner/repo/pull/14", duration: "17 m" },
           ],
           artifacts: [
             { name: "nightshift-desktop-v0.1.0-preview.exe", size: "32.4 MB", sha256: "7f4c9a81e32d..." },

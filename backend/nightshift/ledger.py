@@ -5,7 +5,7 @@ attempts take precedence over event-derived state when their timestamps overlap.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -422,3 +422,435 @@ def latest_project_summary(store: Store, project_id: str) -> dict[str, Any]:
             return summarize_ledger(store, 'night', run_id)
     return {'time_seconds': {}, 'time_by_kind': {}, 'errors_by_type': {},
             'errors_by_engine': {}, 'repeat_errors': [], 'unclassified': []}
+
+
+_HALT_CAUSE_COPY: dict[str, tuple[str, str]] = {
+    'ci_test_failure': (
+        'Tests failed in CI',
+        'Run the failing test command locally or inspect the failed CI step log before resuming the phase.',
+    ),
+    'build_failure': (
+        'Project build failed',
+        'Check the build output for missing dependencies or compile errors, fix them, and push a clean commit.',
+    ),
+    'review_p1': (
+        'Reviewer found a blocking issue',
+        'Address the reviewer findings on the branch and push the fix so the review can pass.',
+    ),
+    'review_p2': (
+        'Reviewer requested changes',
+        'Address the reviewer notes on the branch and push the updated commit.',
+    ),
+    'timeout': (
+        'Step timed out',
+        'Split the phase into smaller steps or increase the phase timeout in Plan Builder.',
+    ),
+    'quota': (
+        'AI engine hit its usage limit',
+        'Add another fallback engine to the ladder or wait until the engine reset time before resuming.',
+    ),
+    'login': (
+        'Tool sign-in expired',
+        'Open Logins on Mission Control and sign in again to refresh the tool credentials.',
+    ),
+    'internet': (
+        'Network or GitHub connection failed',
+        'Check your internet connection and GitHub or CI access, then resume the paused run.',
+    ),
+    'merge_conflict': (
+        'Branch has a merge conflict',
+        'Update the phase branch from main and resolve the conflicting files before retrying.',
+    ),
+    'flaky': (
+        'Flaky check failed',
+        'Re-run the flaky check from the phase card; if it repeats, stabilize the test.',
+    ),
+    'gate_blocked': (
+        'Safety gate blocked the phase',
+        'Review the blocked guard or missing required check in Settings, then resume once satisfied.',
+    ),
+    'owner_rejected': (
+        'Paused for your review',
+        'Update the phase prompt or changes to match your feedback, then resume.',
+    ),
+    'invalid_output': (
+        'AI returned invalid output',
+        'Retry the step or switch to another engine in the ladder that formats output reliably.',
+    ),
+    'circuit_breaker': (
+        'Repeated failures tripped the safety stop',
+        'Inspect the repeated error in Runs & History, fix the root cause, and resume the phase.',
+    ),
+}
+_DEFAULT_HALT_COPY = (
+    'Phase halted unexpectedly',
+    'Inspect the phase details and error log in Runs & History, fix the blocker, and resume.',
+)
+
+
+def _elapsed_seconds(start_ts: str | None, end_ts: str | None) -> float:
+    if not start_ts or not end_ts:
+        return 0.0
+    try:
+        return max(0.0, (_time(str(end_ts)) - _time(str(start_ts))).total_seconds())
+    except ValueError:
+        return 0.0
+
+
+def _phase_record_from_store(
+    store: Store,
+    phase: dict[str, Any],
+    *,
+    plan_project_map: dict[str, str],
+    timeline_seconds_by_phase: dict[str, float],
+    run_errors_by_phase: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    phase_id = str(phase['id'])
+    plan_id = str(phase.get('plan_id') or '')
+    project_id = plan_project_map.get(plan_id, '')
+    status = str(phase.get('status') or 'pending')
+
+    steps = store.list_steps(phase_id)
+    tasks = store.list_tasks_for_phase(phase_id)
+    attempts: list[dict[str, Any]] = []
+    transitions: list[dict[str, Any]] = []
+    for task in tasks:
+        for row in store.connection.execute(
+            'SELECT * FROM task_attempts WHERE task_id = ? ORDER BY id', (task['id'],)
+        ):
+            attempts.append(dict(row))
+        for row in store.connection.execute(
+            "SELECT * FROM task_transitions WHERE task_id = ? AND to_status IN ('BLOCKED', 'FAILED') ORDER BY id",
+            (task['id'],),
+        ):
+            transitions.append(dict(row))
+
+    # Engine: prefer coder/implementer task_attempts -> implement steps -> any step -> phase assignment.
+    engine = ''
+    for a in attempts:
+        role = str(a.get('role') or '').lower()
+        stage = str(a.get('stage') or '').upper()
+        if role in ('implementer', 'coder') or stage in ('CODE', 'CODING', 'IMPLEMENT'):
+            engine = str(a.get('engine_id') or a.get('provider') or '')
+    if not engine:
+        for s in steps:
+            if str(s.get('kind') or '').lower() in ('implement', 'code', 'coding') and s.get('runner'):
+                engine = str(s['runner'])
+    if not engine:
+        for s in steps:
+            if s.get('runner'):
+                engine = str(s['runner'])
+    if not engine:
+        assign = store.connection.execute(
+            'SELECT planned_engine, override_engine FROM phase_assignments WHERE phase_id = ?',
+            (phase_id,),
+        ).fetchone()
+        if assign:
+            engine = str(assign['override_engine'] or assign['planned_engine'] or '')
+
+    # Reviewer: prefer reviewer task_attempts -> review steps -> router_decisions for phase steps.
+    reviewer = ''
+    for a in attempts:
+        role = str(a.get('role') or '').lower()
+        stage = str(a.get('stage') or '').upper()
+        if role == 'reviewer' or stage == 'REVIEW':
+            reviewer = str(a.get('engine_id') or a.get('provider') or '')
+    if not reviewer:
+        for s in steps:
+            if str(s.get('kind') or '').lower() == 'review' and s.get('runner'):
+                reviewer = str(s['runner'])
+    if not reviewer:
+        row = store.connection.execute(
+            "SELECT rd.chosen FROM router_decisions rd JOIN steps s ON rd.step_id = s.id "
+            "WHERE s.phase_id = ? AND rd.role = 'reviewer' AND rd.chosen <> 'BLOCKED' "
+            "ORDER BY rd.id DESC LIMIT 1",
+            (phase_id,),
+        ).fetchone()
+        if row and row['chosen']:
+            reviewer = str(row['chosen'])
+
+    # Retries: derive from tasks, attempts, phase attempt counter, and failed steps without double counting.
+    attempt_count = sum(int(t.get('attempt_count') or 0) for t in tasks)
+    ci_fix = sum(int(t.get('ci_fix_rounds') or 0) for t in tasks)
+    rev_fix = sum(int(t.get('review_fix_rounds') or 0) for t in tasks)
+    task_retries = (max(0, attempt_count - len(tasks)) if attempt_count > 0 else 0) + ci_fix + rev_fix
+    attempt_retries = sum(
+        1 for a in attempts
+        if str(a.get('stage') or '').upper() in ('FIX', 'CI_FIX', 'REVIEW_FIX')
+        or str(a.get('outcome') or '').lower() not in ('ok', 'success', 'accepted', 'passed', '')
+    )
+    phase_retries = max(0, int(phase.get('attempt') or 0) - 1)
+    step_retries = sum(1 for s in steps if s.get('rc') not in (None, 0))
+    retries = max(task_retries, attempt_retries, phase_retries, step_retries)
+
+    # Minutes: prefer ledger timeline duration, then attempts, steps, and phase timestamps.
+    total_seconds = timeline_seconds_by_phase.get(phase_id, 0.0)
+    if total_seconds <= 0.0 and attempts:
+        wall_sum = sum(max(0.0, float(a.get('wall_seconds') or 0.0)) for a in attempts)
+        ts_sum = sum(_elapsed_seconds(a.get('started_at'), a.get('finished_at')) for a in attempts)
+        total_seconds = max(wall_sum, ts_sum)
+    if total_seconds <= 0.0 and steps:
+        total_seconds = sum(_elapsed_seconds(s.get('started_at'), s.get('finished_at')) for s in steps)
+    if total_seconds <= 0.0:
+        total_seconds = _elapsed_seconds(phase.get('started_at'), phase.get('finished_at'))
+    minutes = round(max(0.0, total_seconds) / 60.0, 2)
+
+    # Exact halt cause from parked_phases, tasks, incidents, guard_results, and ledger errors.
+    parked = store.get_parked(phase_id)
+    is_clean_done = status.lower() in ('merged', 'completed') and parked is None
+    halt_cause = ''
+    halt_category = ''
+    if not is_clean_done:
+        if parked and parked.get('reason'):
+            halt_cause = str(parked['reason']).strip()
+        if not halt_cause:
+            for t in reversed(tasks):
+                reason = str(t.get('failure_reason') or t.get('block_reason') or '').strip()
+                if reason:
+                    halt_cause = reason
+                    break
+        if not halt_cause and transitions:
+            halt_cause = str(transitions[-1].get('reason') or '').strip()
+        incidents = [
+            dict(r) for r in store.connection.execute(
+                'SELECT * FROM incidents WHERE phase_id = ? ORDER BY last_seen_at DESC, id DESC',
+                (phase_id,),
+            )
+        ]
+        if not halt_cause and incidents:
+            inc = incidents[0]
+            halt_cause = str(inc.get('untrusted_excerpt') or inc.get('category') or '').strip()
+            halt_category = str(inc.get('category') or '')
+        if not halt_cause:
+            guards = [g for g in store.list_guard_results(phase_id) if not g.get('passed')]
+            if guards:
+                g = guards[-1]
+                detail = str(g.get('detail') or '').strip()
+                halt_cause = f"{g['guard']}: {detail}" if detail else str(g['guard'])
+                halt_category = 'gate_blocked'
+        if not halt_cause:
+            phase_errs = run_errors_by_phase.get(phase_id, [])
+            if phase_errs:
+                last_err = phase_errs[-1]
+                halt_cause = str(last_err.get('value') or '').strip()
+                halt_category = str(last_err.get('error_type') or '')
+        if halt_cause and (not halt_category or halt_category == 'unclassified'):
+            classified = classify_error(halt_cause)
+            if classified != 'unclassified':
+                halt_category = classified
+            elif incidents and incidents[0].get('category'):
+                halt_category = str(incidents[0]['category'])
+            else:
+                halt_category = classified
+
+    recorded_at = str(
+        phase.get('finished_at')
+        or (parked.get('parked_at') if parked else '')
+        or (tasks[-1].get('updated_at') if tasks else '')
+        or phase.get('started_at')
+        or ''
+    )
+
+    return {
+        'phase_id': phase_id,
+        'phase_title': str(phase.get('title') or phase_id),
+        'plan_id': plan_id,
+        'project_id': project_id,
+        'status': status,
+        'engine': engine,
+        'reviewer': reviewer,
+        'retries': retries,
+        'minutes': minutes,
+        'halt_cause': halt_cause,
+        'halt_category': halt_category,
+        'recorded_at': recorded_at,
+    }
+
+
+def phase_run_records(
+    store: Store,
+    *,
+    run_start_id: int | None = None,
+    plan_id: str | None = None,
+    project_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build one complete run-log record per phase from existing ledger and incident data."""
+    plan_project_map = {
+        str(r['id']): str(r['project_id'])
+        for r in store.connection.execute('SELECT id, project_id FROM plans')
+    }
+
+    timeline_seconds_by_phase: dict[str, float] = {}
+    run_errors_by_phase: dict[str, list[dict[str, Any]]] = {}
+
+    if run_start_id is not None:
+        rows = [dict(r) for r in store.connection.execute(
+            'SELECT * FROM events WHERE id >= ? ORDER BY id', (run_start_id,)
+        )]
+        if not rows or rows[0]['id'] != run_start_id or rows[0]['kind'] != 'run.started':
+            return []
+        end_index = next(
+            (i for i, row in enumerate(rows[1:], 1)
+             if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')),
+            None,
+        )
+        run_events = rows[:end_index + 1] if end_index is not None else rows
+        for item in derive_timeline(store, run_start_id):
+            pid = item.get('phase')
+            if pid:
+                timeline_seconds_by_phase[pid] = (
+                    timeline_seconds_by_phase.get(pid, 0.0)
+                    + _elapsed_seconds(item.get('start'), item.get('end'))
+                )
+        errs = derive_errors(store, run_start_id)
+        for err in errs['classified'] + errs['unclassified']:
+            pid = _error_phase(store, err)
+            if pid:
+                run_errors_by_phase.setdefault(pid, []).append(err)
+        seen_ids: list[str] = []
+        for ev in run_events:
+            pid = ev.get('phase_id')
+            if pid and pid not in seen_ids:
+                seen_ids.append(pid)
+        phases = [ph for pid in seen_ids if (ph := store.get_phase(pid)) is not None]
+    else:
+        if plan_id is not None:
+            phases = store.list_phases(plan_id)
+        elif project_id is not None:
+            phases = [
+                ph
+                for p in store.list_plans(project_id=project_id)
+                for ph in store.list_phases(p['id'])
+            ]
+        else:
+            phases = [dict(r) for r in store.connection.execute(
+                'SELECT * FROM phases ORDER BY position, id'
+            )]
+        for rid in run_ids(store, project_id):
+            for item in derive_timeline(store, rid):
+                pid = item.get('phase')
+                if pid:
+                    timeline_seconds_by_phase[pid] = (
+                        timeline_seconds_by_phase.get(pid, 0.0)
+                        + _elapsed_seconds(item.get('start'), item.get('end'))
+                    )
+
+    seen_phase_ids: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for phase in phases:
+        pid = str(phase['id'])
+        if pid in seen_phase_ids:
+            continue
+        seen_phase_ids.add(pid)
+        records.append(
+            _phase_record_from_store(
+                store,
+                phase,
+                plan_project_map=plan_project_map,
+                timeline_seconds_by_phase=timeline_seconds_by_phase,
+                run_errors_by_phase=run_errors_by_phase,
+            )
+        )
+    return records
+
+
+def weekly_halt_report(
+    store: Store,
+    *,
+    project_id: str | None = None,
+    days: int = 7,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Return the weekly top-3 halt-cause report with one plain-English proposed fix each."""
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = ref_now - timedelta(days=max(1, days))
+
+    # Map phase_id -> project_id so incidents without project_id can still be scoped.
+    phase_project_map = {
+        str(r['id']): str(r['project_id'])
+        for r in store.connection.execute(
+            'SELECT ph.id, pl.project_id FROM phases ph JOIN plans pl ON ph.plan_id = pl.id'
+        )
+    }
+
+    counts: dict[str, int] = {}
+    phases_by_cause: dict[str, set[str]] = {}
+    covered_phases: set[str] = set()
+
+    for row in store.connection.execute('SELECT * FROM incidents ORDER BY last_seen_at DESC, id DESC'):
+        inc = dict(row)
+        inc_proj = inc.get('project_id') or phase_project_map.get(str(inc.get('phase_id') or ''), '')
+        if project_id and inc_proj != project_id:
+            continue
+        seen_raw = str(inc.get('last_seen_at') or inc.get('first_seen_at') or '')
+        if not seen_raw:
+            continue
+        try:
+            seen_dt = _time(seen_raw).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        if seen_dt < cutoff or seen_dt > ref_now:
+            continue
+        category = str(inc.get('category') or 'unclassified')
+        occ = max(1, int(inc.get('occurrence_count') or 1))
+        counts[category] = counts.get(category, 0) + occ
+        pid = str(inc.get('phase_id') or '')
+        if pid:
+            covered_phases.add(pid)
+            phases_by_cause.setdefault(category, set()).add(pid)
+
+    # Include halted phase records in the window that were not already represented by incidents.
+    for rec in phase_run_records(store, project_id=project_id):
+        if not rec['halt_cause']:
+            continue
+        pid = rec['phase_id']
+        if pid in covered_phases:
+            continue
+        ts_raw = rec.get('recorded_at') or ''
+        if ts_raw:
+            try:
+                ts_dt = _time(ts_raw).astimezone(timezone.utc)
+            except ValueError:
+                ts_dt = None
+            if ts_dt is not None and (ts_dt < cutoff or ts_dt > ref_now):
+                continue
+        category = rec.get('halt_category') or classify_error(rec['halt_cause']) or 'unclassified'
+        counts[category] = counts.get(category, 0) + 1
+        phases_by_cause.setdefault(category, set()).add(pid)
+
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:3]
+    causes: list[dict[str, Any]] = []
+    for category, count in ranked:
+        title, proposed_fix = _HALT_CAUSE_COPY.get(category, _DEFAULT_HALT_COPY)
+        affected = len(phases_by_cause.get(category, set()))
+        times_word = 'time' if count == 1 else 'times'
+        if affected > 0:
+            phase_word = 'phase' if affected == 1 else 'phases'
+            summary = f"Halted {count} {times_word} across {affected} {phase_word} in the last {days} days."
+        else:
+            summary = f"Halted {count} {times_word} in the last {days} days."
+        causes.append({
+            'cause': category,
+            'title': title,
+            'count': count,
+            'affected_phases': affected,
+            'summary': summary,
+            'proposed_fix': proposed_fix,
+        })
+
+    total_halts = sum(counts.values())
+    if not causes:
+        plain_text = f"No phase halts recorded in the last {days} days."
+    else:
+        plain_text = ' '.join(
+            f"{idx}. {item['title']} ({item['count']}): {item['proposed_fix']}"
+            for idx, item in enumerate(causes, 1)
+        )
+
+    return {
+        'window_days': days,
+        'generated_at': ref_now.isoformat(),
+        'total_halts': total_halts,
+        'causes': causes,
+        'plain_text': plain_text,
+    }

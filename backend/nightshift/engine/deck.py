@@ -16,7 +16,12 @@ import re
 from nightshift.optimizer.ab_framework import ABFramework
 from nightshift.store import Store
 from nightshift.stop_lessons import known_fix_for_park
-from nightshift.ledger import latest_project_summary, time_errors_text
+from nightshift.ledger import (
+    latest_project_summary,
+    phase_run_records,
+    time_errors_text,
+    weekly_halt_report,
+)
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -410,6 +415,8 @@ def generate_deck_data(
         "token_savings_tonight": token_savings_tonight,
         "handoff_count": handoff_count,
         "time_errors": time_errors_text(latest_project_summary(store, project_id)),
+        "phase_run_log": phase_run_records(store, project_id=project_id),
+        "weekly_halt_report": weekly_halt_report(store, project_id=project_id),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -455,6 +462,31 @@ def write_morning_digest(
 
     lines.append("")
     lines.extend(["## Time and errors", "", (deck or {}).get("time_errors", "No time or errors recorded yet."), ""])
+    if deck and deck.get("phase_run_log"):
+        lines.extend([
+            "## Phase Run Log",
+            "",
+            "| Phase | Engine | Reviewer | Retries | Minutes | Halt Cause |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for rec in deck["phase_run_log"]:
+            lines.append(
+                f"| {rec.get('phase_title', rec.get('phase_id', 'Phase'))} "
+                f"| `{rec.get('engine') or '-'}` "
+                f"| `{rec.get('reviewer') or 'none'}` "
+                f"| {rec.get('retries', 0)} "
+                f"| {rec.get('minutes', 0)} "
+                f"| {rec.get('halt_cause') or 'None'} |"
+            )
+        lines.append("")
+    if deck and deck.get("weekly_halt_report") and deck["weekly_halt_report"].get("causes"):
+        lines.append("## Weekly Top Halt Causes")
+        for idx, item in enumerate(deck["weekly_halt_report"]["causes"], 1):
+            lines.append(
+                f"{idx}. **{item['title']}** ({item['count']}): {item['summary']} "
+                f"Proposed fix: {item['proposed_fix']}"
+            )
+        lines.append("")
     if deck and deck.get("usage_tonight"):
         lines.append("## AI Usage Tonight")
         for eng, stats in deck["usage_tonight"].items():

@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import { useAppStore } from "../../app/store";
-import type { LedgerErrors, LedgerScope, LedgerSummary } from "../../bridge/types";
+import type {
+  LedgerErrors,
+  LedgerScope,
+  LedgerSummary,
+  PhaseRunRecord,
+  WeeklyHaltReport,
+} from "../../bridge/types";
 import { Button, EmptyState, GlassCard, PageHeader, Select, Skeleton, TextField } from "../../design";
 
 const label = (value: string) => value.replace(/_/g, " ");
@@ -21,6 +27,8 @@ export default function LedgerPage() {
   const [query, setQuery] = useState<{ scope: LedgerScope; id: string } | null>(() => projectId ? { scope: "project", id: projectId } : null);
   const [summary, setSummary] = useState<LedgerSummary | null>(null);
   const [errors, setErrors] = useState<LedgerErrors | null>(null);
+  const [phaseLog, setPhaseLog] = useState<PhaseRunRecord[]>([]);
+  const [weeklyReport, setWeeklyReport] = useState<WeeklyHaltReport | null>(null);
   const [loading, setLoading] = useState(Boolean(projectId));
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -29,18 +37,44 @@ export default function LedgerPage() {
     if (!query) return;
     let active = true;
     setLoading(true); setError("");
+    const logParams =
+      query.scope === "project"
+        ? { projectId: query.id }
+        : query.scope === "night" && /^\d+$/.test(query.id)
+          ? { runId: Number(query.id) }
+          : {};
+    const reportParams = query.scope === "project" ? { projectId: query.id, days: 7 } : { days: 7 };
     Promise.all([
       bridge.call<LedgerSummary>("ledger.summary", query),
       bridge.call<LedgerErrors>("ledger.errors", query),
-    ]).then(([nextSummary, nextErrors]) => {
-      if (active) { setSummary(nextSummary); setErrors(nextErrors); }
+      bridge.call<PhaseRunRecord[]>("ledger.phase_log", logParams),
+      bridge.call<WeeklyHaltReport>("ledger.weekly_report", reportParams),
+    ]).then(([nextSummary, nextErrors, nextLog, nextReport]) => {
+      if (active) {
+        setSummary(nextSummary);
+        setErrors(nextErrors);
+        setPhaseLog(nextLog ?? []);
+        setWeeklyReport(nextReport ?? null);
+      }
     }).catch((err: unknown) => {
-      if (active) { setError(String(err)); setSummary(null); setErrors(null); }
+      if (active) {
+        setError(String(err));
+        setSummary(null);
+        setErrors(null);
+        setPhaseLog([]);
+        setWeeklyReport(null);
+      }
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [bridge, query, revision]);
 
-  const hasData = summary && (Object.keys(summary.time_seconds).length > 0 || Object.keys(summary.errors_by_type).length > 0 || Boolean(errors?.classified.length || errors?.unclassified.length));
+  const hasData = summary && (
+    Object.keys(summary.time_seconds).length > 0 ||
+    Object.keys(summary.errors_by_type).length > 0 ||
+    Boolean(errors?.classified.length || errors?.unclassified.length) ||
+    phaseLog.length > 0 ||
+    Boolean(weeklyReport?.causes.length)
+  );
   return <div className="flex flex-col gap-5">
     <PageHeader title="Time & errors" description="See where time went and review recorded errors." />
     <GlassCard title="Choose what to review" icon="Search">
@@ -64,6 +98,56 @@ export default function LedgerPage() {
       <Breakdown title="Errors by engine" values={summary.errors_by_engine} />
       <GlassCard title="Repeat errors" icon="Repeat">
         {summary.repeat_errors.length ? <ul className="flex flex-col gap-2">{summary.repeat_errors.map((item) => <li key={`${item.error_type}:${item.signature}`} className="text-sm text-text-primary">{label(item.error_type)}: {item.signature} ({item.occurrences} occurrences)</li>)}</ul> : <p className="text-sm text-text-secondary">No repeat errors recorded yet.</p>}
+      </GlassCard>
+      <GlassCard title="Weekly top halt causes" icon="AlertTriangle">
+        {weeklyReport && weeklyReport.causes.length > 0 ? (
+          <ol className="flex flex-col gap-3">
+            {weeklyReport.causes.map((item) => (
+              <li key={item.cause} className="rounded bg-surface-elevated/40 p-3 text-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-text-primary">{item.title}</span>
+                  <span className="text-xs text-text-secondary ns-tabular">{item.count} halts</span>
+                </div>
+                <p className="mt-1 text-xs text-text-secondary">{item.summary}</p>
+                <p className="mt-1.5 text-xs text-text-primary">Proposed fix: {item.proposed_fix}</p>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="text-sm text-text-secondary">No phase halts recorded in the last 7 days.</p>
+        )}
+      </GlassCard>
+      <GlassCard title="Phase run log" icon="ListChecks">
+        {phaseLog.length ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-border-subtle text-text-secondary">
+                <tr>
+                  <th scope="col" className="pb-2 font-medium">Phase</th>
+                  <th scope="col" className="pb-2 font-medium">Engine</th>
+                  <th scope="col" className="pb-2 font-medium">Reviewer</th>
+                  <th scope="col" className="pb-2 font-medium">Retries</th>
+                  <th scope="col" className="pb-2 font-medium">Minutes</th>
+                  <th scope="col" className="pb-2 font-medium">Halt cause</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle text-text-primary">
+                {phaseLog.map((rec) => (
+                  <tr key={rec.phase_id}>
+                    <td className="py-2 font-medium text-text-primary">{rec.phase_title}</td>
+                    <td className="py-2 text-text-secondary">{rec.engine || "-"}</td>
+                    <td className="py-2 text-text-secondary">{rec.reviewer || "None"}</td>
+                    <td className="py-2 ns-tabular">{rec.retries}</td>
+                    <td className="py-2 ns-tabular">{rec.minutes}</td>
+                    <td className="py-2 text-text-secondary">{rec.halt_cause || "None"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="text-sm text-text-secondary">No phase runs recorded yet.</p>
+        )}
       </GlassCard>
       <GlassCard title="Unclassified errors for review" icon="AlertCircle">
         {errors.unclassified.length ? <ul className="flex flex-col gap-2">{errors.unclassified.map((item, index) => <li key={`${item.source}:${index}`} className="break-words text-sm text-text-primary">{item.value || "No error value"} (source: {item.source}){typeof item.record.plain_text === "string" && item.record.plain_text ? `: ${item.record.plain_text}` : ""}</li>)}</ul> : <p className="text-sm text-text-secondary">No unclassified errors recorded yet.</p>}
