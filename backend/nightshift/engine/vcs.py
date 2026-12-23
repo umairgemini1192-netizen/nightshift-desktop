@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from nightshift.clock import SleepClock
 from nightshift.runners.base import run_subprocess_with_timeout, runner_stopped
+
+logger = logging.getLogger(__name__)
 
 # The message the runner returns when a bridge request has stopped the engine.
 RUNNER_STOPPED_MESSAGE = "Runner stopped"
@@ -1123,6 +1126,22 @@ class SubprocessGitGh:
             except Exception:
                 pass
         return None
+
+    def comment_on_pr(self, repo: str, pr_number: int, body: str) -> bool:
+        """Post a plain comment on a pull request. Returns False when GitHub refuses; never raises."""
+        if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
+            return False
+        try:
+            rc, out, err, _ = run_subprocess_with_timeout(
+                ["gh", "pr", "comment", "--repo", repo, "--body", body, "--", str(pr_number)],
+                timeout_seconds=60,
+            )
+        except Exception as exc:
+            logger.warning("gh pr comment failed for PR #%s: %s", pr_number, exc)
+            return False
+        if rc != 0:
+            logger.warning("gh pr comment failed for PR #%s: %s", pr_number, (err or out or "").strip()[:200])
+        return rc == 0
 
     def find_merged_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
         rc, out, _, _ = run_subprocess_with_timeout(
@@ -2344,6 +2363,11 @@ class FakeGitGh:
 
     def find_open_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
         return self.prs.get(branch)
+
+    def comment_on_pr(self, repo: str, pr_number: int, body: str) -> bool:
+        self.pr_comments = getattr(self, "pr_comments", [])
+        self.pr_comments.append((pr_number, body, repo))
+        return True
 
     def find_merged_pr(self, repo: str, branch: str) -> dict[str, Any] | None:
         return self.merged_prs.get(branch)

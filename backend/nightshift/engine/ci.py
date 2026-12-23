@@ -251,6 +251,8 @@ class CiPipelineManager:
 
     # Why the last reviewer route found no engine, in words the owner can act on (empty when one was found).
     last_reviewer_block: str = ""
+    # Set when the reviewer chosen is below the usual reliability bar (router fallback), so the review can say so.
+    last_reviewer_below_bar: str = ""
 
     def __init__(
         self,
@@ -656,6 +658,35 @@ class CiPipelineManager:
             logger.warning("Could not save the stall lesson %s: %s", lesson_id, exc)
         return lesson_id
 
+    def _note_reviewer_below_bar(self, repo: str, pr_number: int, head_sha: str, reviewer: str) -> None:
+        """Say on the PR, once per head, that the reviewer is below the usual reliability bar."""
+        note = self.last_reviewer_below_bar
+        if not note:
+            return
+        noted = self.__dict__.setdefault("_below_bar_noted", set())
+        key = (repo, pr_number, head_sha)
+        if key in noted:
+            return
+        comment = getattr(self.vcs, "comment_on_pr", None)
+        posted = False
+        if callable(comment):
+            body = (
+                f"Night-Shift note: this review is being done by {reviewer}, which is below the usual reliability bar "
+                f"for this kind of change. {note} The review still follows every other rule "
+                "(independent of the authors, exact commit).\n\n---\n_Posted by Night-Shift_"
+            )
+            try:
+                posted = bool(comment(repo, pr_number, body))
+            except Exception as exc:
+                logger.warning("Could not post the reviewer note on PR #%s: %s", pr_number, exc)
+        if posted:
+            noted.add(key)
+        self.events.emit(Event(
+            kind="review.below_bar",
+            plain_text=f"{reviewer} reviews below the usual bar. " + ("Noted on the PR." if posted else "Could not note it on the PR."),
+            level="warn",
+        ))
+
     def select_reviewer(
         self,
         implementer_engine: str,
@@ -680,6 +711,7 @@ class CiPipelineManager:
         self._load_reviewer_candidates(excluded)
 
         self.last_reviewer_block = ""
+        self.last_reviewer_below_bar = ""
         if self.scheduler.router is not None and self.runners:
             route = self.scheduler.router.route_pipeline_task(
                 role="reviewer",
@@ -699,6 +731,9 @@ class CiPipelineManager:
             if runner is None:
                 return None, None
             chosen_name = route.runner if route.runner in self.runners else route.chosen_id
+            if getattr(route, "below_reliability_bar", False):
+                self.last_reviewer_below_bar = route.warning or route.reason
+                logger.warning("Reviewer below the usual reliability bar: %s", self.last_reviewer_below_bar)
             return chosen_name, runner
 
         engine_tiers = {
@@ -732,6 +767,7 @@ class CiPipelineManager:
         Returns (engine, runner, "") when Codex may review, else (None, None, reason).
         Never invokes an ineligible (disabled, cooling down, over budget, logged out) engine.
         """
+        self.last_reviewer_below_bar = ""
         excluded = {provider_for_engine(p) for p in (contributing_providers or set()) if p}
         if "openai" in excluded:
             return None, None, "Codex (openai) contributed to this branch, so it cannot review it independently"
@@ -748,6 +784,8 @@ class CiPipelineManager:
                 why = route.reason or "blocked by routing safeguards"
                 return None, None, f"Codex is not eligible to review: {why}"
             chosen = route.chosen_id
+            if getattr(route, "below_reliability_bar", False):
+                self.last_reviewer_below_bar = route.warning or route.reason
         elif not self.scheduler.is_engine_available("codex"):
             return None, None, "Codex is unavailable (disabled, cooling down, over budget or logged out)"
         runner = self.runners.get(chosen) or self.runners.get("codex")
@@ -1140,6 +1178,7 @@ class CiPipelineManager:
                                 block_reason="no_independent_reviewer",
                             )
 
+                        self._note_reviewer_below_bar(repo, pr_number, checked_sha, rev_engine_name)
                         if on_status_change:
                             on_status_change(f"REVIEWING ({rev_engine_name})")
 

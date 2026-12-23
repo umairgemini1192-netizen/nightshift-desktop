@@ -109,6 +109,13 @@ TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "invalid_review_output",
     "base_branch_moved",
 })
+# Parks that only mean "no independent reviewer is free right now". They are not failures, so they never
+# count toward the circuit breaker and never stop other independent phases from running.
+REVIEWER_WAIT_BLOCK_REASONS: frozenset[str] = frozenset({
+    "no_independent_reviewer",
+    "codex_review_required",
+    "no_look_reviewer",
+})
 # Retries that first bring the branch up to date with main (docs/STOP_AUDIT.md M4).
 REFRESH_FROM_MAIN_BLOCK_REASONS: frozenset[str] = frozenset({"base_branch_moved"})
 
@@ -464,6 +471,8 @@ class EngineStateMachine:
         self._park_retry_delays: tuple[float, ...] = PARK_RETRY_DELAYS_SECONDS
         # Phases whose branch is brought up to date with main before their retry (docs/STOP_AUDIT.md M4).
         self._refresh_from_main: set[str] = set()
+        # Phases whose latest park this run was only "no independent reviewer is available" (never a failure).
+        self._reviewer_wait_parks: set[str] = set()
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -883,7 +892,8 @@ class EngineStateMachine:
                     self.scheduler.circuit_breaker.record_phase_result(parked=False)
                 elif row["status"] == "PARKED":
                     parked_ids.add(phase.id)
-                    self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                    if not self._parked_waiting_for_reviewer(phase):
+                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
 
                 # Update deck data & morning digest after each phase
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
@@ -1339,6 +1349,21 @@ class EngineStateMachine:
         ))
         return True
 
+    def _note_park_cause(self, phase: PhaseDefinition, block_reason: str) -> None:
+        """Remember, for this run only, whether a phase parked just because no reviewer was available."""
+        if block_reason in REVIEWER_WAIT_BLOCK_REASONS:
+            self._reviewer_wait_parks.add(phase.id)
+        else:
+            self._reviewer_wait_parks.discard(phase.id)
+
+    def _parked_waiting_for_reviewer(self, phase: PhaseDefinition) -> bool:
+        """True when the phase's latest park in this run was only a wait for an independent reviewer.
+
+        The cause is taken from the review step's own block reason, never from saved rows or message text,
+        so an old BLOCKED row cannot hide a new failure and the wording of a reason cannot change the answer.
+        """
+        return phase.id in self._reviewer_wait_parks
+
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)
         self.events.emit(Event(
@@ -1471,6 +1496,7 @@ class EngineStateMachine:
         wt_dir = WORKTREE_ROOT / phase.id.replace("/", "_").replace("\\", "_")
         active_runner_name = "unknown"
         t0 = time.time()
+        self._reviewer_wait_parks.discard(phase.id)
 
         # Ensure a durable pipeline task + frozen requirement contract + lease exist before any worktree/push (AGENT_PIPELINE §3.1)
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)
@@ -2269,6 +2295,7 @@ class EngineStateMachine:
                         },
                         lease_token=lease_token,
                     )
+            self._note_park_cause(phase, ci_res.block_reason or "")
             self._park_phase(project.id, phase, reason=ci_res.detail,
                              next_step=ci_res.next_step or "Fix remaining CI or review failure")
             return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": ci_res.detail}
