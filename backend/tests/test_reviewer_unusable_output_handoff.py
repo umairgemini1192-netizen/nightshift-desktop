@@ -86,6 +86,42 @@ def test_the_kept_text_hides_secrets_and_keeps_stderr() -> None:
     assert "partial reply" in both and "usage limit reached" in both
 
 
+@pytest.mark.parametrize(
+    "leak, secret",
+    [
+        ('{"api_key": "sk_live_ABCDEF123456"}', "sk_live_ABCDEF123456"),
+        ("GITHUB_TOKEN=abc123XYZ789", "abc123XYZ789"),
+        ("OPENAI_API_KEY=zzTOPSECRETzz", "zzTOPSECRETzz"),
+        ("DB_PASSWORD: hunter2hunter2", "hunter2hunter2"),
+        ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", "eyJhbGciOiJIUzI1NiJ9"),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"),
+        ("key AIzaSyA1234567890abcdefghij", "AIzaSyA1234567890abcdefghij"),
+        ("opened C:/Users/Umair/project/file.py", "Umair"),
+        ("opened C:\\\\Users\\\\Umair\\\\file.py", "Umair"),
+        ("opened /home/umair/repo/file.py", "umair"),
+    ],
+)
+def test_more_secret_shapes_are_masked(leak: str, secret: str) -> None:
+    from nightshift.engine.ci import review_output_excerpt
+
+    assert secret not in review_output_excerpt(RunnerResult(rc=0, stdout=leak, stderr=""))
+
+
+def test_a_secret_cannot_survive_by_straddling_the_cut() -> None:
+    from nightshift.engine.ci import review_output_excerpt
+
+    padding = "x" * 1990
+    text = review_output_excerpt(RunnerResult(rc=0, stdout=padding + " GITHUB_TOKEN=ghp_abcdefghijklmnop1234 tail", stderr=""))
+    assert "ghp_abcdefghijklmnop" not in text and len(text) <= 2000
+
+
+def test_a_long_output_cannot_crowd_out_the_error_text() -> None:
+    from nightshift.engine.ci import review_output_excerpt
+
+    text = review_output_excerpt(RunnerResult(rc=1, stdout="y" * 5000, stderr="usage limit reached"))
+    assert "usage limit reached" in text
+
+
 @pytest.mark.asyncio
 async def test_an_engine_that_already_failed_is_never_asked_again(tmp_path: Path) -> None:
     codex_bad = FakeRunner(

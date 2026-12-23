@@ -101,3 +101,20 @@ async def test_a_git_login_failure_still_trips_the_breaker(tmp_path: Path) -> No
     engine = await _run_three(tmp_path, "Git pre-flight failed: git 401 bad credentials", False)
     assert engine.scheduler.circuit_breaker.is_tripped is True
     engine.store.close()
+
+
+def test_the_flag_never_leaks_into_a_later_low_disk_check(tmp_path: Path) -> None:
+    """Goes through the real pre_flight_checks: a network drop, then a phase that fails on disk space."""
+    store = Store(tmp_path / "leak.db")
+    store.migrate()
+    engine = _engine(store)
+    ok, _ = _git_state(engine, "Unknown (network)", "could not reach github.com")
+    assert ok is False and engine._preflight_network_down is True
+    with patch(
+        "nightshift.engine.state_machine.shutil.disk_usage",
+        return_value=(20 * 1024**3, 19 * 1024**3, 1 * 1024**3),  # only 1 GB free
+    ):
+        ok, msg = engine.pre_flight_checks(ProjectConfig(id="p", name="P", repo="o/r", local_path=Path("."), output_dir=Path(".")))
+    assert ok is False and "Low disk space" in msg
+    assert engine._preflight_network_down is False
+    store.close()

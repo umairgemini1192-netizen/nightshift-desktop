@@ -64,20 +64,32 @@ from nightshift.store import Store
 logger = logging.getLogger(__name__)
 
 _SECRET_PATTERNS = (
-    re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-|xox[abp]-|AKIA)[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"(?i)\b(?:bearer|token|password|secret|api[_-]?key)\b\s*[:=]?\s*\S+"),
+    # Well-known key shapes.
+    re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-|xox[abp]-|AKIA|AIza)[A-Za-z0-9_\-]{8,}"),
+    # name = value, name: value and "name": "value", including env-style names such as GITHUB_TOKEN or DB_PASSWORD.
+    re.compile(
+        r"""(?ix)["']?[\w-]*(?:token|password|passwd|secret|api[_-]?key|apikey|authorization|bearer|credential)[\w-]*["']?"""
+        r"""\s*[:=]?\s*(?:basic\s+|bearer\s+)?["']?[^\s"',;}]+"""
+    ),
     re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
-    re.compile(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\\s]+"),
+    # Windows user paths with either slash, and Unix home folders.
+    re.compile(r"(?i)[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\\/\s\"']+"),
+    re.compile(r"/(?:home|Users)/[^/\s\"']+"),
 )
 
 
 def review_output_excerpt(result: Any, limit: int = 2000) -> str:
-    """What a reviewer said, kept for diagnosis: stdout and stderr, with secret-like text masked."""
-    parts = [str(getattr(result, "stdout", "") or "").strip(), str(getattr(result, "stderr", "") or "").strip()]
-    text = " | ".join(p for p in parts if p)[:limit]
+    """What a reviewer said, kept for diagnosis: stdout and stderr, with secret-like text masked.
+
+    Masking runs on the whole text before it is cut, so a secret cannot survive by straddling the cut.
+    The error output is kept first (it is usually short) so a long normal output cannot crowd it out.
+    """
+    stderr = str(getattr(result, "stderr", "") or "").strip()
+    stdout = str(getattr(result, "stdout", "") or "").strip()
+    text = " | ".join(part for part in (stderr[: limit // 4], stdout) if part)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("[hidden]", text)
-    return text
+    return text[:limit]
 
 
 # How many other independent reviewers a review may be handed to when one gives no usable output.

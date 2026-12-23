@@ -572,6 +572,7 @@ class EngineStateMachine:
 
     def pre_flight_checks(self, project: ProjectConfig) -> tuple[bool, str]:
         """Verify disk space, git/gh auth, network reachability, and repo state (BLUEPRINT 5d)."""
+        self._preflight_network_down = False  # only the git check below may set it for this call
         # 1. Disk space (> 5 GB free)
         try:
             total, used, free = shutil.disk_usage(project.local_path if project.local_path.exists() else Path("."))
@@ -581,7 +582,6 @@ class EngineStateMachine:
             pass
 
         # 2. Network and VCS health
-        self._preflight_network_down = False
         git_stat = self.logins.check_tool("git", repo=project.repo, force=True)
         if git_stat.state in ("Logged out", "Unknown (network)"):
             self._preflight_network_down = git_stat.state == "Unknown (network)"
