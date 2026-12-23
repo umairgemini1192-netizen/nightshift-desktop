@@ -247,3 +247,83 @@ def test_bridge_and_digest_expose_phase_log_and_weekly_report(store, tmp_path):
     assert "## Phase Run Log" in digest_text
     assert "## Weekly Top Halt Causes" in digest_text
     assert "quota_exhausted" in digest_text
+
+
+def test_weekly_halt_report_colon_in_title_and_repark_no_double_count(store):
+    now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    parked_at = now - timedelta(minutes=10)
+    bus = EventBus(store)
+    # ph-1 has title 'Phase 1: Backend' (contains a colon); park it once with finished_at cleared.
+    with store.connection:
+        store.connection.execute("UPDATE phases SET status = 'parked', finished_at = NULL WHERE id = 'ph-1'")
+        store.connection.execute("UPDATE phases SET status = 'pending', finished_at = NULL WHERE id = 'ph-2'")
+    store.park_phase("ph-1", reason="ci_test_failure: unit tests failed", next_step="Fix tests")
+    bus.emit(
+        Event(
+            kind="phase.parked",
+            plain_text="Parked Phase 1: Backend: ci_test_failure: unit tests failed",
+            level="warn",
+            phase_id="ph-1",
+            ts=_ts(parked_at),
+        )
+    )
+    # Simulate stacked-children re-parking >60s after the original park event without a new halt event.
+    with store.connection:
+        store.connection.execute(
+            "UPDATE parked SET parked_at = ? WHERE phase_id = 'ph-1'",
+            (_ts(parked_at + timedelta(minutes=5)),),
+        )
+
+    report = weekly_halt_report(store, project_id="proj-1", days=7, now=now)
+    assert report["total_halts"] == 1
+    assert len(report["causes"]) == 1
+    assert report["causes"][0]["cause"] == "ci_test_failure"
+    assert report["causes"][0]["count"] == 1
+
+
+def test_weekly_halt_report_classifies_review_p1_and_excludes_stop_flag(store):
+    now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    bus = EventBus(store)
+    # ph-1: blocked by unresolved P1 review findings
+    with store.connection:
+        store.connection.execute("UPDATE phases SET status = 'parked', finished_at = NULL WHERE id = 'ph-1'")
+        store.connection.execute(
+            "UPDATE tasks SET status = 'BLOCKED', block_reason = 'unresolved_p1_findings' WHERE id = 'task-1'"
+        )
+        store.connection.execute(
+            "INSERT INTO task_transitions (task_id, from_status, to_status, idempotency_key, reason, actor, created_at) "
+            "VALUES ('task-1', 'REVIEWING', 'BLOCKED', 'k-p1', 'Unresolved [P1] findings remain after review-fix.', 'engine', ?)",
+            (_ts(now - timedelta(minutes=5)),),
+        )
+    store.park_phase("ph-1", reason="Unresolved [P1] findings remain after review-fix.", next_step="Fix P1")
+    bus.emit(
+        Event(
+            kind="phase.parked",
+            plain_text="Parked Phase 1: Backend: Unresolved [P1] findings remain after review-fix.",
+            level="warn",
+            phase_id="ph-1",
+            ts=_ts(now - timedelta(minutes=5)),
+        )
+    )
+
+    # ph-2: parked by deliberate owner STOP.flag
+    store.park_phase("ph-2", reason="stopped by STOP.flag", next_step="Remove STOP.flag and resume")
+    bus.emit(
+        Event(
+            kind="phase.parked",
+            plain_text="Parked Phase 2: Frontend: stopped by STOP.flag",
+            level="warn",
+            phase_id="ph-2",
+            ts=_ts(now - timedelta(minutes=3)),
+        )
+    )
+
+    records = phase_run_records(store, project_id="proj-1")
+    by_id = {r["phase_id"]: r for r in records}
+    assert by_id["ph-1"]["halt_category"] == "review_p1"
+    assert by_id["ph-2"]["halt_category"] == "owner_stop"
+
+    report = weekly_halt_report(store, project_id="proj-1", days=7, now=now)
+    assert report["total_halts"] == 1
+    assert [c["cause"] for c in report["causes"]] == ["review_p1"]
+    assert report["causes"][0]["count"] == 1

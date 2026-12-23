@@ -158,10 +158,12 @@ _SPECIFIC_ALIASES = {
                  'evidence_body_failed', 'evidence_rerun_failed', 'evidence_step_failed', 'pr_reconcile_blocked',
                  'ambiguous_remote_operation'),
     'quota': ('quota_waiting', 'no_fixer_available'),
+    'review_p1': ('unresolved_p1_findings',),
     'invalid_output': ('invalid_review_output',),
     'merge_conflict': ('base_branch_moved',),
 }
 _TEXT_RULES = (
+    ('review_p1', ('unresolved [p1]', 'unresolved p1', 'blocking [p1]')),
     ('invalid_output', ('not valid json', 'output invalid', 'output is not valid')),
     ('gate_blocked', ('independent reviewer', 'ci evidence rejected', 'owner approval')),
     ('quota', ('token budget exceeded', 'budget exceeded', 'no eligible engine', 'cooling down')),
@@ -502,6 +504,9 @@ def _classify_halt_reason(reason: str) -> str:
     text = str(reason or '').strip()
     if not text:
         return 'unclassified'
+    lowered = text.casefold()
+    if 'stop.flag' in lowered or lowered == 'owner_pause':
+        return 'owner_stop'
     category = classify_error(text)
     if category != 'unclassified':
         return category
@@ -657,6 +662,14 @@ def _phase_record_from_store(
                 halt_category = str(last_err.get('error_type') or '')
         if halt_cause and (not halt_category or halt_category == 'unclassified'):
             classified = _classify_halt_reason(halt_cause)
+            if classified == 'unclassified':
+                for t in reversed(tasks):
+                    br = str(t.get('block_reason') or '').strip()
+                    if br:
+                        br_cat = _classify_halt_reason(br)
+                        if br_cat != 'unclassified':
+                            classified = br_cat
+                            break
             if classified != 'unclassified':
                 halt_category = classified
             elif incidents and incidents[0].get('category'):
@@ -848,18 +861,22 @@ def weekly_halt_report(
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = ref_now - timedelta(days=max(1, days))
 
-    phase_project_map = {
-        str(r['id']): str(r['project_id'])
-        for r in store.connection.execute(
-            'SELECT ph.id, pl.project_id FROM phases ph JOIN plans pl ON ph.plan_id = pl.id'
-        )
-    }
+    phase_project_map: dict[str, str] = {}
+    phase_title_map: dict[str, str] = {}
+    for r in store.connection.execute(
+        'SELECT ph.id, ph.title, pl.project_id FROM phases ph JOIN plans pl ON ph.plan_id = pl.id'
+    ):
+        pid_key = str(r['id'])
+        phase_project_map[pid_key] = str(r['project_id'] or '')
+        phase_title_map[pid_key] = str(r['title'] or '')
 
     counts: dict[str, int] = {}
     phases_by_cause: dict[str, set[str]] = {}
     recorded_halts: list[tuple[str, str, datetime]] = []
 
     def _add_halt(pid: str, category: str, ts_dt: datetime, *, dedupe_seconds: float = 0.0) -> None:
+        if category == 'owner_stop':
+            return
         if dedupe_seconds > 0.0 and pid:
             for prev_pid, prev_cat, prev_dt in recorded_halts:
                 if prev_pid == pid and prev_cat == category and abs((ts_dt - prev_dt).total_seconds()) <= dedupe_seconds:
@@ -872,7 +889,7 @@ def weekly_halt_report(
     # 1. Actual task block/failure transitions inside the window.
     for row in store.connection.execute(
         """
-        SELECT tt.reason, tt.created_at, t.phase_id, pl.project_id
+        SELECT tt.reason, tt.created_at, t.phase_id, t.block_reason, pl.project_id
         FROM task_transitions tt
         JOIN tasks t ON tt.task_id = t.id
         JOIN plans pl ON t.plan_id = pl.id
@@ -893,6 +910,8 @@ def weekly_halt_report(
         if ts_dt < cutoff or ts_dt > ref_now:
             continue
         category = _classify_halt_reason(str(row['reason'] or ''))
+        if category == 'unclassified' and row['block_reason']:
+            category = _classify_halt_reason(str(row['block_reason'] or ''))
         _add_halt(str(row['phase_id'] or ''), category, ts_dt)
 
     # 2. Explicit phase halt events (phase.parked / phase.blocked / phase.failed) inside the window.
@@ -918,7 +937,11 @@ def weekly_halt_report(
         if ts_dt < cutoff or ts_dt > ref_now:
             continue
         reason_text = str(row['plain_text'] or '').strip()
-        if reason_text.startswith('Parked ') and ':' in reason_text:
+        phase_title = phase_title_map.get(pid, '')
+        exact_prefix = f"Parked {phase_title}: " if phase_title else ''
+        if exact_prefix and reason_text.startswith(exact_prefix):
+            reason_text = reason_text[len(exact_prefix):].strip()
+        elif reason_text.startswith('Parked ') and ':' in reason_text:
             reason_text = reason_text.split(':', 1)[1].strip()
         category = _classify_halt_reason(reason_text)
         _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
@@ -940,13 +963,9 @@ def weekly_halt_report(
             continue
         pid = str(rec['phase_id'])
         category = rec.get('halt_category') or _classify_halt_reason(rec['halt_cause'])
-        parked_row = store.get_parked(pid)
         if any(prev_pid == pid and prev_cat == category for prev_pid, prev_cat, _ in recorded_halts):
-            if parked_row is None:
-                continue
-            _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
-        else:
-            _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
+            continue
+        _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
 
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:3]
     causes: list[dict[str, Any]] = []
