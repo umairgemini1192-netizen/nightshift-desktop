@@ -664,15 +664,14 @@ class CiPipelineManager:
         if not note:
             return
         noted = self.__dict__.setdefault("_below_bar_noted", set())
-        key = (pr_number, head_sha)
+        key = (repo, pr_number, head_sha)
         if key in noted:
             return
-        noted.add(key)
         comment = getattr(self.vcs, "comment_on_pr", None)
         posted = False
         if callable(comment):
             body = (
-                f"Night-Shift note: this review was done by {reviewer}, which is below the usual reliability bar "
+                f"Night-Shift note: this review is being done by {reviewer}, which is below the usual reliability bar "
                 f"for this kind of change. {note} The review still follows every other rule "
                 "(independent of the authors, exact commit).\n\n---\n_Posted by Night-Shift_"
             )
@@ -680,6 +679,8 @@ class CiPipelineManager:
                 posted = bool(comment(repo, pr_number, body))
             except Exception as exc:
                 logger.warning("Could not post the reviewer note on PR #%s: %s", pr_number, exc)
+        if posted:
+            noted.add(key)
         self.events.emit(Event(
             kind="review.below_bar",
             plain_text=f"{reviewer} reviews below the usual bar. " + ("Noted on the PR." if posted else "Could not note it on the PR."),

@@ -104,20 +104,8 @@ def _engine(store: Store) -> EngineStateMachine:
     return EngineStateMachine(store, EventBus(store), QuotaLedger(store), vcs=FakeGitGh(), runners={})
 
 
-def _park_task(
-    store: Store, phase_id: str, branch: str, block_reason: str,
-    parked_reason: str = "No independent reviewer is available for this exact head",
-) -> PhaseDefinition:
-    store.create_project("proj", "P", "o/r", "/tmp")
-    store.create_plan("plan", "proj", "Plan")
-    store.upsert_phase(phase_id, "plan", "Phase", branch)
-    store.create_task_with_contract(task_id=f"task-{phase_id}", phase_id=phase_id, plan_id="plan", title="T", branch=branch)
-    with store._conn:
-        store._conn.execute(
-            "UPDATE tasks SET status = 'BLOCKED', block_reason = ? WHERE id = ?", (block_reason, f"task-{phase_id}"),
-        )
-    store.park_phase(phase_id, reason=parked_reason, next_step="Wait for a reviewer")
-    return PhaseDefinition(id=phase_id, title="Phase", branch=branch)
+def _phase(phase_id: str = "w1") -> PhaseDefinition:
+    return PhaseDefinition(id=phase_id, title="Phase", branch=f"feat/{phase_id}")
 
 
 def test_every_reviewer_wait_reason_is_not_a_failure(tmp_path: Path) -> None:
@@ -125,17 +113,38 @@ def test_every_reviewer_wait_reason_is_not_a_failure(tmp_path: Path) -> None:
     for reason in sorted(REVIEWER_WAIT_BLOCK_REASONS):
         with _store(tmp_path / reason) as store:
             engine = _engine(store)
-            phase = _park_task(store, "w1", "feat/w1", reason)
+            phase = _phase()
+            engine._note_park_cause(phase, reason)
             assert engine._parked_waiting_for_reviewer(phase) is True, reason
 
 
-def test_a_stale_reviewer_block_cannot_hide_a_new_failure(tmp_path: Path) -> None:
+def test_real_failures_still_count(tmp_path: Path) -> None:
     with _store(tmp_path) as store:
         engine = _engine(store)
-        phase = _park_task(
-            store, "s1", "feat/s1", "no_independent_reviewer", parked_reason="Diff guard failed: files outside the allowed list",
-        )
+        phase = _phase("f1")
+        for reason in ("diff_guard_failed", "review_rejected", "ci_failed", ""):
+            engine._note_park_cause(phase, reason)
+            assert engine._parked_waiting_for_reviewer(phase) is False, reason
+        assert engine._parked_waiting_for_reviewer(_phase("never-parked")) is False
+
+
+def test_a_later_real_failure_replaces_an_earlier_reviewer_wait(tmp_path: Path) -> None:
+    with _store(tmp_path) as store:
+        engine = _engine(store)
+        phase = _phase("s1")
+        engine._note_park_cause(phase, "no_independent_reviewer")
+        assert engine._parked_waiting_for_reviewer(phase) is True
+        engine._note_park_cause(phase, "diff_guard_failed")  # the retry failed for a real reason
         assert engine._parked_waiting_for_reviewer(phase) is False
+
+
+def test_the_real_codex_wait_wording_does_not_matter(tmp_path: Path) -> None:
+    """The cause comes from the block reason, not from the park message, so any wording is covered."""
+    with _store(tmp_path) as store:
+        engine = _engine(store)
+        phase = _phase("c1")
+        engine._note_park_cause(phase, "codex_review_required")
+        assert engine._parked_waiting_for_reviewer(phase) is True
 
 
 def test_the_below_bar_note_is_posted_once_per_head(tmp_path: Path) -> None:
@@ -149,8 +158,10 @@ def test_the_below_bar_note_is_posted_once_per_head(tmp_path: Path) -> None:
         ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")
         ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")  # same head: no second comment
         assert len(vcs.pr_comments) == 1
-        number, body = vcs.pr_comments[0]
-        assert number == 7 and "below the usual reliability bar" in body and "claude (60%)" in body
+        number, body, repo = vcs.pr_comments[0]
+        assert number == 7 and repo == "o/r"
+        assert "below the usual reliability bar" in body and "claude (60%)" in body
+        assert "is being done by claude" in body
         ci._note_reviewer_below_bar("o/r", 7, "sha2", "claude")  # a new head gets its own note
         assert len(vcs.pr_comments) == 2
         kinds = [e["kind"] for e in store.list_events(limit=-1)]
@@ -168,16 +179,55 @@ def test_no_note_when_the_reviewer_is_above_the_bar(tmp_path: Path) -> None:
         assert not getattr(vcs, "pr_comments", [])
 
 
-def test_real_failures_still_count(tmp_path: Path) -> None:
-    with _store(tmp_path) as store:
-        engine = _engine(store)
-        phase = _park_task(store, "f1", "feat/f1", "diff_guard_failed")
-        assert engine._parked_waiting_for_reviewer(phase) is False
-        assert engine._parked_waiting_for_reviewer(PhaseDefinition(id="none", title="x", branch="feat/none")) is False
-
-
 def test_breaker_still_trips_on_three_counted_parks() -> None:
     breaker = CircuitBreaker()
     for _ in range(3):
         breaker.record_phase_result(parked=True)
     assert breaker.is_tripped
+
+
+def test_comment_on_pr_runs_gh_safely(monkeypatch) -> None:
+    from nightshift.engine import vcs as vcs_module
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return 0, "", "", False
+
+    monkeypatch.setattr(vcs_module, "run_subprocess_with_timeout", fake_run)
+    client = vcs_module.SubprocessGitGh()
+    assert client.comment_on_pr("o/r", 7, "hello; rm -rf /") is True
+    assert calls[0][:3] == ["gh", "pr", "comment"]
+    assert calls[0][-2:] == ["--", "7"]  # the number is after --, and the body is one argument
+    assert "hello; rm -rf /" in calls[0]
+
+    assert client.comment_on_pr("o/r", 0, "x") is False
+    assert client.comment_on_pr("o/r", -3, "x") is False
+    assert client.comment_on_pr("o/r", "7; x", "x") is False  # type: ignore[arg-type]
+    assert len(calls) == 1  # refused numbers never reach gh
+
+    monkeypatch.setattr(vcs_module, "run_subprocess_with_timeout", lambda cmd, **k: (1, "", "not found", False))
+    assert client.comment_on_pr("o/r", 7, "x") is False
+
+    def boom(cmd, **k):
+        raise OSError("gh missing")
+
+    monkeypatch.setattr(vcs_module, "run_subprocess_with_timeout", boom)
+    assert client.comment_on_pr("o/r", 7, "x") is False
+
+
+def test_a_failed_post_is_retried_on_the_next_try(tmp_path: Path) -> None:
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.scheduler import Scheduler
+
+    with _store(tmp_path) as store:
+        vcs = FakeGitGh()
+        results = iter([False, True])
+        vcs.comment_on_pr = lambda repo, n, body: next(results)  # type: ignore[method-assign]
+        ci = CiPipelineManager(vcs, store, Scheduler(store, QuotaLedger(store)), runners={})
+        ci.last_reviewer_below_bar = "note"
+        ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")  # refused: not remembered
+        ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")  # retried and accepted
+        ci._note_reviewer_below_bar("o/r", 7, "sha1", "claude")  # now remembered: no third call
+        assert next(results, "done") == "done"

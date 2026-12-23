@@ -1052,7 +1052,7 @@ class Router:
             below_bar = norm_role == "reviewer" and norm_risk in ("high_risk", "governance")
             if below_bar:
                 warning_msg = (
-                    f"No independent engine reached {thresh:.0%} for {norm_role}/{norm_risk}; "
+                    f"No independent reviewer reached the {thresh:.0%} reliability bar; "
                     f"{chosen['eng_id']} ({chosen['effective_rate']:.0%}) reviews instead because it did not write this branch."
                 )
                 reason = warning_msg
