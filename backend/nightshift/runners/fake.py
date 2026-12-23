@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from nightshift.runners.base import RunnerResult
 
@@ -72,6 +73,67 @@ class FakeRunner:
         return cls(
             name=name,
             responses=[RunnerResult(rc=rc, stdout="", stderr=stderr)],
+        )
+
+    @classmethod
+    def ci_stuck_pending(
+        cls,
+        name: str = "fake",
+        *,
+        vcs: Any | None = None,
+        branch: str = "feat/p1",
+        pr_number: int = 101,
+        head_sha: str | None = None,
+        stdout: str = "Committed changes; waiting on CI.",
+    ) -> FakeRunner:
+        """Script a scenario where the PR's CI checks remain pending past the watch limit."""
+        def _on_call(_prompt: str, _workdir: Path, _model: str | None, _effort: str) -> None:
+            if vcs is None:
+                return
+            if vcs.find_open_pr("", branch) is None:
+                kwargs: dict[str, Any] = {"number": pr_number}
+                if head_sha is not None:
+                    kwargs["head_sha"] = head_sha
+                vcs.add_pr(branch, **kwargs)
+            vcs.ci_stuck_pending.add(pr_number)
+
+        return cls(
+            name=name,
+            responses=[RunnerResult(rc=0, stdout=stdout, stderr="")],
+            on_call=_on_call,
+        )
+
+    @classmethod
+    def branch_behind_main(
+        cls,
+        name: str = "fake",
+        *,
+        vcs: Any | None = None,
+        branch: str = "feat/p1",
+        pr_number: int = 101,
+        head_sha: str | None = None,
+        new_main_sha: str = "sha_main_moved_001",
+        stdout: str = "Committed changes; opening PR.",
+    ) -> FakeRunner:
+        """Script a scenario where main advances while CI runs, leaving the branch behind main."""
+        def _on_call(_prompt: str, _workdir: Path, _model: str | None, _effort: str) -> None:
+            if vcs is None:
+                return
+            if vcs.find_open_pr("", branch) is None:
+                kwargs: dict[str, Any] = {"number": pr_number}
+                if head_sha is not None:
+                    kwargs["head_sha"] = head_sha
+                vcs.add_pr(branch, **kwargs)
+
+            def _advance_main() -> None:
+                vcs.branches["main"] = new_main_sha
+
+            vcs.ci_poll_steps[pr_number] = [_advance_main]
+
+        return cls(
+            name=name,
+            responses=[RunnerResult(rc=0, stdout=stdout, stderr="")],
+            on_call=_on_call,
         )
 
     async def run(
