@@ -392,6 +392,7 @@ class CiPipelineManager:
         active_engine: str,
         contributing_providers: set[str],
         risk_class: str,
+        should_stop: Callable[[], bool] | None = None,
     ) -> EvidenceOutcome:
         """Run the evidence step for ``head`` (see ``ui_evidence``)."""
         checks = self.vcs.get_commit_ci_checks(repo, head, branch=branch)
@@ -405,6 +406,12 @@ class CiPipelineManager:
             last_verdict: LookVerdict | None = None
 
             while True:
+                if should_stop is not None and should_stop():
+                    return LookVerdict(
+                        approved=False,
+                        reviewer_engine=prev_engine or "",
+                        error="stopped by STOP.flag",
+                    )
                 if not self.scheduler.has_run_budget_remaining():
                     return LookVerdict(
                         approved=False,
@@ -527,6 +534,7 @@ class CiPipelineManager:
         all_contributing_providers: set[str],
         before_push: Callable[[], None] | None,
         record_ledger: bool,
+        should_stop: Callable[[], bool] | None = None,
     ) -> tuple[bool, str, str, str]:
         """Run the review-fix step with bounded failover across available engines."""
         failed_fixers: set[str] = set()
@@ -534,6 +542,8 @@ class CiPipelineManager:
         max_attempts = max(len(self.runners), len(self.store.list_engines()), 1) + 1
 
         for _ in range(max_attempts):
+            if should_stop is not None and should_stop():
+                return False, active_engine, "stopped by STOP.flag", "stop_flag"
             if not self.scheduler.has_run_budget_remaining():
                 return (
                     False,
@@ -627,6 +637,8 @@ class CiPipelineManager:
             )
             return True, active_engine, "", ""
 
+        if should_stop is not None and should_stop():
+            return False, active_engine, "stopped by STOP.flag", "stop_flag"
         return False, active_engine, "No engine available for review fix.", "no_fixer_available"
 
     def save_stall_lesson(
@@ -1021,6 +1033,7 @@ class CiPipelineManager:
                     phase_id=phase_id, phase_title=phase_title, branch=branch, head=checked_sha,
                     task_id=task_id_val, failure=failure, active_engine=active_engine,
                     contributing_providers=all_contributing_providers, risk_class=base_risk_for_routing,
+                    should_stop=should_stop,
                 )
                 self.events.emit(Event(kind="ci.evidence", phase_id=phase_id, plain_text=outcome.detail,
                                        payload={"outcome": outcome.kind, "head": checked_sha}))
@@ -1439,8 +1452,11 @@ class CiPipelineManager:
                                 all_contributing_providers=all_contributing_providers,
                                 before_push=before_push,
                                 record_ledger=True,
+                                should_stop=should_stop,
                             )
                             if not fix_ok:
+                                if fix_block == "stop_flag":
+                                    return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                                 return CiWatchResult(
                                     passed=False,
                                     rounds_used=round_num,
@@ -1506,7 +1522,7 @@ class CiPipelineManager:
                             )
                             prompt_path.write_text(fix_review_prompt, encoding="utf-8")
 
-                            fix_ok, active_engine, fix_err, _fix_block = await self._run_review_fix_with_failover(
+                            fix_ok, active_engine, fix_err, fix_block = await self._run_review_fix_with_failover(
                                 phase_id=phase_id,
                                 branch=branch,
                                 round_num=round_num,
@@ -1520,8 +1536,11 @@ class CiPipelineManager:
                                 all_contributing_providers=all_contributing_providers,
                                 before_push=before_push,
                                 record_ledger=False,
+                                should_stop=should_stop,
                             )
                             if not fix_ok:
+                                if fix_block == "stop_flag":
+                                    return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                                 return CiWatchResult(passed=False, rounds_used=round_num, detail=fix_err, last_engine=active_engine, review_findings=review_findings, contributing_engines=list(contributing_engines))
                             # Re-verify CI after review fix
                             continue
@@ -1644,6 +1663,7 @@ class CiPipelineManager:
                     task_id=task_id_val,
                     risk_class=base_risk_for_routing,
                     job_name=f"PR #{pr_number} CI",
+                    should_stop=should_stop,
                 )
                 triage_block = f"\n\nStage 4 Triage Summary (<= 10 lines):\n{triage_res.render()}\n"
 

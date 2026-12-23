@@ -568,3 +568,219 @@ def test_stop_flag_exits_supervisor_and_clears_restart_active_when_blocked(tmp_p
         assert not bridge._run_thread.is_alive()
         assert execute_calls == 1
         assert store.get_setting("restart.active", "") == ""
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_review_fix_failover_stops_without_dispatching_next_engine(tmp_path: Path) -> None:
+    """STOP.flag appearing during a failing review fixer stops failover before dispatching another engine."""
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.scheduler import Scheduler
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.upsert_engine("agy", "agy", "", enabled=1)
+        store.upsert_engine("gemini", "gemini", "", enabled=1)
+
+        stopped = False
+
+        def fail_and_set_flag(*_args) -> None:
+            nonlocal stopped
+            stopped = True
+
+        agy = FakeRunner(name="agy", responses=[RunnerResult(rc=1, stdout="", stderr="fixer failed")], on_call=fail_and_set_flag)
+        gemini = FakeRunner(name="gemini", responses=[RunnerResult(rc=0, stdout="ok", stderr="")])
+
+        events = EventBus(store)
+        quota = QuotaLedger(store)
+        runners = {"agy": agy, "gemini": gemini}
+        scheduler = Scheduler(store, quota, runners=runners)
+        vcs = FakeGitGh()
+        ci = CiPipelineManager(vcs=vcs, store=store, scheduler=scheduler, runners=runners, event_bus=events)
+
+        wt_dir = tmp_path / "wt"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        contributing: list[str] = ["codex"]
+        providers: set[str] = {"openai"}
+
+        ok, final_engine, err, block = await ci._run_review_fix_with_failover(
+            phase_id="p1",
+            branch="feat/p1",
+            round_num=0,
+            worktree_dir=wt_dir,
+            fix_review_prompt="Fix [P1] issue",
+            active_engine="agy",
+            task_id_val=None,
+            risk_class="business_logic",
+            allowed_runner_ids={"agy", "gemini"},
+            contributing_engines=contributing,
+            all_contributing_providers=providers,
+            before_push=None,
+            record_ledger=False,
+            should_stop=lambda: stopped,
+        )
+
+        assert ok is False
+        assert final_engine == "agy"
+        assert err == "stopped by STOP.flag"
+        assert block == "stop_flag"
+        assert len(agy.calls) == 1
+        assert len(gemini.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_look_reviewer_failover_stops_without_next_reviewer(tmp_path: Path) -> None:
+    """STOP.flag appearing during a failing look reviewer stops failover before starting another reviewer."""
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.ci_recovery import FailureClass
+    from nightshift.engine.scheduler import Scheduler
+    from nightshift.engine.ui_evidence import EvidenceOutcome
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.upsert_engine("agy", "agy", "", enabled=1)
+        store.upsert_engine("codex", "codex", "", enabled=1)
+        store.upsert_engine("gemini", "gemini", "", enabled=1)
+
+        stopped = False
+
+        def fail_and_set_flag(*_args) -> None:
+            nonlocal stopped
+            stopped = True
+
+        codex = FakeRunner(name="codex", responses=[RunnerResult(rc=1, stdout="", stderr="timeout")], on_call=fail_and_set_flag)
+        gemini = FakeRunner(name="gemini", responses=[RunnerResult(rc=0, stdout='{"approved": true}', stderr="")])
+
+        events = EventBus(store)
+        quota = QuotaLedger(store)
+        runners = {"agy": FakeRunner(name="agy"), "codex": codex, "gemini": gemini}
+        scheduler = Scheduler(store, quota, runners=runners)
+        vcs = FakeGitGh()
+        ci = CiPipelineManager(vcs=vcs, store=store, scheduler=scheduler, runners=runners, event_bus=events)
+
+        wt_dir = tmp_path / "wt"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        captured_verdict = None
+
+        async def fake_recover_ui_evidence(**kwargs):
+            nonlocal captured_verdict
+            look_reviewer = kwargs["look_reviewer"]
+            captured_verdict = await look_reviewer(wt_dir, "HomeScreen")
+            return EvidenceOutcome("park", captured_verdict.error or "stopped", block_reason="look_review_failed")
+
+        with patch("nightshift.engine.ci.recover_ui_evidence", side_effect=fake_recover_ui_evidence):
+            outcome = await ci.recover_evidence(
+                repo="o/r",
+                local_repo=tmp_path,
+                worktree_dir=wt_dir,
+                pr_number=10,
+                phase_id="p1",
+                phase_title="Phase One",
+                branch="feat/p1",
+                head="abc1234",
+                task_id=None,
+                failure=FailureClass(kind="evidence_only", evidence=[]),
+                active_engine="agy",
+                contributing_providers={"google"},
+                risk_class="business_logic",
+                should_stop=lambda: stopped,
+            )
+
+        assert outcome.kind == "park"
+        assert captured_verdict is not None
+        assert captured_verdict.approved is False
+        assert captured_verdict.error == "stopped by STOP.flag"
+        assert len(codex.calls) == 1
+        assert len(gemini.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_transient_park_retry_emits_run_stopped_and_inconclusive(tmp_path: Path) -> None:
+    """_retry_transient_parks handles row['stop_flag'] with INCONCLUSIVE recovery and run.stopped (no run.finished)."""
+    from nightshift.engine.state_machine import TRANSIENT_PARK_PREFIXES
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="pending")
+
+        vcs = FakeGitGh()
+        events = EventBus(store)
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(store, events, quota, vcs=vcs, runners={"agy": FakeRunner(name="agy")}, login_checker=logins)
+        engine._wait_step_seconds = 0.01
+        engine._park_retry_delays = (0.01,)
+
+        exec_calls = 0
+        transient_reason = f"{TRANSIENT_PARK_PREFIXES[0]} temporary hiccup"
+
+        async def fake_execute_phase(_project, phase, _plan_id, _base_branch, **_kwargs):
+            nonlocal exec_calls
+            exec_calls += 1
+            if exec_calls == 1:
+                engine._park_phase(project.id, phase, reason=transient_reason, next_step="Retry")
+                return {"phase_id": phase.id, "status": "PARKED", "detail": transient_reason}
+            return {"phase_id": phase.id, "status": "PARKED", "detail": STOP_FLAG_REASON, "stop_flag": True}
+
+        engine._execute_phase = fake_execute_phase  # type: ignore[method-assign]
+        keep_blocked_calls: list[str] = []
+        engine._keep_retried_task_blocked = lambda phase: keep_blocked_calls.append(phase.id)  # type: ignore[method-assign]
+
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True)]
+
+        await engine.execute_plan(project, phases, plan_id="plan-1")
+
+        assert exec_calls == 2
+        emitted = [e["kind"] for e in store.list_events(limit=50)]
+        assert "run.stopped" in emitted
+        assert "run.finished" not in emitted
+        assert keep_blocked_calls == []
+        attempts = store._conn.execute("SELECT status FROM recovery_attempts WHERE phase_id = ?", ("p1",)).fetchall()
+        assert attempts
+        assert attempts[0]["status"] == "INCONCLUSIVE"
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_triage_stage_stops_without_trying_next_candidate(tmp_path: Path) -> None:
+    """run_triage_stage stops before trying the next small_job_ladder candidate once STOP.flag appears."""
+    from nightshift.engine.pipeline_triage import run_triage_stage
+    from nightshift.engine.router import Router
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.upsert_engine("qwen", "qwen", "", enabled=1)
+        store.upsert_engine("deepseek", "deepseek", "", enabled=1)
+        store.set_setting("pipeline.small_job_ladder", json.dumps(["qwen", "deepseek"]))
+
+        stopped = False
+
+        def fail_and_set_flag(*_args) -> None:
+            nonlocal stopped
+            stopped = True
+
+        qwen = FakeRunner(name="qwen", responses=[RunnerResult(rc=1, stdout="bad output", stderr="")], on_call=fail_and_set_flag)
+        deepseek = FakeRunner(name="deepseek", responses=[RunnerResult(rc=0, stdout="ROOT_CAUSE: x\nFILE_LINE: a.py:1\nSUGGESTED_FIX: y", stderr="")])
+        runners = {"qwen": qwen, "deepseek": deepseek}
+        router = Router(store, QuotaLedger(store), runners=runners)
+
+        summary = await run_triage_stage(
+            failing_log="AssertionError: boom at a.py:1",
+            workdir=tmp_path,
+            runners=runners,
+            store=store,
+            router=router,
+            should_stop=lambda: stopped,
+        )
+
+        assert len(qwen.calls) == 1
+        assert len(deepseek.calls) == 0
+        assert summary.engine_id == "fallback"

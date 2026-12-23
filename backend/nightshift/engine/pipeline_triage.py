@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from nightshift.clock import active_time
 from nightshift.engine.pipeline_contracts import provider_for_engine
@@ -259,6 +259,7 @@ async def run_triage_stage(
     risk_class: str = "business_logic",
     job_name: str = "CI",
     timeout_seconds: int = 120,
+    should_stop: Callable[[], bool] | None = None,
 ) -> TriageSummary:
     """Execute Stage 4 TRIAGE on ``small_job_ladder`` with strict routing safeguards.
 
@@ -287,6 +288,8 @@ async def run_triage_stage(
     excluded_candidates: set[str] = set()
 
     while remaining_allowed:
+        if should_stop is not None and should_stop():
+            break
         route = effective_router.route_pipeline_task(
             task_id=task_id,
             role="triage",

@@ -1139,6 +1139,24 @@ class EngineStateMachine:
                 finally:
                     self._phase_task = None
                 summary_rows.append(row)
+                if row.get("stop_flag"):
+                    self.recovery.finish(
+                        retry_attempt,
+                        "INCONCLUSIVE",
+                        evidence=str(row.get("detail") or "stopped by STOP.flag"),
+                    )
+                    self.events.emit(Event(
+                        kind="run.stopped",
+                        plain_text=(
+                            f"Stopped cleanly after {phase.title} because STOP.flag is in the Night-Shift data folder. "
+                            "Remove STOP.flag and start or resume manually."
+                        ),
+                        level="info",
+                        phase_id=phase.id,
+                        payload={"project_id": project.id, "stop_flag": True},
+                    ))
+                    self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
+                    return True
                 merged = row["status"] in ("COMPLETED", "MERGED") and bool(self.vcs.find_merged_pr(project.repo, phase.branch))
                 self._finish_retry_attempt(retry_attempt, row, merged)
                 if row["status"] == "PAUSED":
