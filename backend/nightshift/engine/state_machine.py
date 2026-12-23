@@ -109,6 +109,13 @@ TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "invalid_review_output",
     "base_branch_moved",
 })
+# Parks that only mean "no independent reviewer is free right now". They are not failures, so they never
+# count toward the circuit breaker and never stop other independent phases from running.
+REVIEWER_WAIT_BLOCK_REASONS: frozenset[str] = frozenset({
+    "no_independent_reviewer",
+    "codex_review_required",
+    "no_look_reviewer",
+})
 # Retries that first bring the branch up to date with main (docs/STOP_AUDIT.md M4).
 REFRESH_FROM_MAIN_BLOCK_REASONS: frozenset[str] = frozenset({"base_branch_moved"})
 
@@ -883,7 +890,8 @@ class EngineStateMachine:
                     self.scheduler.circuit_breaker.record_phase_result(parked=False)
                 elif row["status"] == "PARKED":
                     parked_ids.add(phase.id)
-                    self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                    if not self._parked_waiting_for_reviewer(phase):
+                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
 
                 # Update deck data & morning digest after each phase
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
@@ -1338,6 +1346,13 @@ class EngineStateMachine:
             payload={"project_id": project.id},
         ))
         return True
+
+    def _parked_waiting_for_reviewer(self, phase: PhaseDefinition) -> bool:
+        """True when the phase is parked only because no independent reviewer is available right now."""
+        task = self.store.get_task_by_branch(phase.branch) or self.store.get_task(f"task-{phase.id}")
+        if not task or task.get("status") != "BLOCKED":
+            return False
+        return str(task.get("block_reason") or "") in REVIEWER_WAIT_BLOCK_REASONS
 
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)

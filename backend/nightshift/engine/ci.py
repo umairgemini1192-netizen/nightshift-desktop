@@ -251,6 +251,8 @@ class CiPipelineManager:
 
     # Why the last reviewer route found no engine, in words the owner can act on (empty when one was found).
     last_reviewer_block: str = ""
+    # Set when the reviewer chosen is below the usual reliability bar (router fallback), so the review can say so.
+    last_reviewer_below_bar: str = ""
 
     def __init__(
         self,
@@ -680,6 +682,7 @@ class CiPipelineManager:
         self._load_reviewer_candidates(excluded)
 
         self.last_reviewer_block = ""
+        self.last_reviewer_below_bar = ""
         if self.scheduler.router is not None and self.runners:
             route = self.scheduler.router.route_pipeline_task(
                 role="reviewer",
@@ -699,6 +702,9 @@ class CiPipelineManager:
             if runner is None:
                 return None, None
             chosen_name = route.runner if route.runner in self.runners else route.chosen_id
+            if getattr(route, "below_reliability_bar", False):
+                self.last_reviewer_below_bar = route.warning or route.reason
+                logger.warning("Reviewer below the usual reliability bar: %s", self.last_reviewer_below_bar)
             return chosen_name, runner
 
         engine_tiers = {

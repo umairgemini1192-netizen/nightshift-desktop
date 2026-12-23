@@ -316,6 +316,9 @@ class PipelineRouteDecision:
     reason: str = ""
     warning: str = ""
     excluded_reasons: dict[str, str] = field(default_factory=dict)
+    # True when a reviewer was chosen although no engine reached the reliability bar for a
+    # governance or high-risk review (the best engine that did not write the branch was used).
+    below_reliability_bar: bool = False
 
 
 class Router:
@@ -1008,6 +1011,7 @@ class Router:
         # Step 5: Filter to qualifying = [c for c in eligible if c.effective_rate >= thresh]
         qualifying = [c for c in enriched if c["effective_rate"] >= thresh]
         warning_msg = ""
+        below_bar = False
 
         if qualifying:
             qualifying.sort(
@@ -1026,7 +1030,9 @@ class Router:
                 f"(reliability {chosen['effective_rate']:.0%} >= {thresh:.0%})"
             )
         else:
-            if norm_risk in ("high_risk", "governance"):
+            # Writing roles keep the hard block. A reviewer is different: the candidates are already
+            # independent of the branch's authors, so a missing reviewer would only stall the run.
+            if norm_risk in ("high_risk", "governance") and norm_role != "reviewer":
                 reason = f"No Standard/Gold engine meets reliability threshold ({thresh:.0%}) for {norm_risk}"
                 self.store.record_router_decision(chosen="BLOCKED", reason=reason, step_id=step_id, role=norm_role)
                 return PipelineRouteDecision(
@@ -1043,6 +1049,13 @@ class Router:
                 f"falling back to highest-reliability engine {chosen['eng_id']} ({chosen['effective_rate']:.0%})."
             )
             reason = warning_msg
+            below_bar = norm_role == "reviewer" and norm_risk in ("high_risk", "governance")
+            if below_bar:
+                warning_msg = (
+                    f"No independent engine reached {thresh:.0%} for {norm_role}/{norm_risk}; "
+                    f"{chosen['eng_id']} ({chosen['effective_rate']:.0%}) reviews instead because it did not write this branch."
+                )
+                reason = warning_msg
             if self.events is not None:
                 self.events.emit(Event(kind="router.threshold_fallback", plain_text=warning_msg, level="warn"))
 
@@ -1066,6 +1079,7 @@ class Router:
             reason=reason,
             warning=warning_msg,
             excluded_reasons=excluded_reasons,
+            below_reliability_bar=below_bar,
         )
 
 
