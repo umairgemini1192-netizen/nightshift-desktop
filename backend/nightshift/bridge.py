@@ -103,6 +103,17 @@ class BridgeAPI:
         self._shutdown = threading.Event()
         self._registry.attach(store=self._store, events=self._events, creds=self._creds, engine=self._engine)
 
+    def _stop_flag_present(self) -> bool:
+        if self._engine is not None and hasattr(self._engine, "is_stop_flag_present"):
+            try:
+                return bool(self._engine.is_stop_flag_present())
+            except Exception:
+                pass
+        db_path = getattr(self._store, "db_path", None)
+        if db_path is not None and str(db_path) != ":memory:":
+            return (Path(db_path).parent / "STOP.flag").exists()
+        return False
+
     def recover_interrupted_run(self) -> None:
         """Resume a run left active by a previous app process."""
         try:
@@ -152,6 +163,9 @@ class BridgeAPI:
         store = store or self._store
         waited_for_pause = False
         while not self._shutdown.is_set():
+            if self._stop_flag_present():
+                store.set_setting("restart.active", "")
+                return False
             tasks = store.list_tasks(status="BLOCKED", project_id=project_id)
             reasons = {task.get("block_reason") for task in tasks}
             if reasons & {"owner_pause", "asleep"}:
@@ -621,12 +635,19 @@ class BridgeAPI:
                     "runState": run_state,
                     "pauseReason": pause_reason,
                     "stopArmed": stop_armed,
+                    "stopFlagPresent": self._stop_flag_present(),
                     "deck": deck,
                     "runningNow": running_now,
                 },
             }
 
         if method in ("engine.start", "engine.resume"):
+            if self._stop_flag_present():
+                self._store.set_setting("restart.active", "")
+                return {
+                    "ok": False,
+                    "error": "STOP.flag is in the Night-Shift data folder. Remove STOP.flag before starting or resuming a run.",
+                }
             with self._run_lock:
                 if (self._run_thread and self._run_thread.is_alive()) or (self._engine and getattr(self._engine, "is_running", False)):
                     return {"ok": False, "error": "Engine is already running."}
@@ -666,7 +687,7 @@ class BridgeAPI:
                                 return
                             reset_breaker, owner_started = owner_started, False
                             try:
-                                asyncio.run(
+                                rows = asyncio.run(
                                     self._engine.execute_plan(
                                         config, phases, plan_id=plan["id"], reset_breaker=reset_breaker
                                     )
@@ -676,6 +697,10 @@ class BridgeAPI:
                                 self._record_run_crash(exc)
                                 automatic = True
                                 continue
+                            if self._stop_flag_present() or any(row.get("stop_flag") for row in (rows or [])):
+                                if not self._shutdown.is_set():
+                                    recovery_store.set_setting("restart.active", "")
+                                return
                             reasons = {task.get("block_reason") for task in recovery_store.list_tasks(status="BLOCKED", project_id=project_id)}
                             if reasons & {"daily_ci_guard", "quota_cooldown", "internet_down"}:
                                 automatic = True
@@ -1890,6 +1915,7 @@ class BridgeAPI:
                     "deck": deck,
                     "runningNow": running_now,
                     "stopArmed": stop_armed,
+                    "stopFlagPresent": self._stop_flag_present(),
                     "logins": {name: asdict(result) for name, result in checks.items()},
                 },
             }

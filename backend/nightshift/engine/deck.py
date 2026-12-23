@@ -207,12 +207,20 @@ def generate_deck_data(
             continue
         next_step = str(p.get("next_step") or DEFAULT_PARK_ACTION)
         phase_row = store.get_phase(pid) or {}
+        reason_text = str(p.get("reason", "Needs attention"))
+        if reason_text == "stopped by STOP.flag":
+            detail_text = (
+                "Stopped by STOP.flag in the Night-Shift data folder. "
+                "Removing the file does not auto-resume; remove STOP.flag and resume when ready."
+            )
+        else:
+            detail_text = reason_text
         needs_you.append({
             "phase_id": pid,
             # The plan that owns the phase, so "resume" restarts that plan, not the project's oldest one.
             "plan_id": phase_row.get("plan_id"),
             "headline": f"Phase {p['phase_id']} is parked",
-            "detail": str(p.get("reason", "Needs attention")),
+            "detail": detail_text,
             "parked_at": p.get("parked_at"),
             "dismissable": True,
             "action": next_step,

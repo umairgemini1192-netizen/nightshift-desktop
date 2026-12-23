@@ -317,6 +317,7 @@ export class MockBridge implements Bridge {
         return structuredClone({
           ...this.snapshot,
           stopArmed: this.stopArmed,
+          stopFlagPresent: Boolean(this.snapshot.stopFlagPresent),
         }) as T;
 
       case "app.info":
@@ -378,6 +379,7 @@ export class MockBridge implements Bridge {
           runState: this.snapshot.runState,
           pauseReason: this.snapshot.pauseReason,
           stopArmed: this.stopArmed,
+          stopFlagPresent: Boolean(this.snapshot.stopFlagPresent),
           deck: this.snapshot.deck,
         } as T;
 

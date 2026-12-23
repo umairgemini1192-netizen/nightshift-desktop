@@ -83,6 +83,10 @@ NO_REQUIRED_JOBS_REASON = (
     "Set them to the job names its own CI runs (for example android-build)."
 )
 
+STOP_FLAG_FILENAME = "STOP.flag"
+STOP_FLAG_REASON = "stopped by STOP.flag"
+STOP_FLAG_NEXT_STEP = "Remove STOP.flag and resume"
+
 # Park reasons and task block reasons that can clear by themselves, so the run tries the phase again later
 # (docs/STOP_AUDIT.md M1). Safety stops are deliberately absent.
 PARK_RETRY_DELAYS_SECONDS: tuple[float, ...] = (300.0, 900.0, 2700.0)
@@ -412,10 +416,17 @@ class EngineStateMachine:
         lease_seconds: int = 1800,
         lease_heartbeat_interval: float | None = None,
         smoke_runner: SmokeRunnerFn | None = None,
+        data_dir: Path | None = None,
     ) -> None:
         self.store = store
         self.events = event_bus
         self.quota = quota_ledger
+        if data_dir is not None:
+            self.data_dir: Path | None = Path(data_dir)
+        elif str(store.db_path) != ":memory:":
+            self.data_dir = store.db_path.parent
+        else:
+            self.data_dir = None
         self.vcs = vcs or SubprocessGitGh()
         self._restrict_to_registered_runners = bool(runners)
         self.runners = runners or {}
@@ -558,6 +569,38 @@ class EngineStateMachine:
     @property
     def is_running(self) -> bool:
         return self._is_running
+
+    @property
+    def stop_flag_path(self) -> Path | None:
+        """Path to STOP.flag inside the Night-Shift data folder, or None for in-memory stores."""
+        return (self.data_dir / STOP_FLAG_FILENAME) if self.data_dir is not None else None
+
+    def is_stop_flag_present(self) -> bool:
+        """True when STOP.flag exists in the Night-Shift data folder."""
+        path = self.stop_flag_path
+        return bool(path is not None and path.exists())
+
+    def _park_for_stop_flag(
+        self,
+        project: ProjectConfig,
+        phase: PhaseDefinition,
+        runner_name: str = "none",
+    ) -> dict[str, Any]:
+        """Park ``phase`` cleanly between steps because STOP.flag is present."""
+        self._park_phase(
+            project.id,
+            phase,
+            reason=STOP_FLAG_REASON,
+            next_step=STOP_FLAG_NEXT_STEP,
+        )
+        return {
+            "phase_id": phase.id,
+            "title": phase.title,
+            "runner": runner_name,
+            "status": "PARKED",
+            "detail": STOP_FLAG_REASON,
+            "stop_flag": True,
+        }
 
     def pre_flight_checks(self, project: ProjectConfig) -> tuple[bool, str]:
         """Verify disk space, git/gh auth, network reachability, and repo state (BLUEPRINT 5d)."""
@@ -740,7 +783,20 @@ class EngineStateMachine:
                 self.scheduler.circuit_breaker.reset()
 
             for phase in ordered_phases:
-                # 1. Honour Stop-after-current-phase at boundary
+                # 1. Honour Stop-after-current-phase or STOP.flag at boundary
+                if self.is_stop_flag_present():
+                    stopped_emitted = True
+                    self.events.emit(Event(
+                        kind="run.stopped",
+                        plain_text=(
+                            "Stopped because STOP.flag is in the Night-Shift data folder. "
+                            "Remove STOP.flag and start or resume manually."
+                        ),
+                        level="info",
+                        phase_id=phase.id,
+                        payload={"project_id": project.id, "stop_flag": True},
+                    ))
+                    break
                 if self._stop_requested:
                     stopped_emitted = True
                     self.events.emit(Event(
@@ -873,6 +929,22 @@ class EngineStateMachine:
                 summary_rows.append(row)
                 if row["status"] == "PAUSED":
                     stopped_emitted = True
+                    break
+
+                if row.get("stop_flag"):
+                    parked_ids.add(phase.id)
+                    stopped_emitted = True
+                    self.events.emit(Event(
+                        kind="run.stopped",
+                        plain_text=(
+                            f"Stopped cleanly after {phase.title} because STOP.flag is in the Night-Shift data folder. "
+                            "Remove STOP.flag and start or resume manually."
+                        ),
+                        level="info",
+                        phase_id=phase.id,
+                        payload={"project_id": project.id, "stop_flag": True},
+                    ))
+                    self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
                     break
 
                 if row["status"] in ("COMPLETED", "MERGED"):
@@ -1030,7 +1102,7 @@ class EngineStateMachine:
             if not await self._wait_interruptible(delay):
                 return self._end_wait_for_owner(project)
             for phase in retry:
-                if self._stop_requested or self._pause_requested:
+                if self._stop_requested or self._pause_requested or self.is_stop_flag_present():
                     return self._end_wait_for_owner(project)
                 # The owner may have retired or resumed the phase during the wait: check again before any AI call.
                 if (self.store.get_phase(phase.id) or {}).get("retired_at") or not self._is_transient_park(phase):
@@ -1331,6 +1403,16 @@ class EngineStateMachine:
         if self._pause_requested:
             self._pause_reason = "owner_pause"
             return True
+        if self.is_stop_flag_present():
+            self.events.emit(Event(
+                kind="run.stopped",
+                plain_text=(
+                    "Stopped while waiting to retry a parked phase because STOP.flag is in the Night-Shift data folder."
+                ),
+                level="info",
+                payload={"project_id": project.id, "stop_flag": True},
+            ))
+            return True
         self.events.emit(Event(
             kind="run.stopped",
             plain_text="Stop requested while waiting to retry a parked phase. Halting cleanly.",
@@ -1385,12 +1467,12 @@ class EngineStateMachine:
         """Sleep up to ``seconds`` in short steps; False when Pause or Stop was pressed meanwhile."""
         remaining = max(0.0, float(seconds))
         while remaining > 0:
-            if self._stop_requested or self._pause_requested:
+            if self._stop_requested or self._pause_requested or self.is_stop_flag_present():
                 return False
             step = min(self._wait_step_seconds, remaining)
             await asyncio.sleep(step)
             remaining -= step
-        return not (self._stop_requested or self._pause_requested)
+        return not (self._stop_requested or self._pause_requested or self.is_stop_flag_present())
 
     def _sync_review_requirement(self, task: dict[str, Any], phase: PhaseDefinition) -> dict[str, Any]:
         """Carry the phase's current Codex-review setting (Plan Builder) onto an existing task.
@@ -1527,6 +1609,8 @@ class EngineStateMachine:
                     await self._refresh_branch_from_main(
                         project, phase, wt_dir, task_id=task_id, lease_token=lease_token
                     )
+                if self.is_stop_flag_present():
+                    return self._park_for_stop_flag(project, phase)
                 return await self._execute_phase_leased(
                     project=project,
                     phase=phase,
@@ -1726,6 +1810,8 @@ class EngineStateMachine:
             pending_choice = None
 
             while implement_attempts < self.scheduler.max_implement_attempts:
+                if self.is_stop_flag_present():
+                    return self._park_for_stop_flag(project, phase, active_runner_name)
                 if not self.scheduler.has_run_budget_remaining():
                     self._park_phase(
                         project.id,
@@ -1813,6 +1899,8 @@ class EngineStateMachine:
                         if not waited:
                             self.recovery.finish(cooldown_attempt, "INCONCLUSIVE", evidence="wait ended by stop or pause")
                             cooldown_attempt = None
+                            if self.is_stop_flag_present():
+                                return self._park_for_stop_flag(project, phase)
                         if waited:
                             continue
                     route = getattr(self.scheduler, "last_route_decision", None)
@@ -2051,6 +2139,8 @@ class EngineStateMachine:
                 self.store.update_engine_stats(active_runner_name, effective_size, success=False, minutes=elapsed_min)
                 failure_reason = "Diff guard failed: " + "; ".join(f.message for f in non_split_findings) if non_split_findings else deliv_reason if not ok_deliv else res.stderr[:200]
                 self.store.update_step(step_id, rc=res.rc, verified=0, detail=failure_reason)
+                if self.is_stop_flag_present():
+                    return self._park_for_stop_flag(project, phase, active_runner_name)
                 if non_split_findings:
                     diff_guard_retries += 1
                     findings_summary = "\n".join(f"- [{f.guard}] {f.message}" for f in non_split_findings)
@@ -2163,6 +2253,9 @@ class EngineStateMachine:
         if conflict:
             self.events.emit(Event(kind="routing.conflict", plain_text=conflict, phase_id=phase.id, level="warn"))
 
+        if self.is_stop_flag_present():
+            return self._park_for_stop_flag(project, phase, active_runner_name)
+
         # Step 3: CI Watch and Self-Healing Fix Loop
         self.store.update_phase(phase.id, status="watching_ci")
         diff_text = self.vcs.get_diff(wt_dir)
@@ -2216,6 +2309,7 @@ class EngineStateMachine:
             require_codex_review=bool(phase.require_codex_review),
             on_ci_observation=on_ci_observation,
             before_push=lambda: self.task_orchestrator.verify_lease(task_id, lease_token),
+            should_stop=self.is_stop_flag_present,
         )
 
         for fixer_engine in ci_res.contributing_engines:
@@ -2269,6 +2363,8 @@ class EngineStateMachine:
                         },
                         lease_token=lease_token,
                     )
+            if ci_res.stopped_by_flag or ci_res.detail == STOP_FLAG_REASON:
+                return self._park_for_stop_flag(project, phase, ci_res.last_engine or active_runner_name)
             self._park_phase(project.id, phase, reason=ci_res.detail,
                              next_step=ci_res.next_step or "Fix remaining CI or review failure")
             return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": ci_res.detail}
@@ -2495,6 +2591,8 @@ class EngineStateMachine:
             detail += " [flaky test resolved]"
 
         # Step 4: Merge PR if auto_merge is enabled (verify exact head SHA match + single MergeGate chokepoint)
+        if self.is_stop_flag_present():
+            return self._park_for_stop_flag(project, phase, ci_res.last_engine or active_runner_name)
         if phase.auto_merge and not dependencies_merged:
             reason = "Waiting for dependencies to merge before merging this PR"
             self._park_phase(project.id, phase, reason=reason, next_step="Merge dependencies and resume")
@@ -3178,6 +3276,8 @@ class EngineStateMachine:
                     payload={"project_id": project.id},
                 ))
                 return {"phase_id": phase.id, "title": phase.title, "runner": runner, "status": "COMPLETED", "detail": f"Merged PR #{merged_pr.get('number')}; main build passed"}
+            if self.is_stop_flag_present():
+                return self._park_for_stop_flag(project, phase, runner)
             self.store.update_phase(phase.id, status="releasing")
 
             # Durable release reconciliation via remote_operations outbox (AGENT_PIPELINE §4)

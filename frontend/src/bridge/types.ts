@@ -178,6 +178,7 @@ export interface AppSnapshot {
   deck?: DeckPayload;
   runningNow?: RunningNow | null;
   stopArmed?: boolean;
+  stopFlagPresent?: boolean;
   logins?: Record<string, LoginCheckItem>;
 }
 
