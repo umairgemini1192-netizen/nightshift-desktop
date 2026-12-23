@@ -40,15 +40,19 @@ export default function LedgerPage() {
     const logParams =
       query.scope === "project"
         ? { projectId: query.id }
-        : query.scope === "night" && /^\d+$/.test(query.id)
-          ? { runId: Number(query.id) }
-          : {};
-    const reportParams = query.scope === "project" ? { projectId: query.id, days: 7 } : { days: 7 };
+        : query.scope === "phase"
+          ? { phaseId: query.id }
+          : /^\d+$/.test(query.id)
+            ? { runId: Number(query.id) }
+            : { nightDate: query.id };
+    const showWeeklyReport = query.scope === "project";
     Promise.all([
       bridge.call<LedgerSummary>("ledger.summary", query),
       bridge.call<LedgerErrors>("ledger.errors", query),
       bridge.call<PhaseRunRecord[]>("ledger.phase_log", logParams),
-      bridge.call<WeeklyHaltReport>("ledger.weekly_report", reportParams),
+      showWeeklyReport
+        ? bridge.call<WeeklyHaltReport>("ledger.weekly_report", { projectId: query.id, days: 7 })
+        : Promise.resolve(null),
     ]).then(([nextSummary, nextErrors, nextLog, nextReport]) => {
       if (active) {
         setSummary(nextSummary);
@@ -99,24 +103,26 @@ export default function LedgerPage() {
       <GlassCard title="Repeat errors" icon="Repeat">
         {summary.repeat_errors.length ? <ul className="flex flex-col gap-2">{summary.repeat_errors.map((item) => <li key={`${item.error_type}:${item.signature}`} className="text-sm text-text-primary">{label(item.error_type)}: {item.signature} ({item.occurrences} occurrences)</li>)}</ul> : <p className="text-sm text-text-secondary">No repeat errors recorded yet.</p>}
       </GlassCard>
-      <GlassCard title="Weekly top halt causes" icon="AlertTriangle">
-        {weeklyReport && weeklyReport.causes.length > 0 ? (
-          <ol className="flex flex-col gap-3">
-            {weeklyReport.causes.map((item) => (
-              <li key={item.cause} className="rounded bg-surface-elevated/40 p-3 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-text-primary">{item.title}</span>
-                  <span className="text-xs text-text-secondary ns-tabular">{item.count} halts</span>
-                </div>
-                <p className="mt-1 text-xs text-text-secondary">{item.summary}</p>
-                <p className="mt-1.5 text-xs text-text-primary">Proposed fix: {item.proposed_fix}</p>
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="text-sm text-text-secondary">No phase halts recorded in the last 7 days.</p>
-        )}
-      </GlassCard>
+      {query.scope === "project" && (
+        <GlassCard title="Weekly top halt causes" icon="AlertTriangle">
+          {weeklyReport && weeklyReport.causes.length > 0 ? (
+            <ol className="flex flex-col gap-3">
+              {weeklyReport.causes.map((item) => (
+                <li key={item.cause} className="rounded bg-surface-elevated/40 p-3 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-text-primary">{item.title}</span>
+                    <span className="text-xs text-text-secondary ns-tabular">{item.count} halts</span>
+                  </div>
+                  <p className="mt-1 text-xs text-text-secondary">{item.summary}</p>
+                  <p className="mt-1.5 text-xs text-text-primary">Proposed fix: {item.proposed_fix}</p>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="text-sm text-text-secondary">No phase halts recorded in the last 7 days.</p>
+          )}
+        </GlassCard>
+      )}
       <GlassCard title="Phase run log" icon="ListChecks">
         {phaseLog.length ? (
           <div className="overflow-x-auto">

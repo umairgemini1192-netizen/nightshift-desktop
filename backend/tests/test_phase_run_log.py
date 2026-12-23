@@ -110,52 +110,117 @@ def test_phase_run_records_one_per_phase_from_existing_ledger_and_incidents(stor
 
 def test_weekly_halt_report_top_3_with_proposed_fixes(store):
     now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
-    log = IncidentLog(store)
-    # 4 distinct categories within the last 7 days, plus 1 older than 7 days.
-    for idx, label in enumerate(("alpha", "beta", "gamma", "delta")):
-        inc_id = log.upsert_incident(
-            "ci_test_failure", f"pytest failed {label}", project_id="proj-1", phase_id="ph-1",
-            seen_at=_ts(now - timedelta(days=1)),
+    with store.connection:
+        # Add a second project and phases to verify project scoping and affected_phases.
+        store.connection.execute(
+            "INSERT INTO projects (id, name, repo, local_path, created_at, updated_at) "
+            "VALUES ('proj-2', 'Other', 'owner/other', 'y', ?, ?)",
+            (_ts(now), _ts(now)),
         )
+        store.connection.execute(
+            "INSERT INTO plans (id, project_id, title, status, created_at, updated_at) "
+            "VALUES ('plan-2', 'proj-2', 'Plan 2', 'running', ?, ?)",
+            (_ts(now), _ts(now)),
+        )
+        store.connection.execute(
+            "INSERT INTO phases (id, plan_id, title, branch, status, attempt, position, started_at, finished_at) "
+            "VALUES ('ph-3', 'plan-2', 'Other Phase', 'feat/p3', 'parked', 1, 0, ?, ?)",
+            (_ts(now - timedelta(days=1)), _ts(now - timedelta(days=1))),
+        )
+    store.create_task_with_contract(
+        task_id="task-3", phase_id="ph-3", plan_id="plan-2", title="Other", branch="feat/p3"
+    )
+
+    def _add_transition(task_id: str, status: str, reason: str, days_ago: int, key: str) -> None:
         with store.connection:
             store.connection.execute(
-                "UPDATE incidents SET occurrence_count = ? WHERE id = ?", (2 if idx == 0 else 1, inc_id)
+                "INSERT INTO task_transitions (task_id, from_status, to_status, idempotency_key, reason, actor, created_at) "
+                "VALUES (?, 'CODING', ?, ?, ?, 'engine', ?)",
+                (task_id, status, key, reason, _ts(now - timedelta(days=days_ago))),
             )
-    inc_q = log.upsert_incident(
-        "quota", "codex quota exhausted", project_id="proj-1", phase_id="ph-2",
-        seen_at=_ts(now - timedelta(days=2)),
+
+    # 4 distinct halt categories within 7 days for proj-1:
+    # ci_test_failure: 4 times across ph-1 and ph-2
+    _add_transition("task-1", "FAILED", "ci_test_failure", 1, "k-ci-1")
+    _add_transition("task-1", "FAILED", "ci_test_failure", 2, "k-ci-2")
+    _add_transition("task-2", "FAILED", "ci_test_failure", 2, "k-ci-3")
+    _add_transition("task-2", "FAILED", "ci_test_failure", 3, "k-ci-4")
+    # quota: 3 times on ph-2
+    _add_transition("task-2", "BLOCKED", "quota_waiting", 1, "k-q-1")
+    _add_transition("task-2", "BLOCKED", "quota_waiting", 2, "k-q-2")
+    _add_transition("task-2", "BLOCKED", "quota_waiting", 3, "k-q-3")
+    # gate_blocked: 2 times on ph-2
+    _add_transition("task-2", "BLOCKED", "independent reviewer missing", 4, "k-g-1")
+    _add_transition("task-2", "BLOCKED", "owner approval required", 5, "k-g-2")
+    # timeout: 1 time on ph-1
+    _add_transition("task-1", "FAILED", "timed out after 600s", 4, "k-t-1")
+    # Old halts outside the 7-day window must be excluded.
+    for i in range(10):
+        _add_transition("task-1", "BLOCKED", "login", 12, f"k-old-{i}")
+    # Other project's halt must not leak into proj-1.
+    for i in range(5):
+        _add_transition("task-3", "FAILED", "merge conflict", 1, f"k-p2-{i}")
+
+    # Transient warning incident and retried attempt must NOT count as halts or suppress real halts.
+    log = IncidentLog(store)
+    inc_warn = log.upsert_incident(
+        "configuration", "token_optimizer_warning", project_id="proj-1", phase_id="ph-2",
+        seen_at=_ts(now - timedelta(days=1)),
     )
     with store.connection:
-        store.connection.execute("UPDATE incidents SET occurrence_count = 3 WHERE id = ?", (inc_q,))
-    inc_g = log.upsert_incident(
-        "gate_blocked", "no independent reviewer", project_id="proj-1", phase_id="ph-2",
-        seen_at=_ts(now - timedelta(days=3)),
-    )
-    with store.connection:
-        store.connection.execute("UPDATE incidents SET occurrence_count = 2 WHERE id = ?", (inc_g,))
-    inc_t = log.upsert_incident(
-        "timeout", "step timed out", project_id="proj-1", phase_id="ph-1",
-        seen_at=_ts(now - timedelta(days=4)),
-    )
-    with store.connection:
-        store.connection.execute("UPDATE incidents SET occurrence_count = 1 WHERE id = ?", (inc_t,))
-    # Old incident outside the 7-day window must be excluded.
-    inc_old = log.upsert_incident(
-        "login", "auth expired", project_id="proj-1", phase_id="ph-1",
-        seen_at=_ts(now - timedelta(days=12)),
-    )
-    with store.connection:
-        store.connection.execute("UPDATE incidents SET occurrence_count = 99 WHERE id = ?", (inc_old,))
+        store.connection.execute("UPDATE incidents SET occurrence_count = 99 WHERE id = ?", (inc_warn,))
 
     report = weekly_halt_report(store, project_id="proj-1", days=7, now=now)
     assert report["window_days"] == 7
     assert len(report["causes"]) == 3
     assert [c["cause"] for c in report["causes"]] == ["ci_test_failure", "quota", "gate_blocked"]
+    assert [c["count"] for c in report["causes"]] == [4, 3, 2]
+    assert report["causes"][0]["affected_phases"] == 2
     for item in report["causes"]:
         assert item["title"]
         assert item["summary"]
         assert item["proposed_fix"]
-        assert item["count"] >= 1
+
+    report_p2 = weekly_halt_report(store, project_id="proj-2", days=7, now=now)
+    assert [c["cause"] for c in report_p2["causes"]] == ["merge_conflict"]
+    assert report_p2["causes"][0]["count"] == 5
+
+
+def test_running_or_pending_phase_does_not_inherit_stale_halt_cause(store):
+    now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    # ph-2 was previously parked, then retried so its status is now 'running' while parked row lingers.
+    store.park_phase("ph-2", reason="quota_exhausted", next_step="Wait for reset")
+    with store.connection:
+        store.connection.execute("UPDATE phases SET status = 'running' WHERE id = 'ph-2'")
+        store.connection.execute("UPDATE phases SET status = 'pending' WHERE id = 'ph-1'")
+        store.connection.execute(
+            "INSERT INTO task_transitions (task_id, from_status, to_status, idempotency_key, reason, actor, created_at) "
+            "VALUES ('task-1', 'CODING', 'FAILED', 'k-stale-1', 'ci_test_failure', 'engine', ?)",
+            (_ts(now - timedelta(hours=2)),),
+        )
+    IncidentLog(store).upsert_incident(
+        "configuration", "token_optimizer_warning", project_id="proj-1", phase_id="ph-1", seen_at=_ts(now)
+    )
+    records = phase_run_records(store, project_id="proj-1")
+    assert [r["halt_cause"] for r in records] == ["", ""]
+    assert [r["halt_category"] for r in records] == ["", ""]
+
+
+def test_phase_run_records_filters_by_phase_id_and_night_date(store):
+    base = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+    bus = EventBus(store)
+    bus.emit(Event(kind="run.started", plain_text="Started run for Demo (project proj-1).", ts=_ts(base)))
+    bus.emit(Event(kind="phase.started", plain_text="p1", phase_id="ph-1", ts=_ts(base + timedelta(seconds=1))))
+    bus.emit(Event(kind="run.finished", plain_text="Finished run for Demo.", ts=_ts(base + timedelta(seconds=60))))
+
+    by_phase = phase_run_records(store, phase_id="ph-2")
+    assert [r["phase_id"] for r in by_phase] == ["ph-2"]
+
+    by_night = phase_run_records(store, night_date="2026-12-20")
+    assert [r["phase_id"] for r in by_night] == ["ph-1"]
+
+    by_empty_night = phase_run_records(store, night_date="2026-01-01")
+    assert by_empty_night == []
 
 
 def test_bridge_and_digest_expose_phase_log_and_weekly_report(store, tmp_path):

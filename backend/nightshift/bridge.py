@@ -466,6 +466,8 @@ class BridgeAPI:
                             run_start_id=int(run_id) if run_id is not None else None,
                             plan_id=payload.get("planId"),
                             project_id=payload.get("projectId"),
+                            phase_id=payload.get("phaseId"),
+                            night_date=payload.get("nightDate"),
                         ),
                     }
                 if method == "ledger.weekly_report":

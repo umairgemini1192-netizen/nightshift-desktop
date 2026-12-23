@@ -497,6 +497,27 @@ def _elapsed_seconds(start_ts: str | None, end_ts: str | None) -> float:
         return 0.0
 
 
+def _classify_halt_reason(reason: str) -> str:
+    """Classify a halt reason string, falling back to colon-delimited prefix/suffix segments."""
+    text = str(reason or '').strip()
+    if not text:
+        return 'unclassified'
+    category = classify_error(text)
+    if category != 'unclassified':
+        return category
+    if ':' in text:
+        head, tail = (part.strip() for part in text.split(':', 1))
+        for candidate in (head, tail):
+            if candidate:
+                category = classify_error(candidate)
+                if category != 'unclassified':
+                    return category
+    return 'unclassified'
+
+
+_HALT_STATUSES = frozenset(('parked', 'blocked', 'failed'))
+
+
 def _phase_record_from_store(
     store: Store,
     phase: dict[str, Any],
@@ -595,12 +616,12 @@ def _phase_record_from_store(
         total_seconds = _elapsed_seconds(phase.get('started_at'), phase.get('finished_at'))
     minutes = round(max(0.0, total_seconds) / 60.0, 2)
 
-    # Exact halt cause from parked_phases, tasks, incidents, guard_results, and ledger errors.
+    # Exact halt cause only when the phase is currently parked, blocked, or failed.
     parked = store.get_parked(phase_id)
-    is_clean_done = status.lower() in ('merged', 'completed') and parked is None
+    is_halted = status.strip().lower() in _HALT_STATUSES
     halt_cause = ''
     halt_category = ''
-    if not is_clean_done:
+    if is_halted:
         if parked and parked.get('reason'):
             halt_cause = str(parked['reason']).strip()
         if not halt_cause:
@@ -635,7 +656,7 @@ def _phase_record_from_store(
                 halt_cause = str(last_err.get('value') or '').strip()
                 halt_category = str(last_err.get('error_type') or '')
         if halt_cause and (not halt_category or halt_category == 'unclassified'):
-            classified = classify_error(halt_cause)
+            classified = _classify_halt_reason(halt_cause)
             if classified != 'unclassified':
                 halt_category = classified
             elif incidents and incidents[0].get('category'):
@@ -645,7 +666,7 @@ def _phase_record_from_store(
 
     recorded_at = str(
         phase.get('finished_at')
-        or (parked.get('parked_at') if parked else '')
+        or (parked.get('parked_at') if parked and is_halted else '')
         or (tasks[-1].get('updated_at') if tasks else '')
         or phase.get('started_at')
         or ''
@@ -673,6 +694,8 @@ def phase_run_records(
     run_start_id: int | None = None,
     plan_id: str | None = None,
     project_id: str | None = None,
+    phase_id: str | None = None,
+    night_date: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build one complete run-log record per phase from existing ledger and incident data."""
     plan_project_map = {
@@ -713,20 +736,33 @@ def phase_run_records(
             if pid and pid not in seen_ids:
                 seen_ids.append(pid)
         phases = [ph for pid in seen_ids if (ph := store.get_phase(pid)) is not None]
-    else:
-        if plan_id is not None:
-            phases = store.list_phases(plan_id)
-        elif project_id is not None:
-            phases = [
-                ph
-                for p in store.list_plans(project_id=project_id)
-                for ph in store.list_phases(p['id'])
-            ]
-        else:
-            phases = [dict(r) for r in store.connection.execute(
-                'SELECT * FROM phases ORDER BY position, id'
+        if phase_id is not None:
+            phases = [ph for ph in phases if str(ph['id']) == phase_id]
+    elif night_date is not None:
+        matching_runs = [
+            rid for rid in run_ids(store, project_id)
+            if (ev := store.connection.execute('SELECT ts FROM events WHERE id = ?', (rid,)).fetchone())
+            and str(ev['ts'])[:10] == night_date
+        ]
+        if not matching_runs:
+            return []
+        seen_ids = []
+        for rid in matching_runs:
+            rows = [dict(r) for r in store.connection.execute(
+                'SELECT * FROM events WHERE id >= ? ORDER BY id', (rid,)
             )]
-        for rid in run_ids(store, project_id):
+            if not rows or rows[0]['kind'] != 'run.started':
+                continue
+            end_index = next(
+                (i for i, row in enumerate(rows[1:], 1)
+                 if row['kind'] in ('run.finished', 'run.stopped', 'run.paused', 'run.started')),
+                None,
+            )
+            run_events = rows[:end_index + 1] if end_index is not None else rows
+            for ev in run_events:
+                pid = ev.get('phase_id')
+                if pid and pid not in seen_ids:
+                    seen_ids.append(pid)
             for item in derive_timeline(store, rid):
                 pid = item.get('phase')
                 if pid:
@@ -734,6 +770,48 @@ def phase_run_records(
                         timeline_seconds_by_phase.get(pid, 0.0)
                         + _elapsed_seconds(item.get('start'), item.get('end'))
                     )
+            errs = derive_errors(store, rid)
+            for err in errs['classified'] + errs['unclassified']:
+                pid = _error_phase(store, err)
+                if pid:
+                    run_errors_by_phase.setdefault(pid, []).append(err)
+        phases = [ph for pid in seen_ids if (ph := store.get_phase(pid)) is not None]
+        if phase_id is not None:
+            phases = [ph for ph in phases if str(ph['id']) == phase_id]
+    else:
+        if phase_id is not None:
+            ph = store.get_phase(phase_id)
+            phases = [ph] if ph is not None else []
+            target_proj = project_id or (plan_project_map.get(str(ph['plan_id'])) if ph is not None else None)
+            for rid in run_ids(store, target_proj):
+                for item in derive_timeline(store, rid):
+                    pid = item.get('phase')
+                    if pid == phase_id:
+                        timeline_seconds_by_phase[pid] = (
+                            timeline_seconds_by_phase.get(pid, 0.0)
+                            + _elapsed_seconds(item.get('start'), item.get('end'))
+                        )
+        else:
+            if plan_id is not None:
+                phases = store.list_phases(plan_id)
+            elif project_id is not None:
+                phases = [
+                    ph
+                    for p in store.list_plans(project_id=project_id)
+                    for ph in store.list_phases(p['id'])
+                ]
+            else:
+                phases = [dict(r) for r in store.connection.execute(
+                    'SELECT * FROM phases ORDER BY position, id'
+                )]
+            for rid in run_ids(store, project_id):
+                for item in derive_timeline(store, rid):
+                    pid = item.get('phase')
+                    if pid:
+                        timeline_seconds_by_phase[pid] = (
+                            timeline_seconds_by_phase.get(pid, 0.0)
+                            + _elapsed_seconds(item.get('start'), item.get('end'))
+                        )
 
     seen_phase_ids: set[str] = set()
     records: list[dict[str, Any]] = []
@@ -761,11 +839,15 @@ def weekly_halt_report(
     days: int = 7,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Return the weekly top-3 halt-cause report with one plain-English proposed fix each."""
+    """Return the weekly top-3 halt-cause report with one plain-English proposed fix each.
+
+    Counts actual halt records (task BLOCKED/FAILED transitions, phase halt events, and
+    currently parked/blocked/failed phases) whose timestamps fall inside the window,
+    attributed to each record's own phase and project.
+    """
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = ref_now - timedelta(days=max(1, days))
 
-    # Map phase_id -> project_id so incidents without project_id can still be scoped.
     phase_project_map = {
         str(r['id']): str(r['project_id'])
         for r in store.connection.execute(
@@ -775,48 +857,96 @@ def weekly_halt_report(
 
     counts: dict[str, int] = {}
     phases_by_cause: dict[str, set[str]] = {}
-    covered_phases: set[str] = set()
+    recorded_halts: list[tuple[str, str, datetime]] = []
 
-    for row in store.connection.execute('SELECT * FROM incidents ORDER BY last_seen_at DESC, id DESC'):
-        inc = dict(row)
-        inc_proj = inc.get('project_id') or phase_project_map.get(str(inc.get('phase_id') or ''), '')
-        if project_id and inc_proj != project_id:
-            continue
-        seen_raw = str(inc.get('last_seen_at') or inc.get('first_seen_at') or '')
-        if not seen_raw:
-            continue
-        try:
-            seen_dt = _time(seen_raw).astimezone(timezone.utc)
-        except ValueError:
-            continue
-        if seen_dt < cutoff or seen_dt > ref_now:
-            continue
-        category = str(inc.get('category') or 'unclassified')
-        occ = max(1, int(inc.get('occurrence_count') or 1))
-        counts[category] = counts.get(category, 0) + occ
-        pid = str(inc.get('phase_id') or '')
+    def _add_halt(pid: str, category: str, ts_dt: datetime, *, dedupe_seconds: float = 0.0) -> None:
+        if dedupe_seconds > 0.0 and pid:
+            for prev_pid, prev_cat, prev_dt in recorded_halts:
+                if prev_pid == pid and prev_cat == category and abs((ts_dt - prev_dt).total_seconds()) <= dedupe_seconds:
+                    return
+        recorded_halts.append((pid, category, ts_dt))
+        counts[category] = counts.get(category, 0) + 1
         if pid:
-            covered_phases.add(pid)
             phases_by_cause.setdefault(category, set()).add(pid)
 
-    # Include halted phase records in the window that were not already represented by incidents.
+    # 1. Actual task block/failure transitions inside the window.
+    for row in store.connection.execute(
+        """
+        SELECT tt.reason, tt.created_at, t.phase_id, pl.project_id
+        FROM task_transitions tt
+        JOIN tasks t ON tt.task_id = t.id
+        JOIN plans pl ON t.plan_id = pl.id
+        WHERE tt.to_status IN ('BLOCKED', 'FAILED')
+        ORDER BY tt.created_at ASC, tt.id ASC
+        """
+    ):
+        rec_proj = str(row['project_id'] or '')
+        if project_id and rec_proj != project_id:
+            continue
+        ts_raw = str(row['created_at'] or '')
+        if not ts_raw:
+            continue
+        try:
+            ts_dt = _time(ts_raw).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        if ts_dt < cutoff or ts_dt > ref_now:
+            continue
+        category = _classify_halt_reason(str(row['reason'] or ''))
+        _add_halt(str(row['phase_id'] or ''), category, ts_dt)
+
+    # 2. Explicit phase halt events (phase.parked / phase.blocked / phase.failed) inside the window.
+    for row in store.connection.execute(
+        """
+        SELECT kind, phase_id, plain_text, ts
+        FROM events
+        WHERE kind IN ('phase.parked', 'phase.blocked', 'phase.failed')
+        ORDER BY ts ASC, id ASC
+        """
+    ):
+        pid = str(row['phase_id'] or '')
+        ev_proj = phase_project_map.get(pid, '')
+        if project_id and ev_proj != project_id:
+            continue
+        ts_raw = str(row['ts'] or '')
+        if not ts_raw:
+            continue
+        try:
+            ts_dt = _time(ts_raw).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        if ts_dt < cutoff or ts_dt > ref_now:
+            continue
+        reason_text = str(row['plain_text'] or '').strip()
+        if reason_text.startswith('Parked ') and ':' in reason_text:
+            reason_text = reason_text.split(':', 1)[1].strip()
+        category = _classify_halt_reason(reason_text)
+        _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
+
+    # 3. Currently parked, blocked, or failed phases inside the window (if not already counted above).
     for rec in phase_run_records(store, project_id=project_id):
-        if not rec['halt_cause']:
+        if str(rec.get('status') or '').strip().lower() not in _HALT_STATUSES:
             continue
-        pid = rec['phase_id']
-        if pid in covered_phases:
+        if not rec.get('halt_cause'):
             continue
-        ts_raw = rec.get('recorded_at') or ''
-        if ts_raw:
-            try:
-                ts_dt = _time(ts_raw).astimezone(timezone.utc)
-            except ValueError:
-                ts_dt = None
-            if ts_dt is not None and (ts_dt < cutoff or ts_dt > ref_now):
+        ts_raw = str(rec.get('recorded_at') or '')
+        if not ts_raw:
+            continue
+        try:
+            ts_dt = _time(ts_raw).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        if ts_dt < cutoff or ts_dt > ref_now:
+            continue
+        pid = str(rec['phase_id'])
+        category = rec.get('halt_category') or _classify_halt_reason(rec['halt_cause'])
+        parked_row = store.get_parked(pid)
+        if any(prev_pid == pid and prev_cat == category for prev_pid, prev_cat, _ in recorded_halts):
+            if parked_row is None:
                 continue
-        category = rec.get('halt_category') or classify_error(rec['halt_cause']) or 'unclassified'
-        counts[category] = counts.get(category, 0) + 1
-        phases_by_cause.setdefault(category, set()).add(pid)
+            _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
+        else:
+            _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
 
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:3]
     causes: list[dict[str, Any]] = []

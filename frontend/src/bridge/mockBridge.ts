@@ -285,10 +285,10 @@ export class MockBridge implements Bridge {
       case "ledger.errors":
         if (this.scenario === "failure") throw new Error("Could not load errors.");
         return structuredClone(this.scenario === "empty" ? { classified: [], unclassified: [] } : LEDGER_ERRORS) as T;
-      case "ledger.phase_log":
+      case "ledger.phase_log": {
         if (this.scenario === "failure") throw new Error("Could not load phase run log.");
         if (this.scenario === "empty") return [] as T;
-        return [
+        const records = [
           {
             phase_id: "phase-1",
             phase_title: "Phase 1: Core engine",
@@ -317,7 +317,17 @@ export class MockBridge implements Bridge {
             halt_category: "ci_test_failure",
             recorded_at: "2026-11-30T00:10:00Z",
           },
-        ] as T;
+        ];
+        const phaseId = typeof args?.phaseId === "string" ? args.phaseId : "";
+        const nightDate = typeof args?.nightDate === "string" ? args.nightDate : "";
+        const projectId = typeof args?.projectId === "string" ? args.projectId : "";
+        return records.filter((rec) => {
+          if (projectId && rec.project_id !== projectId) return false;
+          if (phaseId && rec.phase_id !== phaseId) return false;
+          if (nightDate && !rec.recorded_at.startsWith(nightDate)) return false;
+          return true;
+        }) as T;
+      }
       case "ledger.weekly_report":
         if (this.scenario === "failure") throw new Error("Could not load weekly halt report.");
         if (this.scenario === "empty") {

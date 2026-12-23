@@ -51,5 +51,15 @@ describe("Time and errors ledger", () => {
     await user.type(screen.getByRole("textbox", { name: "ID" }), "2026-01-01");
     await user.click(screen.getByRole("button", { name: "Show ledger" }));
     await waitFor(() => expect(spy).toHaveBeenCalledWith("ledger.summary", { scope: "night", id: "2026-01-01" }));
+    expect(spy).toHaveBeenCalledWith("ledger.phase_log", { nightDate: "2026-01-01" });
+    expect(spy.mock.calls.filter(([method]) => method === "ledger.weekly_report")).toHaveLength(1);
+    expect(screen.queryByText("Weekly top halt causes")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("combobox", { name: "Scope" }));
+    await user.click(screen.getByRole("option", { name: "Phase" }));
+    await user.type(screen.getByRole("textbox", { name: "ID" }), "phase-1");
+    await user.click(screen.getByRole("button", { name: "Show ledger" }));
+    await waitFor(() => expect(spy).toHaveBeenCalledWith("ledger.phase_log", { phaseId: "phase-1" }));
+    expect(spy.mock.calls.filter(([method]) => method === "ledger.weekly_report")).toHaveLength(1);
   });
 });
