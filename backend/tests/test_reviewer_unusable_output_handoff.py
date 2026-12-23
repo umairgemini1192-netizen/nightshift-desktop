@@ -99,6 +99,9 @@ def test_the_kept_text_hides_secrets_and_keeps_stderr() -> None:
         ("opened C:/Users/Umair/project/file.py", "Umair"),
         ("opened C:\\\\Users\\\\Umair\\\\file.py", "Umair"),
         ("opened /home/umair/repo/file.py", "umair"),
+        ('{"Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"}', "eyJhbGciOiJIUzI1NiJ9"),
+        ('{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}', "dXNlcjpwYXNzd29yZA"),
+        ("sent header bearer eyJhbGciOiJIUzI1NiJ9abc", "eyJhbGciOiJIUzI1NiJ9abc"),
     ],
 )
 def test_more_secret_shapes_are_masked(leak: str, secret: str) -> None:
@@ -133,3 +136,30 @@ async def test_an_engine_that_already_failed_is_never_asked_again(tmp_path: Path
     with store:
         assert res.passed is False
         assert len(codex_bad.calls) == 2 and len(claude_bad.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "plain",
+    ["token limit exceeded", "the run is out of tokens", "invalid credentials", "usage limit reached, try again later", "Reviewer output is not valid JSON"],
+)
+def test_ordinary_diagnostics_are_not_blanked(plain: str) -> None:
+    from nightshift.engine.ci import review_output_excerpt
+
+    assert review_output_excerpt(RunnerResult(rc=1, stdout="", stderr=plain)) == plain
+
+
+def test_a_secret_cannot_straddle_the_error_text_cut() -> None:
+    from nightshift.engine.ci import review_output_excerpt
+
+    stderr = "e" * 495 + " GITHUB_TOKEN=ghp_abcdefghijklmnop1234"
+    assert "ghp_abcdefghijklmnop" not in review_output_excerpt(RunnerResult(rc=1, stdout="", stderr=stderr))
+
+
+def test_masking_a_huge_output_is_fast() -> None:
+    import time
+
+    from nightshift.engine.ci import review_output_excerpt
+
+    start = time.time()
+    review_output_excerpt(RunnerResult(rc=0, stdout="token " * 200_000 + "a" * 100_000, stderr=""))
+    assert time.time() - start < 3.0

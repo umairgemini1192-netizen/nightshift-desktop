@@ -66,30 +66,39 @@ logger = logging.getLogger(__name__)
 _SECRET_PATTERNS = (
     # Well-known key shapes.
     re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-|xox[abp]-|AKIA|AIza)[A-Za-z0-9_\-]{8,}"),
-    # name = value, name: value and "name": "value", including env-style names such as GITHUB_TOKEN or DB_PASSWORD.
+    # Authorization headers, plain or JSON-quoted, with or without a scheme word.
+    re.compile(r"""(?i)authorization["']?\s*[:=]\s*["']?(?:(?:basic|bearer)\s+)?[^\s"',;}]+"""),
+    # A bare Bearer or Basic credential.
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=]{12,}"),
+    # name = value, name: value and "name": "value" (a separator is required, so plain words such as
+    # "token limit exceeded" or "invalid credentials" are kept). Name length is bounded.
     re.compile(
-        r"""(?ix)["']?[\w-]*(?:token|password|passwd|secret|api[_-]?key|apikey|authorization|bearer|credential)[\w-]*["']?"""
-        r"""\s*[:=]?\s*(?:basic\s+|bearer\s+)?["']?[^\s"',;}]+"""
+        r"""(?i)["']?[A-Za-z0-9_-]{0,40}(?:token|password|passwd|secret|api[_-]?key|apikey|credential)s?[A-Za-z0-9_-]{0,20}["']?"""
+        r"""\s*[:=]\s*["']?[^\s"',;}]+"""
     ),
-    re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
+    re.compile(r"[\w.+-]{1,64}@[\w-]{1,64}\.[\w.-]{1,64}"),
     # Windows user paths with either slash, and Unix home folders.
     re.compile(r"(?i)[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\\/\s\"']+"),
     re.compile(r"/(?:home|Users)/[^/\s\"']+"),
 )
 
 
+def _mask_secrets(text: str) -> str:
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[hidden]", text)
+    return text
+
+
 def review_output_excerpt(result: Any, limit: int = 2000) -> str:
     """What a reviewer said, kept for diagnosis: stdout and stderr, with secret-like text masked.
 
-    Masking runs on the whole text before it is cut, so a secret cannot survive by straddling the cut.
-    The error output is kept first (it is usually short) so a long normal output cannot crowd it out.
+    Each stream is bounded, then masked, and only then cut, so a secret cannot survive by straddling a cut.
+    The error output goes first (it is usually short) so a long normal output cannot crowd it out.
     """
-    stderr = str(getattr(result, "stderr", "") or "").strip()
-    stdout = str(getattr(result, "stdout", "") or "").strip()
-    text = " | ".join(part for part in (stderr[: limit // 4], stdout) if part)
-    for pattern in _SECRET_PATTERNS:
-        text = pattern.sub("[hidden]", text)
-    return text[:limit]
+    stderr = _mask_secrets(str(getattr(result, "stderr", "") or "").strip()[: limit * 4])[: limit // 4]
+    stdout = _mask_secrets(str(getattr(result, "stdout", "") or "").strip()[: limit * 4])
+    return " | ".join(part for part in (stderr, stdout) if part)[:limit]
 
 
 # How many other independent reviewers a review may be handed to when one gives no usable output.
