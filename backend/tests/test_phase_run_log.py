@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
@@ -547,7 +548,8 @@ async def test_phase_run_records_reads_reviewer_from_real_engine_review_path(tmp
             auto_merge=True,
             release_after_merge=False,
         )
-        rows = await engine.execute_plan(project, [phase], plan_id="plan-real")
+        with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"):
+            rows = await engine.execute_plan(project, [phase], plan_id="plan-real")
         assert rows[0]["status"] == "COMPLETED", rows[0]
         assert len(codex_reviewer.calls) >= 1
 

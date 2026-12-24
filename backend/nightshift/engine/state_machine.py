@@ -113,6 +113,13 @@ TRANSIENT_BLOCK_REASONS: frozenset[str] = frozenset({
     "invalid_review_output",
     "base_branch_moved",
 })
+# Parks that only mean "no independent reviewer is free right now". They are not failures, so they never
+# count toward the circuit breaker and never stop other independent phases from running.
+REVIEWER_WAIT_BLOCK_REASONS: frozenset[str] = frozenset({
+    "no_independent_reviewer",
+    "codex_review_required",
+    "no_look_reviewer",
+})
 # Retries that first bring the branch up to date with main (docs/STOP_AUDIT.md M4).
 REFRESH_FROM_MAIN_BLOCK_REASONS: frozenset[str] = frozenset({"base_branch_moved"})
 
@@ -475,6 +482,10 @@ class EngineStateMachine:
         self._park_retry_delays: tuple[float, ...] = PARK_RETRY_DELAYS_SECONDS
         # Phases whose branch is brought up to date with main before their retry (docs/STOP_AUDIT.md M4).
         self._refresh_from_main: set[str] = set()
+        # Phases whose latest park this run was only "no independent reviewer is available" (never a failure).
+        self._reviewer_wait_parks: set[str] = set()
+        # Set by the last pre-flight check: True only when git could not reach GitHub (the connection dropped).
+        self._preflight_network_down = False
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -604,6 +615,7 @@ class EngineStateMachine:
 
     def pre_flight_checks(self, project: ProjectConfig) -> tuple[bool, str]:
         """Verify disk space, git/gh auth, network reachability, and repo state (BLUEPRINT 5d)."""
+        self._preflight_network_down = False  # only the git check below may set it for this call
         # 1. Disk space (> 5 GB free)
         try:
             total, used, free = shutil.disk_usage(project.local_path if project.local_path.exists() else Path("."))
@@ -615,6 +627,7 @@ class EngineStateMachine:
         # 2. Network and VCS health
         git_stat = self.logins.check_tool("git", repo=project.repo, force=True)
         if git_stat.state in ("Logged out", "Unknown (network)"):
+            self._preflight_network_down = git_stat.state == "Unknown (network)"
             return False, f"Git pre-flight failed: {git_stat.detail}"
 
         gh_stat = self.logins.check_tool("gh", repo=project.repo, force=True)
@@ -892,7 +905,12 @@ class EngineStateMachine:
                     if not pf_ok:
                         self._park_phase(project.id, phase, reason=f"Pre-flight failed: {pf_msg}", next_step="Fix pre-flight issue")
                         parked_ids.add(phase.id)
-                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                        # A dropped connection is not a failing phase: no AI ran and none was wasted, so it never
+                        # counts toward the circuit breaker. The parked phase is retried later in the run (M1).
+                        # Only a real connectivity loss qualifies (git reported "Unknown (network)"); a git or gh
+                        # login failure, low disk and every other pre-flight failure still count.
+                        if not self._preflight_network_down:
+                            self.scheduler.circuit_breaker.record_phase_result(parked=True)
                         summary_rows.append({"phase_id": phase.id, "title": phase.title, "runner": "none", "status": "PARKED", "detail": pf_msg})
                         continue
 
@@ -955,7 +973,8 @@ class EngineStateMachine:
                     self.scheduler.circuit_breaker.record_phase_result(parked=False)
                 elif row["status"] == "PARKED":
                     parked_ids.add(phase.id)
-                    self.scheduler.circuit_breaker.record_phase_result(parked=True)
+                    if not self._parked_waiting_for_reviewer(phase):
+                        self.scheduler.circuit_breaker.record_phase_result(parked=True)
 
                 # Update deck data & morning digest after each phase
                 self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
@@ -1421,6 +1440,21 @@ class EngineStateMachine:
         ))
         return True
 
+    def _note_park_cause(self, phase: PhaseDefinition, block_reason: str) -> None:
+        """Remember, for this run only, whether a phase parked just because no reviewer was available."""
+        if block_reason in REVIEWER_WAIT_BLOCK_REASONS:
+            self._reviewer_wait_parks.add(phase.id)
+        else:
+            self._reviewer_wait_parks.discard(phase.id)
+
+    def _parked_waiting_for_reviewer(self, phase: PhaseDefinition) -> bool:
+        """True when the phase's latest park in this run was only a wait for an independent reviewer.
+
+        The cause is taken from the review step's own block reason, never from saved rows or message text,
+        so an old BLOCKED row cannot hide a new failure and the wording of a reason cannot change the answer.
+        """
+        return phase.id in self._reviewer_wait_parks
+
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)
         self.events.emit(Event(
@@ -1553,6 +1587,7 @@ class EngineStateMachine:
         wt_dir = WORKTREE_ROOT / phase.id.replace("/", "_").replace("\\", "_")
         active_runner_name = "unknown"
         t0 = time.time()
+        self._reviewer_wait_parks.discard(phase.id)
 
         # Ensure a durable pipeline task + frozen requirement contract + lease exist before any worktree/push (AGENT_PIPELINE §3.1)
         pipeline_task, pipeline_contract = self._ensure_pipeline_task(project, phase, plan_id)
@@ -2365,6 +2400,7 @@ class EngineStateMachine:
                     )
             if ci_res.stopped_by_flag or ci_res.detail == STOP_FLAG_REASON:
                 return self._park_for_stop_flag(project, phase, ci_res.last_engine or active_runner_name)
+            self._note_park_cause(phase, ci_res.block_reason or "")
             self._park_phase(project.id, phase, reason=ci_res.detail,
                              next_step=ci_res.next_step or "Fix remaining CI or review failure")
             return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": ci_res.detail}

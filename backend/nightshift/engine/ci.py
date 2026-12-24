@@ -63,6 +63,47 @@ from nightshift.store import Store
 
 logger = logging.getLogger(__name__)
 
+_SECRET_PATTERNS = (
+    # Well-known key shapes.
+    re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-|xox[abp]-|AKIA|AIza)[A-Za-z0-9_\-]{8,}"),
+    # Authorization headers, plain or JSON-quoted, with or without a scheme word.
+    re.compile(r"""(?i)authorization["']?\s*[:=]\s*["']?(?:(?:basic|bearer)\s+)?[^\s"',;}]+"""),
+    # A bare Bearer or Basic credential.
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=]{12,}"),
+    # name = value, name: value and "name": "value" (a separator is required, so plain words such as
+    # "token limit exceeded" or "invalid credentials" are kept). Name length is bounded.
+    re.compile(
+        r"""(?i)["']?[A-Za-z0-9_-]{0,40}(?:token|password|passwd|secret|api[_-]?key|apikey|credential)s?[A-Za-z0-9_-]{0,20}["']?"""
+        r"""\s*[:=]\s*["']?[^\s"',;}]+"""
+    ),
+    re.compile(r"[\w.+-]{1,64}@[\w-]{1,64}\.[\w.-]{1,64}"),
+    # Windows user paths with either slash, and Unix home folders.
+    re.compile(r"(?i)[a-z]:[\\/]+(?:users|documents and settings)[\\/]+[^\\/\s\"']+"),
+    re.compile(r"/(?:home|Users)/[^/\s\"']+"),
+)
+
+
+def _mask_secrets(text: str) -> str:
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[hidden]", text)
+    return text
+
+
+def review_output_excerpt(result: Any, limit: int = 2000) -> str:
+    """What a reviewer said, kept for diagnosis: stdout and stderr, with secret-like text masked.
+
+    Each stream is bounded, then masked, and only then cut, so a secret cannot survive by straddling a cut.
+    The error output goes first (it is usually short) so a long normal output cannot crowd it out.
+    """
+    stderr = _mask_secrets(str(getattr(result, "stderr", "") or "").strip()[: limit * 4])[: limit // 4]
+    stdout = _mask_secrets(str(getattr(result, "stdout", "") or "").strip()[: limit * 4])
+    return " | ".join(part for part in (stderr, stdout) if part)[:limit]
+
+
+# How many other independent reviewers a review may be handed to when one gives no usable output.
+MAX_REVIEWER_HANDOFFS = 3
+
 
 _ROUTINE_ROUTE_REJECTIONS = ("not in allowed ladder", "is disabled by owner", "excluded for this step")
 
@@ -252,6 +293,8 @@ class CiPipelineManager:
 
     # Why the last reviewer route found no engine, in words the owner can act on (empty when one was found).
     last_reviewer_block: str = ""
+    # Set when the reviewer chosen is below the usual reliability bar (router fallback), so the review can say so.
+    last_reviewer_below_bar: str = ""
 
     def __init__(
         self,
@@ -657,6 +700,35 @@ class CiPipelineManager:
             logger.warning("Could not save the stall lesson %s: %s", lesson_id, exc)
         return lesson_id
 
+    def _note_reviewer_below_bar(self, repo: str, pr_number: int, head_sha: str, reviewer: str) -> None:
+        """Say on the PR, once per head, that the reviewer is below the usual reliability bar."""
+        note = self.last_reviewer_below_bar
+        if not note:
+            return
+        noted = self.__dict__.setdefault("_below_bar_noted", set())
+        key = (repo, pr_number, head_sha)
+        if key in noted:
+            return
+        comment = getattr(self.vcs, "comment_on_pr", None)
+        posted = False
+        if callable(comment):
+            body = (
+                f"Night-Shift note: this review is being done by {reviewer}, which is below the usual reliability bar "
+                f"for this kind of change. {note} The review still follows every other rule "
+                "(independent of the authors, exact commit).\n\n---\n_Posted by Night-Shift_"
+            )
+            try:
+                posted = bool(comment(repo, pr_number, body))
+            except Exception as exc:
+                logger.warning("Could not post the reviewer note on PR #%s: %s", pr_number, exc)
+        if posted:
+            noted.add(key)
+        self.events.emit(Event(
+            kind="review.below_bar",
+            plain_text=f"{reviewer} reviews below the usual bar. " + ("Noted on the PR." if posted else "Could not note it on the PR."),
+            level="warn",
+        ))
+
     def select_reviewer(
         self,
         implementer_engine: str,
@@ -681,6 +753,7 @@ class CiPipelineManager:
         self._load_reviewer_candidates(excluded)
 
         self.last_reviewer_block = ""
+        self.last_reviewer_below_bar = ""
         if self.scheduler.router is not None and self.runners:
             route = self.scheduler.router.route_pipeline_task(
                 role="reviewer",
@@ -700,6 +773,9 @@ class CiPipelineManager:
             if runner is None:
                 return None, None
             chosen_name = route.runner if route.runner in self.runners else route.chosen_id
+            if getattr(route, "below_reliability_bar", False):
+                self.last_reviewer_below_bar = route.warning or route.reason
+                logger.warning("Reviewer below the usual reliability bar: %s", self.last_reviewer_below_bar)
             return chosen_name, runner
 
         engine_tiers = {
@@ -733,6 +809,7 @@ class CiPipelineManager:
         Returns (engine, runner, "") when Codex may review, else (None, None, reason).
         Never invokes an ineligible (disabled, cooling down, over budget, logged out) engine.
         """
+        self.last_reviewer_below_bar = ""
         excluded = {provider_for_engine(p) for p in (contributing_providers or set()) if p}
         if "openai" in excluded:
             return None, None, "Codex (openai) contributed to this branch, so it cannot review it independently"
@@ -749,6 +826,8 @@ class CiPipelineManager:
                 why = route.reason or "blocked by routing safeguards"
                 return None, None, f"Codex is not eligible to review: {why}"
             chosen = route.chosen_id
+            if getattr(route, "below_reliability_bar", False):
+                self.last_reviewer_below_bar = route.warning or route.reason
         elif not self.scheduler.is_engine_available("codex"):
             return None, None, "Codex is unavailable (disabled, cooling down, over budget or logged out)"
         runner = self.runners.get(chosen) or self.runners.get("codex")
@@ -1172,6 +1251,7 @@ class CiPipelineManager:
 
                         if should_stop is not None and should_stop():
                             return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
+                        self._note_reviewer_below_bar(repo, pr_number, checked_sha, rev_engine_name)
                         if on_status_change:
                             on_status_change(f"REVIEWING ({rev_engine_name})")
 
@@ -1211,7 +1291,7 @@ class CiPipelineManager:
                             reviewer_tier=rev_tier,
                         )
                         # Retry ONCE with schema/citation errors if invalid (AGENT_PIPELINE §9.2)
-                        if (rev_res.rc != 0 or rev_res.timed_out or not validated.valid) and not rev_res.timed_out:
+                        if (rev_res.rc != 0 or rev_res.timed_out or not validated.valid) and not rev_res.timed_out and not getattr(rev_res, "quota_error", False):
                             if should_stop is not None and should_stop():
                                 return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                             retry_errors = validated.errors or [f"Reviewer exited with rc={rev_res.rc}"]
@@ -1259,17 +1339,23 @@ class CiPipelineManager:
                             )
 
                         # Stop audit M3: a reviewer whose output stays invalid after its retry hands the
-                        # review to another independent AI before the phase stops.
-                        if rev_res.rc != 0 or rev_res.timed_out or not validated.valid:
+                        # review to another independent AI (up to MAX_REVIEWER_HANDOFFS, never one that already failed)
+                        tried_review_providers = {rev_provider}
+                        tried_review_engines = {rev_engine_name}
+                        for _handoff in range(MAX_REVIEWER_HANDOFFS):
+                            if not (rev_res.rc != 0 or rev_res.timed_out or not validated.valid):
+                                break
                             if should_stop is not None and should_stop():
                                 return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                             alt_name, alt_runner = self.select_reviewer(
                                 active_engine,
-                                contributing_providers=set(all_contributing_providers) | {rev_provider},
+                                contributing_providers=set(all_contributing_providers) | tried_review_providers,
                                 risk_class=effective_risk_class,
                                 task_id=task_id_val,
                             )
-                            if alt_runner is not None and alt_name and alt_name != rev_engine_name:
+                            if alt_runner is not None and alt_name and alt_name not in tried_review_engines:
+                                tried_review_providers.add(provider_for_engine(alt_name))
+                                tried_review_engines.add(alt_name)
                                 logger.info("%s gave an invalid review; %s reviews instead", rev_engine_name, alt_name)
                                 if on_status_change:
                                     on_status_change(f"REVIEWING ({alt_name})")
@@ -1279,7 +1365,7 @@ class CiPipelineManager:
                                 rev_t2 = active_time()
                                 handoff_attempt = SafeRecorder(self.store).begin(
                                     "M3_reviewer_handoff", f"hand the review to {alt_name}", category="invalid_output",
-                                    value="invalid_review_output", excerpt="the first reviewer's output was invalid",
+                                    value="invalid_review_output", excerpt=review_output_excerpt(rev_res),
                                     phase_id=phase_id, task_id=task_id_val,
                                 )
                                 try:
@@ -1325,6 +1411,8 @@ class CiPipelineManager:
                                         wall_seconds=round(active_time() - rev_t2, 3),
                                         outcome="ok" if (rev_res.rc == 0 and not rev_res.timed_out and validated.valid) else "retry",
                                     )
+                            else:
+                                break
 
                         if rev_res.rc == 0 and not rev_res.timed_out and not validated.valid:
                             # A line number past the end of a real file is a reviewer slip, not a reason to stop:
@@ -1345,6 +1433,14 @@ class CiPipelineManager:
 
                         if rev_res.rc != 0 or rev_res.timed_out or not validated.valid:
                             err_detail = "; ".join(validated.errors) if validated.errors else f"rc={rev_res.rc}"
+                            # Keep what the last reviewer actually said, so an unusable review can be diagnosed later.
+                            final_attempt = SafeRecorder(self.store).begin(
+                                "review_output_unusable", f"park: {rev_engine_name} gave no usable review",
+                                category="invalid_output", value=f"final:{rev_engine_name}",
+                                excerpt=review_output_excerpt(rev_res),
+                                phase_id=phase_id, task_id=task_id_val,
+                            )
+                            SafeRecorder(self.store).finish(final_attempt, "FAILED", evidence=err_detail[:500])
                             return CiWatchResult(
                                 passed=False,
                                 rounds_used=round_num,
