@@ -572,3 +572,37 @@ async def test_phase_run_records_reads_reviewer_from_real_engine_review_path(tmp
         digest_text = digest_path.read_text(encoding="utf-8")
         assert "`codex`" in digest_text
 
+
+def test_weekly_halt_report_unclassified_park_with_run_end_incident_no_double_count(store):
+    now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    parked_at = now - timedelta(minutes=5)
+    reason = "Waiting for dependencies to merge before merging this PR"
+    bus = EventBus(store)
+    with store.connection:
+        store.connection.execute("UPDATE phases SET status = 'parked', finished_at = NULL WHERE id = 'ph-1'")
+        store.connection.execute("UPDATE phases SET status = 'pending', finished_at = NULL WHERE id = 'ph-2'")
+    run_id = bus.emit(
+        Event(kind="run.started", plain_text="Started run for Demo (project proj-1).", ts=_ts(parked_at - timedelta(minutes=1)))
+    )
+    store.park_phase("ph-1", reason=reason, next_step="Wait for dependencies")
+    bus.emit(
+        Event(
+            kind="phase.parked",
+            plain_text=f"Parked Phase 1: Backend: {reason}",
+            level="warn",
+            phase_id="ph-1",
+            ts=_ts(parked_at),
+        )
+    )
+    bus.emit(
+        Event(kind="run.finished", plain_text="Finished run for Demo.", ts=_ts(parked_at + timedelta(seconds=5)))
+    )
+    record_run_lesson_occurrences(store, run_id)
+
+    report = weekly_halt_report(store, project_id="proj-1", days=7, now=now)
+    assert report["total_halts"] == 1
+    assert len(report["causes"]) == 1
+    assert report["causes"][0]["cause"] == "unclassified"
+    assert report["causes"][0]["title"] == "Phase halted unexpectedly"
+    assert report["causes"][0]["count"] == 1
+

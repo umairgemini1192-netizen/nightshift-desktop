@@ -540,6 +540,7 @@ def _classify_halt_reason(reason: str) -> str:
 
 
 _HALT_STATUSES = frozenset(('parked', 'blocked', 'failed'))
+_GENERIC_HALT_CATEGORIES = frozenset(('unclassified', 'parked', 'blocked', 'failed'))
 
 
 def _phase_record_from_store(
@@ -975,6 +976,8 @@ def weekly_halt_report(
     def _add_halt(pid: str, category: str, ts_dt: datetime, *, dedupe_seconds: float = 0.0) -> None:
         if category == 'owner_stop':
             return
+        if category in _GENERIC_HALT_CATEGORIES:
+            category = 'unclassified'
         if dedupe_seconds > 0.0 and pid:
             for prev_pid, prev_cat, prev_dt in recorded_halts:
                 if prev_pid == pid and prev_cat == category and abs((ts_dt - prev_dt).total_seconds()) <= dedupe_seconds:
@@ -1098,7 +1101,13 @@ def weekly_halt_report(
             continue
         pid = str(rec['phase_id'])
         category = rec.get('halt_category') or _classify_halt_reason(rec['halt_cause'])
-        if any(prev_pid == pid and prev_cat == category for prev_pid, prev_cat, _ in recorded_halts):
+        if category in _GENERIC_HALT_CATEGORIES:
+            category = 'unclassified'
+        if any(
+            prev_pid == pid
+            and (prev_cat == category or abs((ts_dt - prev_dt).total_seconds()) <= 60.0)
+            for prev_pid, prev_cat, prev_dt in recorded_halts
+        ):
             continue
         _add_halt(pid, category, ts_dt, dedupe_seconds=60.0)
 
