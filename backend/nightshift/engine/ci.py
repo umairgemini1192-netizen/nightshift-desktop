@@ -1665,6 +1665,8 @@ class CiPipelineManager:
                     job_name=f"PR #{pr_number} CI",
                     should_stop=should_stop,
                 )
+                if should_stop is not None and should_stop():
+                    return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                 triage_block = f"\n\nStage 4 Triage Summary (<= 10 lines):\n{triage_res.render()}\n"
 
             # Same-error detector & engine rotation (BLUEPRINT 5d):
@@ -1745,6 +1747,9 @@ class CiPipelineManager:
             if on_status_change:
                 on_status_change(f"AUTO_FIX_{round_num + 1} ({active_engine})")
 
+            if should_stop is not None and should_stop():
+                return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
+
             # Check for merge conflicts with main first (rebase-free update per BLUEPRINT 5d)
             merge_ok, merge_msg = self.vcs.merge_main_into_branch(worktree_dir)
             conflict_note = ""
@@ -1778,6 +1783,8 @@ class CiPipelineManager:
                 return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected CI fixer {active_engine} is unavailable.", last_engine=active_engine)
 
             if should_stop is not None and should_stop():
+                if not merge_ok or self.vcs.has_unresolved_merge(worktree_dir):
+                    self.vcs.abort_merge(worktree_dir)
                 return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
             sha_before = self.vcs.remote_branch_sha(local_repo, branch)
             self.scheduler.record_invocation()

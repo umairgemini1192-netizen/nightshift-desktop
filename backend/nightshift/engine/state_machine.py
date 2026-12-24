@@ -1320,6 +1320,8 @@ class EngineStateMachine:
         It is an AI invocation like any CI fix: it respects the run's invocation cap and is counted in usage and
         the economics ledger, and the fixer's provider is recorded as a contributor before it runs.
         """
+        if self.is_stop_flag_present():
+            return
         task = (self.store.get_task(task_id) if task_id else None) or self.store.get_task_by_branch(phase.branch)             or self.store.get_task(f"task-{phase.id}") or {}
         if not self.scheduler.has_run_budget_remaining():
             self.events.emit(Event(
@@ -1365,6 +1367,8 @@ class EngineStateMachine:
             phase_id=phase.id,
             payload={"project_id": project.id, "engine": choice.engine},
         ))
+        if self.is_stop_flag_present():
+            return
         self.scheduler.record_invocation()
         self.quota.record_usage(choice.engine, choice.model or "", event="dispatch")
         t_fix = active_time()
@@ -1621,6 +1625,9 @@ class EngineStateMachine:
                 interval_seconds=self._lease_heartbeat_interval,
                 on_lease_lost=_on_lease_lost,
             ):
+                if self.is_stop_flag_present():
+                    self._refresh_from_main.discard(phase.id)
+                    return self._park_for_stop_flag(project, phase)
                 if phase.id in self._refresh_from_main:
                     # Inside the lease and the pause handler: Pause during the conflict fix checkpoints as usual.
                     self._refresh_from_main.discard(phase.id)

@@ -784,3 +784,218 @@ async def test_stop_flag_during_triage_stage_stops_without_trying_next_candidate
         assert len(qwen.calls) == 1
         assert len(deepseek.calls) == 0
         assert summary.engine_id == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_ci_triage_skips_merge_main_and_fixer(tmp_path: Path) -> None:
+    """STOP.flag created during run_triage_stage stops before merge_main_into_branch and fixer dispatch."""
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.verify import RiskAssessment
+    from nightshift.engine.scheduler import Scheduler
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="pending")
+        store.upsert_engine("qwen", "qwen", "", enabled=1)
+        store.upsert_engine("agy", "agy", "", enabled=1)
+        store.set_setting("pipeline.small_job_ladder", json.dumps(["qwen"]))
+
+        contract = {
+            "id": "c1",
+            "task_id": "",
+            "budget": {"max_tokens": 120000, "max_usd_est": 0.5, "max_attempts": 3, "max_ci_fix_rounds": 3},
+        }
+
+        stopped = False
+
+        def set_flag_on_triage(*_args) -> None:
+            nonlocal stopped
+            stopped = True
+
+        qwen = FakeRunner(name="qwen", responses=[RunnerResult(rc=0, stdout="ROOT_CAUSE: x\nFILE_LINE: a.py:1\nSUGGESTED_FIX: y", stderr="")], on_call=set_flag_on_triage)
+        agy = FakeRunner(name="agy")
+        runners = {"qwen": qwen, "agy": agy}
+
+        vcs = FakeGitGh()
+        vcs.merge_conflict = True
+        vcs.add_pr("feat/p1", number=10, head_sha="sha-1")
+        vcs.ci_results[10] = [False, False, False]
+        vcs.local_head_sha = lambda _d: "sha-1"  # type: ignore[method-assign]
+
+        scheduler = Scheduler(store, QuotaLedger(store), runners=runners)
+        scheduler.is_engine_available = lambda _e, _m="": True  # type: ignore[method-assign]
+        ci_mgr = CiPipelineManager(vcs=vcs, store=store, scheduler=scheduler, runners=runners, event_bus=EventBus(store))
+
+        wt_dir = tmp_path / "wt"
+        wt_dir.mkdir()
+        res = await ci_mgr.watch_and_heal(
+            repo="o/r",
+            local_repo=tmp_path,
+            worktree_dir=wt_dir,
+            phase_id="p1",
+            phase_title="Phase One",
+            branch="feat/p1",
+            pr_number=10,
+            initial_engine="agy",
+            risk=RiskAssessment(level="low", reasons=[]),
+            max_retries=2,
+            task_contract=contract,
+            require_independent_reviewer=False,
+            should_stop=lambda: stopped,
+        )
+
+        assert res.passed is False
+        assert res.stopped_by_flag is True
+        assert len(qwen.calls) == 1
+        assert not any("fix the CI failure" in c["prompt"] for c in agy.calls)
+        assert vcs.main_merges == []
+        assert vcs.aborted_merges == []
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_conflicted_merge_main_aborts_merge(tmp_path: Path) -> None:
+    """If STOP.flag appears during a conflicted merge_main_into_branch, watch_and_heal aborts the merge."""
+    from nightshift.engine.ci import CiPipelineManager
+    from nightshift.engine.verify import RiskAssessment
+    from nightshift.engine.scheduler import Scheduler
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.upsert_engine("agy", "agy", "", enabled=1)
+        agy = FakeRunner(name="agy")
+        runners = {"agy": agy}
+
+        stopped = False
+        vcs = FakeGitGh()
+        vcs.merge_conflict = True
+        vcs.add_pr("feat/p1", number=10, head_sha="sha-1")
+        vcs.ci_results[10] = [False, False, False]
+        vcs.local_head_sha = lambda _d: "sha-1"  # type: ignore[method-assign]
+
+        orig_merge = vcs.merge_main_into_branch
+
+        def conflict_and_drop_flag(worktree_dir: Path) -> tuple[bool, str]:
+            nonlocal stopped
+            stopped = True
+            return orig_merge(worktree_dir)
+
+        vcs.merge_main_into_branch = conflict_and_drop_flag  # type: ignore[method-assign]
+
+        scheduler = Scheduler(store, QuotaLedger(store), runners=runners)
+        scheduler.is_engine_available = lambda _e, _m="": True  # type: ignore[method-assign]
+        ci_mgr = CiPipelineManager(vcs=vcs, store=store, scheduler=scheduler, runners=runners, event_bus=EventBus(store))
+
+        wt_dir = tmp_path / "wt"
+        wt_dir.mkdir()
+        res = await ci_mgr.watch_and_heal(
+            repo="o/r",
+            local_repo=tmp_path,
+            worktree_dir=wt_dir,
+            phase_id="p1",
+            phase_title="Phase One",
+            branch="feat/p1",
+            pr_number=10,
+            initial_engine="agy",
+            risk=RiskAssessment(level="low", reasons=[]),
+            max_retries=2,
+            require_independent_reviewer=False,
+            should_stop=lambda: stopped,
+        )
+
+        assert res.passed is False
+        assert res.stopped_by_flag is True
+        assert len(agy.calls) == 0
+        assert len(vcs.aborted_merges) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_after_prepare_worktree_skips_refresh_and_conflict_fixer(tmp_path: Path) -> None:
+    """STOP.flag created during prepare_worktree prevents _refresh_branch_from_main and conflict-fixer dispatch."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="pending")
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        vcs = FakeGitGh()
+        vcs.merge_conflict = True
+        orig_prepare = vcs.prepare_worktree
+
+        def prepare_and_drop_flag(*args, **kwargs):
+            orig_prepare(*args, **kwargs)
+            flag_path.write_text("stop\n", encoding="utf-8")
+
+        vcs.prepare_worktree = prepare_and_drop_flag  # type: ignore[method-assign]
+
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+        engine._refresh_from_main.add("p1")
+
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phase = PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True)
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            row = await engine._execute_phase(project, phase, "plan-1", "main")
+
+        assert row["status"] == "PARKED"
+        assert row["stop_flag"] is True
+        assert row["detail"] == STOP_FLAG_REASON
+        assert "p1" not in engine._refresh_from_main
+        assert runner.calls == []
+        assert vcs.main_merges == []
+        assert vcs.aborted_merges == []
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_refresh_conflict_skips_conflict_fixer(tmp_path: Path) -> None:
+    """STOP.flag created when refresh merge conflicts prevents _resolve_main_conflict from dispatching a fixer."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="pending")
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        vcs = FakeGitGh()
+        vcs.merge_conflict = True
+        orig_merge = vcs.merge_main_into_branch
+
+        def conflict_and_drop_flag(worktree_dir: Path) -> tuple[bool, str]:
+            flag_path.write_text("stop\n", encoding="utf-8")
+            return orig_merge(worktree_dir)
+
+        vcs.merge_main_into_branch = conflict_and_drop_flag  # type: ignore[method-assign]
+
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+        engine._refresh_from_main.add("p1")
+
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phase = PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True)
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            row = await engine._execute_phase(project, phase, "plan-1", "main")
+
+        assert row["status"] == "PARKED"
+        assert row["stop_flag"] is True
+        assert row["detail"] == STOP_FLAG_REASON
+        assert len(vcs.aborted_merges) == 1
+        assert runner.calls == []
+
