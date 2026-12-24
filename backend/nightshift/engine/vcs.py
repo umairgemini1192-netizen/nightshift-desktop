@@ -2253,6 +2253,7 @@ class FakeGitGh:
         self.closed_prs: dict[str, dict[str, Any]] = {}
         self.ci_results: dict[int, list[bool]] = {}  # list of outcomes per attempt
         self.ci_flaky: dict[int, bool] = {}
+        self.ci_stuck_pending: set[int] = set()
         self.failed_ci_logs: dict[str, str] = {}
         self.worktrees: dict[str, Path] = {}
         self.ci_poll_steps: dict[int, list[Callable[[], None]]] = {}
@@ -2423,6 +2424,8 @@ class FakeGitGh:
                 if on_poll() is False:
                     return False, "Stopped watching: the pull request head changed."
             self.ci_poll_steps.pop(pr_number, None)
+        if pr_number in self.ci_stuck_pending:
+            return False, "Timed out waiting for CI checks."
         if pr_number in self.ci_flaky and self.ci_flaky[pr_number]:
             # Flaky check: passes on re-run
             self.ci_flaky[pr_number] = False
