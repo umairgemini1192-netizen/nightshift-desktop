@@ -211,7 +211,7 @@ def generate_deck_data(
         if reason_text == "stopped by STOP.flag":
             detail_text = (
                 "Stopped by STOP.flag in the Night-Shift data folder. "
-                "Removing the file does not auto-resume; remove STOP.flag and resume when ready."
+                "Removing the file does not auto-resume; make sure STOP.flag is absent before resuming."
             )
         else:
             detail_text = reason_text

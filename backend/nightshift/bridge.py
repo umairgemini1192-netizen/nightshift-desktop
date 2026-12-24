@@ -107,11 +107,16 @@ class BridgeAPI:
         if self._engine is not None and hasattr(self._engine, "is_stop_flag_present"):
             try:
                 return bool(self._engine.is_stop_flag_present())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to check STOP.flag via engine: %s", exc)
+                return True
         db_path = getattr(self._store, "db_path", None)
         if db_path is not None and str(db_path) != ":memory:":
-            return (Path(db_path).parent / "STOP.flag").exists()
+            try:
+                return (Path(db_path).parent / "STOP.flag").exists()
+            except OSError as exc:
+                logger.warning("Failed to check STOP.flag on disk: %s", exc)
+                return True
         return False
 
     def recover_interrupted_run(self) -> None:
@@ -1023,6 +1028,11 @@ class BridgeAPI:
 
         # AI Planning Council (BLUEPRINT 5b)
         if method == "council.run":
+            if self._stop_flag_present():
+                return {
+                    "ok": False,
+                    "error": "STOP.flag is in the Night-Shift data folder. Remove STOP.flag before starting or resuming a run.",
+                }
             goal = str(payload.get("goal") or "").strip()
             if not goal:
                 return {"ok": False, "error": "Describe what you want built before running the Planning Council."}

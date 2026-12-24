@@ -30,6 +30,7 @@ const PLAN_STUDIO_SCENARIOS = [
 
 const MISSION_CONTROL_SCENARIOS = [
   "idle",
+  "stop-flag",
   "running",
   "running-elsewhere",
   "coding",
@@ -90,6 +91,9 @@ for (const scenario of MISSION_CONTROL_SCENARIOS) {
           await expect(page.getByText(/Stage elapsed:/).first()).toBeVisible();
           await expect(page.getByRole("heading", { name: "Active Pipeline" })).toBeVisible();
           await expect(page.getByText(/Optimizer tools are off/)).toBeVisible();
+        }
+        if (scenario === "stop-flag") {
+          await expect(page.getByTestId("stop-flag-banner")).toBeVisible();
         }
         await page.evaluate((th) => {
           localStorage.setItem("nightshift.theme", th);

@@ -2,6 +2,7 @@ import type { AppSnapshot, LoginCheckItem, ScenarioName } from "./types";
 
 export const SCENARIO_NAMES: readonly ScenarioName[] = [
   "idle",
+  "stop-flag",
   "running",
   "first-run-live",
   "failure",
@@ -833,6 +834,13 @@ for (const name of ["coding", "coding-stalled"] as const) {
   SCENARIO_FIXTURES[name] = structuredClone(SCENARIO_FIXTURES.running);
   SCENARIO_FIXTURES[name].scenario = name;
 }
+
+SCENARIO_FIXTURES["stop-flag"] = {
+  ...structuredClone(SCENARIO_FIXTURES.idle),
+  scenario: "stop-flag",
+  headline: "Stopped because STOP.flag is in the Night-Shift data folder.",
+  stopFlagPresent: true,
+};
 
 export function parseScenarioParam(search: string): ScenarioName {
   const params = new URLSearchParams(search);

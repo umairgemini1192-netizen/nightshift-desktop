@@ -839,6 +839,21 @@ class EngineStateMachine:
                         if prior.get("status") in ("merging", "merged", "releasing", "verifying_build") or (prior.get("status") == "parked" and prior.get("pr_number")):
                             row = self._finish_merged_delivery(project, phase, merged_pr, "none")
                             summary_rows.append(row)
+                            if row.get("stop_flag"):
+                                parked_ids.add(phase.id)
+                                stopped_emitted = True
+                                self.events.emit(Event(
+                                    kind="run.stopped",
+                                    plain_text=(
+                                        f"Stopped cleanly after {phase.title} because STOP.flag is in the Night-Shift data folder. "
+                                        "Remove STOP.flag and start or resume manually."
+                                    ),
+                                    level="info",
+                                    phase_id=phase.id,
+                                    payload={"project_id": project.id, "stop_flag": True},
+                                ))
+                                self._write_digest_safely(project, summary_rows, current_phase_title=phase.title)
+                                break
                             # SKIPPED = historic merge with no delivery: still a completed dependency.
                             if row["status"] in ("COMPLETED", "SKIPPED"):
                                 completed_ids.add(phase.id)

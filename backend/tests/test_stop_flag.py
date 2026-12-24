@@ -200,6 +200,7 @@ def test_stop_flag_bridge_and_deck_plain_english(tmp_path: Path) -> None:
         item = deck["needs_you"][0]
         assert "STOP.flag" in item["detail"]
         assert "auto-resume" in item["detail"]
+        assert "absent before resuming" in item["detail"]
         assert item["action_kind"] == "resume_run"
 
 
@@ -998,4 +999,78 @@ async def test_stop_flag_during_refresh_conflict_skips_conflict_fixer(tmp_path: 
         assert row["detail"] == STOP_FLAG_REASON
         assert len(vcs.aborted_merges) == 1
         assert runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_on_already_merged_delivery_emits_run_stopped_not_finished(tmp_path: Path) -> None:
+    """When _finish_merged_delivery stops on STOP.flag, the run emits run.stopped rather than run.finished."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="merged", pr_number=11)
+
+        vcs = FakeGitGh()
+        vcs.merged_prs["feat/p1"] = {"number": 11, "headRefName": "feat/p1", "mergeCommit": {"oid": "sha-merge-11"}}
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phase = PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True, release_after_merge=True)
+
+        def fake_finish_merged_delivery(proj, ph, merged_pr, runner_name):
+            (tmp_path / STOP_FLAG_FILENAME).write_text("stop\n", encoding="utf-8")
+            return engine._park_for_stop_flag(proj, ph, runner_name)
+
+        with patch.object(engine, "_finish_merged_delivery", side_effect=fake_finish_merged_delivery):
+            rows = await engine.execute_plan(project, [phase], plan_id="plan-1")
+
+        assert len(rows) == 1
+        assert rows[0]["stop_flag"] is True
+        event_kinds = [e["kind"] for e in store.list_events(limit=50)]
+        assert "run.stopped" in event_kinds
+        assert "run.finished" not in event_kinds
+        assert runner.calls == []
+
+
+def test_stop_flag_refuses_council_run_and_logs_flag_check_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """council.run refuses when STOP.flag is present, and bridge flag-check errors log and fail closed."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        flag_path.write_text("stop\n", encoding="utf-8")
+
+        events = EventBus(store)
+        registry = ModuleRegistry()
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner()})
+        bridge = BridgeAPI(store=store, events=events, registry=registry, engine=engine)
+
+        council_res = bridge.call("council.run", {"projectId": "proj-1", "goal": "Build something"})
+        assert council_res["ok"] is False
+        assert council_res["error"] == (
+            "STOP.flag is in the Night-Shift data folder. Remove STOP.flag before starting or resuming a run."
+        )
+
+        flag_path.unlink()
+        with patch.object(engine, "is_stop_flag_present", side_effect=RuntimeError("unreadable flag")):
+            with caplog.at_level("WARNING"):
+                assert bridge._stop_flag_present() is True
+                blocked_res = bridge.call("council.run", {"projectId": "proj-1", "goal": "Build something"})
+
+        assert blocked_res["ok"] is False
+        assert "STOP.flag" in blocked_res["error"]
+        assert "Failed to check STOP.flag via engine" in caplog.text
+
 

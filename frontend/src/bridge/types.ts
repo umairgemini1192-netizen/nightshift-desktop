@@ -1,5 +1,6 @@
 export type ScenarioName =
   | "idle"
+  | "stop-flag"
   | "first-run-live"
   | "running"
   | "running-elsewhere"
