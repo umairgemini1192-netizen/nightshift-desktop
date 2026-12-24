@@ -1,7 +1,12 @@
 """Orchestration engine subpackage: planner, scheduler, state machine, verifier, CI, release, logins, deck."""
 
 from nightshift.engine.ci import CiPipelineManager, CiWatchResult, ReviewFinding, parse_review_findings
-from nightshift.engine.council import CouncilRoleResult, CouncilSessionResult, PlanningCouncil
+from nightshift.engine.council import (
+    CouncilRoleResult,
+    CouncilSessionResult,
+    CouncilStoppedError,
+    PlanningCouncil,
+)
 from nightshift.engine.deck import generate_deck_data, write_morning_digest
 from nightshift.engine.logins import LoginCheckResult, LoginHealthChecker
 from nightshift.engine.pipeline_contracts import DiffPathEntry, MergeAuthorization, MergeGate, provider_for_engine
@@ -71,6 +76,7 @@ __all__ = [
     "PlanningCouncil",
     "CouncilRoleResult",
     "CouncilSessionResult",
+    "CouncilStoppedError",
     "Router",
     "RouterDecision",
     "RouterScore",

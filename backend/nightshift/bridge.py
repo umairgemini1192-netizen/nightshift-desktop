@@ -17,7 +17,12 @@ from typing import Any, Callable
 
 from nightshift import __version__
 from nightshift.autostart import AutostartManager
-from nightshift.engine.council import CouncilRoleResult, CouncilSessionResult, PlanningCouncil
+from nightshift.engine.council import (
+    CouncilRoleResult,
+    CouncilSessionResult,
+    CouncilStoppedError,
+    PlanningCouncil,
+)
 from nightshift.engine.credentials import CredentialStore, get_credential_store
 from nightshift.engine.deck import generate_deck_data
 from nightshift.engine.router import effective_model
@@ -1041,10 +1046,17 @@ class BridgeAPI:
             project = self._store.get_project(project_id) if project_id else None
             repo_path = Path(project["local_path"]) if project and project.get("local_path") else Path(".")
             plan_id = str(payload.get("planId") or "") or None
-            council = PlanningCouncil(self._store, self._get_router())
-            session = asyncio.run(
-                council.run_council(goal=goal, repo_path=repo_path, plan_id=plan_id, project_id=project_id or None)
+            council = PlanningCouncil(
+                self._store,
+                self._get_router(),
+                should_stop=self._stop_flag_present,
             )
+            try:
+                session = asyncio.run(
+                    council.run_council(goal=goal, repo_path=repo_path, plan_id=plan_id, project_id=project_id or None)
+                )
+            except CouncilStoppedError as exc:
+                return {"ok": False, "error": str(exc)}
             self._events.emit(
                 Event(
                     kind="council.completed",

@@ -1074,3 +1074,92 @@ def test_stop_flag_refuses_council_run_and_logs_flag_check_errors(
         assert "Failed to check STOP.flag via engine" in caplog.text
 
 
+def test_stop_flag_during_council_draft_stops_before_critique_and_final(tmp_path: Path) -> None:
+    """Creating STOP.flag during the draft call halts council.run before critique or final AI calls start."""
+    from nightshift.engine.council import PlanningCouncil
+    from nightshift.engine.router import Router, seed_default_engines
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        seed_default_engines(store)
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        dispatched: list[str] = []
+        draft_json = json.dumps(
+            {
+                "title": "Plan",
+                "phases": [
+                    {"id": "p1", "title": "P1", "branch": "feat/p1", "prompt": "Do P1", "depends_on": []},
+                ],
+            }
+        )
+
+        class FakeCouncilRunner:
+            def __init__(self, runner_name: str) -> None:
+                self.name = runner_name
+
+            async def run(self, prompt: str, workdir: Path, model: str = "") -> RunnerResult:
+                dispatched.append(self.name)
+                if len(dispatched) == 1:
+                    flag_path.write_text("stop\n", encoding="utf-8")
+                    return RunnerResult(rc=0, stdout=draft_json, stderr="")
+                pytest.fail(f"Unexpected runner call after STOP.flag was created: {self.name}")
+
+        events = EventBus(store)
+        registry = ModuleRegistry()
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner()})
+        bridge = BridgeAPI(store=store, events=events, registry=registry, engine=engine)
+
+        with (
+            patch.object(Router, "is_engine_installed", return_value=True),
+            patch.object(
+                PlanningCouncil,
+                "_default_runner_factory",
+                side_effect=lambda runner_name, _eng_id: FakeCouncilRunner(runner_name),
+            ),
+        ):
+            res = bridge.call("council.run", {"projectId": "proj-1", "goal": "Build something"})
+
+        assert res["ok"] is False
+        assert "STOP.flag" in res["error"]
+        assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_council_draft_blocks_invalid_json_retry(tmp_path: Path) -> None:
+    """Creating STOP.flag during a malformed draft response stops before the invalid-JSON retry."""
+    from nightshift.engine.council import CouncilStoppedError, PlanningCouncil
+    from nightshift.engine.router import Router, seed_default_engines
+
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        seed_default_engines(store)
+        quota = QuotaLedger(store)
+        router = Router(store, quota)
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        calls = 0
+
+        class MalformedDraftRunner:
+            name = "gemini"
+
+            async def run(self, prompt: str, workdir: Path, model: str = "") -> RunnerResult:
+                nonlocal calls
+                calls += 1
+                flag_path.write_text("stop\n", encoding="utf-8")
+                return RunnerResult(rc=0, stdout="not valid json", stderr="")
+
+        council = PlanningCouncil(
+            store,
+            router,
+            runner_factory=lambda _runner_name, _eng_id: MalformedDraftRunner(),
+            should_stop=flag_path.exists,
+        )
+
+        with patch.object(router, "is_engine_installed", return_value=True):
+            with pytest.raises(CouncilStoppedError, match="STOP\\.flag"):
+                await council.run_council("Build something", tmp_path)
+
+        assert calls == 1
+
+

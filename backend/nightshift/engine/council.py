@@ -148,6 +148,10 @@ def generate_repo_snapshot(repo_path: Path, max_chars: int = 14000) -> str:
     return full_snapshot[:max_chars]
 
 
+class CouncilStoppedError(RuntimeError):
+    """Raised when STOP.flag halts the Planning Council between AI calls."""
+
+
 class PlanningCouncil:
     """AI Planning Council coordinator (Gemini draft -> GPT critique -> Claude final)."""
 
@@ -156,10 +160,19 @@ class PlanningCouncil:
         store: Store,
         router: Router,
         runner_factory: Callable[[str, str], Runner] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
         self.store = store
         self.router = router
         self.runner_factory = runner_factory or self._default_runner_factory
+        self.should_stop = should_stop
+
+    def _check_stop(self) -> None:
+        if self.should_stop is not None and self.should_stop():
+            raise CouncilStoppedError(
+                "Stopped Planning Council because STOP.flag is in the Night-Shift data folder. "
+                "Remove STOP.flag before starting or resuming a run."
+            )
 
     def _default_runner_factory(self, runner_name: str, engine_id: str) -> Runner:
         ledger = self.router.quota_ledger
@@ -221,6 +234,7 @@ class PlanningCouncil:
         current_prompt = prompt
 
         while retries <= 1:
+            self._check_stop()
             res: RunnerResult = await runner.run(current_prompt, workdir, model=model)
             raw = res.stdout if res.rc == 0 or res.stdout else res.stderr
             parsed_in, parsed_out = parse_cli_usage(raw)
@@ -327,6 +341,7 @@ class PlanningCouncil:
         exclude_engines: set[str] | None = None,
     ) -> CouncilRoleResult:
         """Role 1: Draft - Gemini (or next best planner)."""
+        self._check_stop()
         t0 = time.time()
         eng_id, runner_name, model, substituted, sub_reason = self._resolve_role_engine("draft", "gemini", exclude_engines)
         runner = self.runner_factory(runner_name, eng_id)
@@ -374,6 +389,7 @@ class PlanningCouncil:
         exclude_engines: set[str] | None = None,
     ) -> CouncilRoleResult:
         """Role 2: Critique - GPT / Codex (or next best planner)."""
+        self._check_stop()
         t0 = time.time()
         eng_id, runner_name, model, substituted, sub_reason = self._resolve_role_engine("critique", "codex", exclude_engines)
         runner = self.runner_factory(runner_name, eng_id)
@@ -430,6 +446,7 @@ class PlanningCouncil:
         exclude_engines: set[str] | None = None,
     ) -> CouncilRoleResult:
         """Role 3: Final review - Claude (skipped if budget pressure is high)."""
+        self._check_stop()
         t0 = time.time()
         claude_eng = self.store.get_engine("claude")
         claude_budget = claude_eng.get("budget_json", "{}") if claude_eng else "{}"
@@ -513,6 +530,7 @@ class PlanningCouncil:
         exclude_engines: set[str] | None = None,
     ) -> CouncilSessionResult:
         """Run the full 3-role Planning Council session."""
+        self._check_stop()
         pid = plan_id or f"plan-{int(time.time())}"
 
         # Ensure parent plan (and project) exist so council_runs foreign key is satisfied
