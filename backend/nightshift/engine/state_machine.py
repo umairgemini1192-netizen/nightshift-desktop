@@ -1852,7 +1852,16 @@ class EngineStateMachine:
                             continue
                     route = getattr(self.scheduler, "last_route_decision", None)
                     blocker = str(getattr(route, "reason", "") or "").strip()
-                    detail = blocker or f"cooldown, budget, or routing safeguard; earliest reset {earliest_str}"
+                    if earliest is not None:
+                        cooled_list = ", ".join(sorted(getattr(self.scheduler, "last_cooldown_excluded", frozenset()) or ()))
+                        quota_note = (
+                            f"Quota cooldown active ({cooled_list}; earliest reset {earliest_str})"
+                            if cooled_list
+                            else f"Quota cooldown active (earliest reset {earliest_str})"
+                        )
+                        detail = f"{quota_note}: {blocker}" if blocker else quota_note
+                    else:
+                        detail = blocker or f"cooldown, budget, or routing safeguard; earliest reset {earliest_str}"
                     self.events.emit(Event(
                         kind="quota.exhausted",
                         plain_text=f"No eligible engine available: {detail}.",
@@ -1917,6 +1926,25 @@ class EngineStateMachine:
 
                 if phase_clock.jumped():
                     self.logins.check_all(repo=project.repo, force=True)
+
+                if getattr(res, "quota_error", False):
+                    eng_row = self.store.get_engine(active_runner_name)
+                    q_runner = str((eng_row or {}).get("runner") or getattr(runner_obj, "name", "") or active_runner_name)
+                    q_model = choice.model or "default"
+                    if not self.quota.is_cooling_down(q_runner, q_model):
+                        if res.reset_at:
+                            self.store.record_ledger_entry(
+                                runner=q_runner,
+                                model=q_model,
+                                event="quota_error",
+                                reset_at=res.reset_at,
+                            )
+                        else:
+                            self.quota.record_quota_error(
+                                q_runner,
+                                q_model,
+                                res.stderr or res.stdout or "Quota exhausted",
+                            )
 
                 # Misconfigured CLI argument error -> mark misconfigured & skip without burning an attempt
                 combined_err = f"{res.stdout}\n{res.stderr}".lower()
