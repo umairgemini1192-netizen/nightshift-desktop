@@ -103,6 +103,17 @@ class BridgeAPI:
         self._shutdown = threading.Event()
         self._registry.attach(store=self._store, events=self._events, creds=self._creds, engine=self._engine)
 
+    def _stop_flag_present(self) -> bool:
+        if self._engine is not None and hasattr(self._engine, "is_stop_flag_present"):
+            try:
+                return bool(self._engine.is_stop_flag_present())
+            except Exception:
+                pass
+        db_path = getattr(self._store, "db_path", None)
+        if db_path is not None and str(db_path) != ":memory:":
+            return (Path(db_path).parent / "STOP.flag").exists()
+        return False
+
     def recover_interrupted_run(self) -> None:
         """Resume a run left active by a previous app process."""
         try:
@@ -152,6 +163,9 @@ class BridgeAPI:
         store = store or self._store
         waited_for_pause = False
         while not self._shutdown.is_set():
+            if self._stop_flag_present():
+                store.set_setting("restart.active", "")
+                return False
             tasks = store.list_tasks(status="BLOCKED", project_id=project_id)
             reasons = {task.get("block_reason") for task in tasks}
             if reasons & {"owner_pause", "asleep"}:
@@ -433,10 +447,39 @@ class BridgeAPI:
         """Dispatch a ``<module>.<action>`` or ``app.<action>`` RPC call."""
         payload = args or {}
         if method.startswith("ledger."):
-            from nightshift.ledger import derive_timeline, scoped_ledger, summarize_ledger
+            from nightshift.ledger import (
+                derive_timeline,
+                phase_run_records,
+                scoped_ledger,
+                summarize_ledger,
+                weekly_halt_report,
+            )
             try:
                 if method == "ledger.timeline":
                     return {"ok": True, "data": derive_timeline(self._store, int(payload["runId"]))}
+                if method == "ledger.phase_log":
+                    run_id = payload.get("runId")
+                    return {
+                        "ok": True,
+                        "data": phase_run_records(
+                            self._store,
+                            run_start_id=int(run_id) if run_id is not None else None,
+                            plan_id=payload.get("planId"),
+                            project_id=payload.get("projectId"),
+                            phase_id=payload.get("phaseId"),
+                            night_date=payload.get("nightDate"),
+                        ),
+                    }
+                if method == "ledger.weekly_report":
+                    days = int(payload.get("days", 7))
+                    return {
+                        "ok": True,
+                        "data": weekly_halt_report(
+                            self._store,
+                            project_id=payload.get("projectId"),
+                            days=days,
+                        ),
+                    }
                 if method in ("ledger.summary", "ledger.errors"):
                     scope, identifier = payload["scope"], payload["id"]
                     if method == "ledger.summary":
@@ -621,12 +664,19 @@ class BridgeAPI:
                     "runState": run_state,
                     "pauseReason": pause_reason,
                     "stopArmed": stop_armed,
+                    "stopFlagPresent": self._stop_flag_present(),
                     "deck": deck,
                     "runningNow": running_now,
                 },
             }
 
         if method in ("engine.start", "engine.resume"):
+            if self._stop_flag_present():
+                self._store.set_setting("restart.active", "")
+                return {
+                    "ok": False,
+                    "error": "STOP.flag is in the Night-Shift data folder. Remove STOP.flag before starting or resuming a run.",
+                }
             with self._run_lock:
                 if (self._run_thread and self._run_thread.is_alive()) or (self._engine and getattr(self._engine, "is_running", False)):
                     return {"ok": False, "error": "Engine is already running."}
@@ -666,7 +716,7 @@ class BridgeAPI:
                                 return
                             reset_breaker, owner_started = owner_started, False
                             try:
-                                asyncio.run(
+                                rows = asyncio.run(
                                     self._engine.execute_plan(
                                         config, phases, plan_id=plan["id"], reset_breaker=reset_breaker
                                     )
@@ -676,6 +726,10 @@ class BridgeAPI:
                                 self._record_run_crash(exc)
                                 automatic = True
                                 continue
+                            if self._stop_flag_present() or any(row.get("stop_flag") for row in (rows or [])):
+                                if not self._shutdown.is_set():
+                                    recovery_store.set_setting("restart.active", "")
+                                return
                             reasons = {task.get("block_reason") for task in recovery_store.list_tasks(status="BLOCKED", project_id=project_id)}
                             if reasons & {"daily_ci_guard", "quota_cooldown", "internet_down"}:
                                 automatic = True
@@ -1202,10 +1256,16 @@ class BridgeAPI:
             phases = self._store.list_phases(plan.get("id"))
             proj = self._store.get_project(plan.get("project_id", ""))
             repo = proj.get("repo", "") if proj else ""
+            from nightshift.ledger import phase_run_records
+            records_by_phase = {
+                r["phase_id"]: r
+                for r in phase_run_records(self._store, plan_id=plan.get("id"))
+            }
             formatted_phases = []
             for ph in phases:
                 steps = self._store.list_steps(ph["id"])
-                runner = str(steps[-1]["runner"]) if steps and steps[-1].get("runner") else "-"
+                rec = records_by_phase.get(ph["id"], {})
+                runner = rec.get("engine") or (str(steps[-1]["runner"]) if steps and steps[-1].get("runner") else "-")
                 pr_num = ph.get("pr_number")
                 ph_secs = 0.0
                 for s in steps:
@@ -1216,12 +1276,18 @@ class BridgeAPI:
                             ph_secs += max(0.0, (dt1 - dt0).total_seconds())
                         except Exception:
                             pass
-                ph_dur = f"{max(1, int(round(ph_secs / 60.0)))} m" if ph_secs > 0 else "-"
+                ph_dur = f"{max(1, int(round(ph_secs / 60.0)))} m" if ph_secs > 0 else (
+                    f"{rec['minutes']} m" if rec.get("minutes") else "-"
+                )
                 formatted_phases.append({
                     "id": ph["id"],
                     "title": ph.get("title", ph["id"]),
                     "status": ph.get("status", "pending"),
                     "runner": runner,
+                    "reviewer": rec.get("reviewer", ""),
+                    "retries": rec.get("retries", 0),
+                    "minutes": rec.get("minutes", 0),
+                    "halt_cause": rec.get("halt_cause", ""),
                     "pr_number": pr_num,
                     "pr_url": f"https://github.com/{repo}/pull/{pr_num}" if (pr_num and repo) else None,
                     "branch": ph.get("branch", ""),
@@ -1890,6 +1956,7 @@ class BridgeAPI:
                     "deck": deck,
                     "runningNow": running_now,
                     "stopArmed": stop_armed,
+                    "stopFlagPresent": self._stop_flag_present(),
                     "logins": {name: asdict(result) for name, result in checks.items()},
                 },
             }
