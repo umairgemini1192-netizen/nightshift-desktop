@@ -431,3 +431,142 @@ def test_generate_deck_data_computes_phase_run_records_once_and_scales_linearly(
     assert deck["phase_run_log"]
     assert elapsed < 0.5
 
+
+def test_phase_run_records_prefers_latest_review_evidence_for_phase_tasks(store):
+    store.record_evidence(
+        task_id="task-1",
+        contract_sha256="c-1",
+        commit_sha="sha-old",
+        kind="review",
+        source="review:gemini",
+        metadata={"reviewer_engine": "gemini", "reviewer_provider": "google", "verdict": "REQUEST_CHANGES"},
+        verified=False,
+        rejection_reason="review_rejected",
+    )
+    store.record_evidence(
+        task_id="task-1",
+        contract_sha256="c-1",
+        commit_sha="sha-new",
+        kind="review",
+        source="review:claude",
+        metadata={"reviewer_engine": "claude", "reviewer_provider": "anthropic", "verdict": "APPROVE"},
+        verified=True,
+    )
+
+    records = phase_run_records(store, project_id="proj-1")
+    by_id = {r["phase_id"]: r for r in records}
+    assert by_id["ph-1"]["reviewer"] == "claude"
+
+
+@pytest.mark.asyncio
+async def test_phase_run_records_reads_reviewer_from_real_engine_review_path(tmp_path):
+    from nightshift.engine.logins import LoginHealthChecker
+    from nightshift.engine.pipeline_contracts import MergeGate
+    from nightshift.engine.pipeline_evidence import CiJobCheck
+    from nightshift.engine.planner import PhaseDefinition
+    from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig
+    from nightshift.engine.vcs import FakeGitGh
+    from nightshift.quota.ledger import QuotaLedger
+    from nightshift.runners.fake import FakeRunner
+    from nightshift.runners.base import RunnerResult
+
+    required = ["desktop-gates", "desktop-backend", "desktop-frontend", "desktop-package"]
+    merge_sha = "sha_merge_123"
+
+    def _jobs(sha: str, branch: str) -> list[CiJobCheck]:
+        return [
+            CiJobCheck(
+                name=name,
+                status="success",
+                commit_sha=sha,
+                build_id=f"b-{i}",
+                duration_seconds=30.0,
+                is_gate_job=name == "desktop-gates",
+                branch=branch,
+            )
+            for i, name in enumerate(required, start=1)
+        ]
+
+    repo = tmp_path / "repo"
+    (repo / ".circleci").mkdir(parents=True)
+    (repo / ".circleci" / "config.yml").write_text("version: 2.1\n", encoding="utf-8")
+
+    vcs = FakeGitGh()
+    vcs.add_pr("feat/real-rev", number=401, head_sha="sha_real_rev")
+    vcs.commit_ci_checks["sha_real_rev"] = _jobs("sha_real_rev", "feat/real-rev")
+    vcs.commit_ci_checks[merge_sha] = _jobs(merge_sha, "main")
+
+    with Store(tmp_path / "real_review.db") as db:
+        db.migrate()
+        events = EventBus(db)
+        quota = QuotaLedger(db)
+        logins = LoginHealthChecker(
+            store=db,
+            quota_ledger=quota,
+            command_runner=lambda _cmd, _timeout: (0, '{"loggedIn": true}\nLogged in to github.com\nOK', "", False),
+        )
+        codex_reviewer = FakeRunner(
+            name="codex",
+            responses=[
+                RunnerResult(
+                    rc=0,
+                    stdout='{"verdict": "APPROVE", "summary": "Clean change.", "findings": []}',
+                    stderr="",
+                )
+            ],
+        )
+        engine = EngineStateMachine(
+            store=db,
+            event_bus=events,
+            quota_ledger=quota,
+            vcs=vcs,
+            runners={
+                "agy": FakeRunner.success("agy", stdout="Implemented\n"),
+                "codex": codex_reviewer,
+            },
+            login_checker=logins,
+            merge_gate=MergeGate(autonomous_merge_enabled=True, require_independent_reviewer=True),
+        )
+        engine._ci_poll_sleep = lambda _s: None
+
+        project = ProjectConfig(
+            id="proj-real",
+            name="NightShift",
+            repo="owner/nightshift",
+            local_path=repo,
+            output_dir=tmp_path / "out",
+            artifact_glob="*.zip",
+            release_workflow="circleci",
+            required_ci_jobs=list(required),
+        )
+        phase = PhaseDefinition(
+            id="ph-real",
+            title="Real Review Path",
+            prompt="Implement feature",
+            branch="feat/real-rev",
+            auto_merge=True,
+            release_after_merge=False,
+        )
+        rows = await engine.execute_plan(project, [phase], plan_id="plan-real")
+        assert rows[0]["status"] == "COMPLETED", rows[0]
+        assert len(codex_reviewer.calls) >= 1
+
+        records = phase_run_records(db, project_id="proj-real")
+        assert len(records) == 1
+        assert records[0]["reviewer"] == "codex"
+
+        bridge = BridgeAPI(db, events, ModuleRegistry())
+        log_res = bridge.call("ledger.phase_log", {"projectId": "proj-real"})
+        assert log_res["ok"] is True
+        assert log_res["data"][0]["reviewer"] == "codex"
+
+        run_res = bridge.call("runs.get", {"runId": "plan-real"})
+        assert run_res["ok"] is True
+        assert run_res["data"]["phases"][0]["reviewer"] == "codex"
+
+        deck = generate_deck_data(db, "proj-real")
+        assert deck["phase_run_log"][0]["reviewer"] == "codex"
+        digest_path = write_morning_digest(tmp_path / "digest", "NightShift", [], deck=deck)
+        digest_text = digest_path.read_text(encoding="utf-8")
+        assert "`codex`" in digest_text
+

@@ -593,13 +593,36 @@ def _phase_record_from_store(
         if assign:
             engine = str(assign['override_engine'] or assign['planned_engine'] or '')
 
-    # Reviewer: prefer reviewer task_attempts -> review steps -> router_decisions for phase steps.
+    # Reviewer: prefer latest review evidence -> reviewer task_attempts -> review steps -> router_decisions.
     reviewer = ''
-    for a in attempts:
-        role = str(a.get('role') or '').lower()
-        stage = str(a.get('stage') or '').upper()
-        if role == 'reviewer' or stage == 'REVIEW':
-            reviewer = str(a.get('engine_id') or a.get('provider') or '')
+    if tasks:
+        evidence_rows = store.connection.execute(
+            "SELECT e.metadata_json, e.source FROM evidence_records e "
+            "JOIN tasks t ON e.task_id = t.id "
+            "WHERE t.phase_id = ? AND e.kind = 'review' "
+            "ORDER BY e.id DESC",
+            (phase_id,),
+        ).fetchall()
+        for row in evidence_rows:
+            meta_raw = row['metadata_json'] or '{}'
+            try:
+                meta = json.loads(meta_raw) if isinstance(meta_raw, str) else dict(meta_raw)
+            except Exception:
+                meta = {}
+            candidate = str(meta.get('reviewer_engine') or meta.get('reviewer_provider') or '').strip()
+            if not candidate:
+                src = str(row['source'] or '').strip()
+                if src.startswith('review:'):
+                    candidate = src[len('review:'):].strip()
+            if candidate:
+                reviewer = candidate
+                break
+    if not reviewer:
+        for a in attempts:
+            role = str(a.get('role') or '').lower()
+            stage = str(a.get('stage') or '').upper()
+            if role == 'reviewer' or stage == 'REVIEW':
+                reviewer = str(a.get('engine_id') or a.get('provider') or '')
     if not reviewer:
         for s in steps:
             if str(s.get('kind') or '').lower() == 'review' and s.get('runner'):
