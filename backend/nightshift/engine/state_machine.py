@@ -495,6 +495,8 @@ class EngineStateMachine:
         # How long, and how often, the evidence step waits for a required CI job that is still running.
         self._ci_pending_wait_seconds = 45 * 60.0
         self._ci_pending_poll_seconds = 30.0
+        # True only when a stop cut the CI wait short while required jobs were still running.
+        self._ci_wait_interrupted = False
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -1414,8 +1416,12 @@ class EngineStateMachine:
                 return []
             return sorted(str(getattr(j, "name", "")) for j in relevant(jobs) if state(j) in CI_PENDING_STATES)
 
+        self._ci_wait_interrupted = False
         names = pending(observed)
-        if not names or self._stop_requested:
+        if not names:
+            return observed
+        if self._stop_requested:
+            self._ci_wait_interrupted = True
             return observed
         self.events.emit(Event(
             kind="ci.waiting_for_jobs",
@@ -1427,6 +1433,7 @@ class EngineStateMachine:
         while names and time.monotonic() < deadline:
             await asyncio.sleep(poll)
             if self._stop_requested:
+                self._ci_wait_interrupted = True
                 break
             try:
                 observed = self.vcs.get_commit_ci_checks(project.repo, sha, branch=phase.branch)
@@ -2394,7 +2401,7 @@ class EngineStateMachine:
                 else self.vcs.get_commit_ci_checks(project.repo, ci_res.checked_sha, branch=phase.branch)
             )
             observed_jobs = await self._wait_for_required_ci_jobs(project, phase, ci_res.checked_sha, observed_jobs)
-            if self._stop_requested:
+            if self._ci_wait_interrupted:
                 # The owner stopped the run while CI was still going: that is a stop, not a failed check.
                 stop_reason = "Run stopped while CI was still running"
                 self._note_park_cause(phase, "stopped_while_ci_running")

@@ -83,7 +83,7 @@ async def test_ci_wait_stops_at_once_when_stop_requested(tmp_path: Path) -> None
     stuck = [CiJobCheck(name="desktop-package", status="running", commit_sha="s", build_id="2", duration_seconds=0.0)]
     engine.vcs.get_commit_ci_checks = lambda *a, **k: pytest.fail("must not poll after stop")  # type: ignore[method-assign]
     out = await engine._wait_for_required_ci_jobs(project, PhaseDefinition(id="p1", title="P1", branch="b"), "s", stuck)
-    assert out is stuck
+    assert out is stuck and engine._ci_wait_interrupted is True
     assert "stopped_while_ci_running" in WAITING_BLOCK_REASONS
 
 
