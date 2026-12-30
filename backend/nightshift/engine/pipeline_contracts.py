@@ -673,7 +673,17 @@ class MergeGate:
         *,
         autonomous_merge_enabled: bool = False,
         require_independent_reviewer: bool = True,
+        auto_approve_combined_governance: bool = False,
+        auto_approve_owner_gate: bool = False,
     ) -> None:
+        # When on, the owner click is replaced by evidence: it counts as given only if an independent engine's
+        # verified APPROVE review (no P1) and green CI evidence exist for the exact head SHA. With no verified
+        # review the gate waits for the owner exactly as before.
+        self.auto_approve_owner_gate = auto_approve_owner_gate
+        # A combined feature + test PR whose test assertions are equal or stricter needs no separate owner
+        # click when this is on. Every other check (relaxed assertions, independent review, CI evidence,
+        # exact head SHA) still applies, and relaxed assertions still block unconditionally.
+        self.auto_approve_combined_governance = auto_approve_combined_governance
         self.autonomous_merge_enabled = autonomous_merge_enabled
         self.require_independent_reviewer = require_independent_reviewer
 
@@ -795,7 +805,7 @@ class MergeGate:
                 # AND (b) explicit owner approval recorded on exact head_sha.
                 combined_sha = str(task.get("combined_governance_approved_sha") or "")
                 combined_reason = str(task.get("combined_governance_approved_reason") or "").strip()
-                if combined_sha == head_sha and combined_reason:
+                if (combined_sha == head_sha and combined_reason) or self.auto_approve_combined_governance:
                     path_findings = []
                 else:
                     return MergeAuthorization(
@@ -1010,7 +1020,16 @@ class MergeGate:
             or bool(contract.get("owner_approval_required"))
         )
         owner_approved_sha = str(task.get("owner_approved_sha") or "")
-        if owner_required and owner_approved_sha != head_sha:
+        review_verified = bool(
+            evidence_records is not None
+            and require_review_evidence
+            and self.require_independent_reviewer
+            and policy.requires_independent_review
+        )
+        # Reaching here with review_verified means the verified independent review and CI evidence checks passed.
+        # The staged-rollout switch below is separate and is never overridden by this.
+        owner_cleared_by_evidence = self.auto_approve_owner_gate and review_verified
+        if owner_required and owner_approved_sha != head_sha and not owner_cleared_by_evidence:
             return MergeAuthorization(
                 False,
                 f"Risk class '{effective_risk}' requires explicit owner approval for commit {head_sha[:7]}.",
@@ -1019,7 +1038,7 @@ class MergeGate:
             )
 
         # 8. Staged rollout / conditional auto-merge gate (AGENT_PIPELINE §§1, 6.1)
-        if not self.autonomous_merge_enabled and owner_approved_sha != head_sha:
+        if not self.autonomous_merge_enabled and owner_approved_sha != head_sha:  # staged rollout off: owner click needed
             return MergeAuthorization(
                 False,
                 "Autonomous merge is disabled during staged rollout; awaiting explicit owner approval.",

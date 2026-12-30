@@ -116,6 +116,18 @@ REVIEWER_WAIT_BLOCK_REASONS: frozenset[str] = frozenset({
     "codex_review_required",
     "no_look_reviewer",
 })
+# Everything that is only a wait: no failure happened and nothing was wasted, so none of these counts toward the
+# circuit breaker. Owner approvals and unmerged dependencies are waits for something outside the phase.
+WAITING_BLOCK_REASONS: frozenset[str] = REVIEWER_WAIT_BLOCK_REASONS | frozenset({
+    "awaiting_owner_approval",
+    "awaiting_combined_governance_approval",
+    "dependencies_unmerged",
+    "stopped_while_ci_running",
+})
+# CI job states that mean "not finished yet" (the evidence check waits for these instead of parking).
+CI_PENDING_STATES: frozenset[str] = frozenset({"running", "queued", "pending", "in_progress", "not_run"})
+# CI job states that already decide the outcome: waiting for the siblings of these would be pointless.
+CI_FAILED_STATES: frozenset[str] = frozenset({"failed", "canceled", "cancelled", "error", "failing"})
 # Retries that first bring the branch up to date with main (docs/STOP_AUDIT.md M4).
 REFRESH_FROM_MAIN_BLOCK_REASONS: frozenset[str] = frozenset({"base_branch_moved"})
 
@@ -440,7 +452,12 @@ class EngineStateMachine:
             self.merge_gate = merge_gate
         else:
             auto_flag = str(store.get_setting("pipeline.conditionalAutoMerge", "0") or "0").strip().lower()
-            self.merge_gate = MergeGate(autonomous_merge_enabled=auto_flag in ("1", "true", "yes"))
+            combined_flag = str(store.get_setting("pipeline.autoApproveCombinedGovernance", "1") or "1").strip().lower()
+            self.merge_gate = MergeGate(
+                autonomous_merge_enabled=auto_flag in ("1", "true", "yes"),
+                auto_approve_combined_governance=combined_flag in ("1", "true", "yes"),
+                auto_approve_owner_gate=str(store.get_setting("pipeline.autoApproveOwnerGate", "1") or "1").strip().lower() in ("1", "true", "yes"),
+            )
         self.task_orchestrator = TaskOrchestrator(store=store)
 
         self.scheduler = Scheduler(
@@ -475,6 +492,11 @@ class EngineStateMachine:
         self._reviewer_wait_parks: set[str] = set()
         # Set by the last pre-flight check: True only when git could not reach GitHub (the connection dropped).
         self._preflight_network_down = False
+        # How long, and how often, the evidence step waits for a required CI job that is still running.
+        self._ci_pending_wait_seconds = 45 * 60.0
+        self._ci_pending_poll_seconds = 30.0
+        # True only when a stop cut the CI wait short while required jobs were still running.
+        self._ci_wait_interrupted = False
         self._wait_step_seconds = 30.0
         self._stop_requested = False
         self._is_running = False
@@ -1360,7 +1382,7 @@ class EngineStateMachine:
 
     def _note_park_cause(self, phase: PhaseDefinition, block_reason: str) -> None:
         """Remember, for this run only, whether a phase parked just because no reviewer was available."""
-        if block_reason in REVIEWER_WAIT_BLOCK_REASONS:
+        if block_reason in WAITING_BLOCK_REASONS:
             self._reviewer_wait_parks.add(phase.id)
         else:
             self._reviewer_wait_parks.discard(phase.id)
@@ -1372,6 +1394,54 @@ class EngineStateMachine:
         so an old BLOCKED row cannot hide a new failure and the wording of a reason cannot change the answer.
         """
         return phase.id in self._reviewer_wait_parks
+
+    async def _wait_for_required_ci_jobs(self, project: ProjectConfig, phase: PhaseDefinition, sha: str, observed: list[Any]) -> list[Any]:
+        """Give a required CI job that is still running time to finish before the evidence check judges it.
+
+        The watch can end while a slower required job (for example the package build) is still running. That is
+        a wait, not a failure, so the jobs are read again until none is pending, a required job has already
+        failed (nothing left to wait for), the wait budget is spent or a stop is requested. The caller checks
+        the stop flag afterwards; whatever is observed otherwise goes to the normal evidence check.
+        """
+        required = set(project.required_ci_jobs or [])
+
+        def relevant(jobs: list[Any]) -> list[Any]:
+            return [j for j in jobs if not required or getattr(j, "name", "") in required]
+
+        def state(j: Any) -> str:
+            return str(getattr(j, "status", "") or "").strip().lower()
+
+        def pending(jobs: list[Any]) -> list[str]:
+            if any(state(j) in CI_FAILED_STATES for j in relevant(jobs)):
+                return []
+            return sorted(str(getattr(j, "name", "")) for j in relevant(jobs) if state(j) in CI_PENDING_STATES)
+
+        self._ci_wait_interrupted = False
+        names = pending(observed)
+        if not names:
+            return observed
+        if self._stop_requested:
+            self._ci_wait_interrupted = True
+            return observed
+        self.events.emit(Event(
+            kind="ci.waiting_for_jobs",
+            plain_text=f"Waiting for CI to finish: {', '.join(names)}",
+            phase_id=phase.id,
+        ))
+        poll = max(float(self._ci_pending_poll_seconds), 0.001)
+        deadline = time.monotonic() + self._ci_pending_wait_seconds
+        while names and time.monotonic() < deadline:
+            await asyncio.sleep(poll)
+            if self._stop_requested:
+                self._ci_wait_interrupted = True
+                break
+            try:
+                observed = self.vcs.get_commit_ci_checks(project.repo, sha, branch=phase.branch)
+            except Exception:  # a passing network or API error is not a verdict: keep waiting
+                logger.warning("Could not read CI jobs for %s; will retry", sha, exc_info=True)
+                continue
+            names = pending(observed)
+        return observed
 
     def _park_phase(self, project_id: str, phase: PhaseDefinition, *, reason: str, next_step: str) -> None:
         self.store.park_phase(phase.id, reason=reason, next_step=next_step)
@@ -2330,6 +2400,13 @@ class EngineStateMachine:
                 if ci_res.ci_jobs
                 else self.vcs.get_commit_ci_checks(project.repo, ci_res.checked_sha, branch=phase.branch)
             )
+            observed_jobs = await self._wait_for_required_ci_jobs(project, phase, ci_res.checked_sha, observed_jobs)
+            if self._ci_wait_interrupted:
+                # The owner stopped the run while CI was still going: that is a stop, not a failed check.
+                stop_reason = "Run stopped while CI was still running"
+                self._note_park_cause(phase, "stopped_while_ci_running")
+                self._park_phase(project.id, phase, reason=stop_reason, next_step="Start the run again")
+                return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": stop_reason}
             ci_ev = validate_ci_evidence(
                 expected_commit_sha=ci_res.checked_sha,
                 required_jobs=project.required_ci_jobs,
@@ -2533,6 +2610,7 @@ class EngineStateMachine:
         # Step 4: Merge PR if auto_merge is enabled (verify exact head SHA match + single MergeGate chokepoint)
         if phase.auto_merge and not dependencies_merged:
             reason = "Waiting for dependencies to merge before merging this PR"
+            self._note_park_cause(phase, "dependencies_unmerged")
             self._park_phase(project.id, phase, reason=reason, next_step="Merge dependencies and resume")
             return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": reason}
 
@@ -2625,6 +2703,7 @@ class EngineStateMachine:
                         block_detail=auth.reason,
                         next_step=next_action,
                     )
+                self._note_park_cause(phase, auth.block_reason or "")
                 self._park_phase(project.id, phase, reason=auth.reason, next_step=next_action)
                 return {
                     "phase_id": phase.id,
