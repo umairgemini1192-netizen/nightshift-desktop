@@ -122,9 +122,12 @@ WAITING_BLOCK_REASONS: frozenset[str] = REVIEWER_WAIT_BLOCK_REASONS | frozenset(
     "awaiting_owner_approval",
     "awaiting_combined_governance_approval",
     "dependencies_unmerged",
+    "stopped_while_ci_running",
 })
 # CI job states that mean "not finished yet" (the evidence check waits for these instead of parking).
-CI_PENDING_STATES: frozenset[str] = frozenset({"running", "queued", "pending", "in_progress", "not_run", "on_hold", "blocked"})
+CI_PENDING_STATES: frozenset[str] = frozenset({"running", "queued", "pending", "in_progress", "not_run"})
+# CI job states that already decide the outcome: waiting for the siblings of these would be pointless.
+CI_FAILED_STATES: frozenset[str] = frozenset({"failed", "canceled", "cancelled", "error", "failing"})
 # Retries that first bring the branch up to date with main (docs/STOP_AUDIT.md M4).
 REFRESH_FROM_MAIN_BLOCK_REASONS: frozenset[str] = frozenset({"base_branch_moved"})
 
@@ -1394,30 +1397,42 @@ class EngineStateMachine:
         """Give a required CI job that is still running time to finish before the evidence check judges it.
 
         The watch can end while a slower required job (for example the package build) is still running. That is
-        a wait, not a failure, so the jobs are read again until none is pending, the wait budget is spent or a
-        stop is requested; whatever is observed then goes to the normal evidence check.
+        a wait, not a failure, so the jobs are read again until none is pending, a required job has already
+        failed (nothing left to wait for), the wait budget is spent or a stop is requested. The caller checks
+        the stop flag afterwards; whatever is observed otherwise goes to the normal evidence check.
         """
         required = set(project.required_ci_jobs or [])
 
-        def pending(jobs: list[Any]) -> list[str]:
-            return sorted(
-                str(getattr(j, "name", "")) for j in jobs
-                if (not required or getattr(j, "name", "") in required)
-                and str(getattr(j, "status", "") or "").strip().lower() in CI_PENDING_STATES
-            )
+        def relevant(jobs: list[Any]) -> list[Any]:
+            return [j for j in jobs if not required or getattr(j, "name", "") in required]
 
-        waited = 0.0
+        def state(j: Any) -> str:
+            return str(getattr(j, "status", "") or "").strip().lower()
+
+        def pending(jobs: list[Any]) -> list[str]:
+            if any(state(j) in CI_FAILED_STATES for j in relevant(jobs)):
+                return []
+            return sorted(str(getattr(j, "name", "")) for j in relevant(jobs) if state(j) in CI_PENDING_STATES)
+
         names = pending(observed)
-        if names:
-            self.events.emit(Event(
-                kind="ci.waiting_for_jobs",
-                plain_text=f"Waiting for CI to finish: {', '.join(names)}",
-                phase_id=phase.id,
-            ))
-        while names and waited < self._ci_pending_wait_seconds and not self._stop_requested:
-            await asyncio.sleep(self._ci_pending_poll_seconds)
-            waited += self._ci_pending_poll_seconds
-            observed = self.vcs.get_commit_ci_checks(project.repo, sha, branch=phase.branch)
+        if not names or self._stop_requested:
+            return observed
+        self.events.emit(Event(
+            kind="ci.waiting_for_jobs",
+            plain_text=f"Waiting for CI to finish: {', '.join(names)}",
+            phase_id=phase.id,
+        ))
+        poll = max(float(self._ci_pending_poll_seconds), 0.001)
+        deadline = time.monotonic() + self._ci_pending_wait_seconds
+        while names and time.monotonic() < deadline:
+            await asyncio.sleep(poll)
+            if self._stop_requested:
+                break
+            try:
+                observed = self.vcs.get_commit_ci_checks(project.repo, sha, branch=phase.branch)
+            except Exception:  # a passing network or API error is not a verdict: keep waiting
+                logger.warning("Could not read CI jobs for %s; will retry", sha, exc_info=True)
+                continue
             names = pending(observed)
         return observed
 
@@ -2379,6 +2394,12 @@ class EngineStateMachine:
                 else self.vcs.get_commit_ci_checks(project.repo, ci_res.checked_sha, branch=phase.branch)
             )
             observed_jobs = await self._wait_for_required_ci_jobs(project, phase, ci_res.checked_sha, observed_jobs)
+            if self._stop_requested:
+                # The owner stopped the run while CI was still going: that is a stop, not a failed check.
+                stop_reason = "Run stopped while CI was still running"
+                self._note_park_cause(phase, "stopped_while_ci_running")
+                self._park_phase(project.id, phase, reason=stop_reason, next_step="Start the run again")
+                return {"phase_id": phase.id, "title": phase.title, "runner": ci_res.last_engine, "status": "PARKED", "detail": stop_reason}
             ci_ev = validate_ci_evidence(
                 expected_commit_sha=ci_res.checked_sha,
                 required_jobs=project.required_ci_jobs,
