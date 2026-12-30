@@ -1030,6 +1030,17 @@ class CiPipelineManager:
                     return CiWatchResult(passed=False, detail="PR head changed while CI was running.", last_engine=active_engine)
                 if wake_clock.jumped() and self.scheduler.login_checker is not None:
                     self.scheduler.login_checker.check_all(repo=repo, force=True)
+                if not passed and ci_msg == "Timed out waiting for CI checks.":
+                    return CiWatchResult(
+                        passed=False,
+                        rounds_used=round_num,
+                        detail=f"CI checks stayed pending past the watch limit: {ci_msg}",
+                        last_engine=active_engine,
+                        checked_sha=checked_sha,
+                        contributing_engines=list(contributing_engines),
+                        block_reason="ci_watch_timeout",
+                        next_step="Check the CI provider queue and re-run the checks, then resume",
+                    )
 
                 # 1. Flaky test detector: if failed, re-run checks once before burning a fix round
                 if not passed and round_num == 0 and not evidence_attempts:

@@ -104,10 +104,11 @@ async def test_rehearsal_ci_stuck_pending_parks_with_exact_reason_and_next_step(
 
         assert len(results) == 1
         assert results[0]["status"] == "PARKED"
+        assert len(runners["agy"].calls) == 1
         parked = store.list_parked(project_id="proj_rehearsal")
         assert len(parked) == 1
-        assert parked[0]["reason"].startswith("CI fixes stopped making progress:")
-        assert parked[0]["next_step"] == "Read the saved lesson and the failing tests; the test or the plan may need a change"
+        assert parked[0]["reason"] == "CI checks stayed pending past the watch limit: Timed out waiting for CI checks."
+        assert parked[0]["next_step"] == "Check the CI provider queue and re-run the checks, then resume"
 
 
 @pytest.mark.asyncio
@@ -162,9 +163,9 @@ async def test_rehearsal_silent_reviewer_parks_with_exact_reason_and_next_step(t
 
         runners = {
             "codex": FakeRunner("codex", on_call=_open_pr),
-            "claude": FakeRunner.no_op("claude"),
-            "agy": FakeRunner.no_op("agy"),
-            "gemini": FakeRunner.no_op("gemini"),
+            "claude": FakeRunner("claude", [RunnerResult(rc=0, stdout="", stderr="")]),
+            "agy": FakeRunner("agy", [RunnerResult(rc=0, stdout="", stderr="")]),
+            "gemini": FakeRunner("gemini", [RunnerResult(rc=0, stdout="", stderr="")]),
         }
         engine, project = _build_engine(tmp_path, store, vcs, runners)
         phases = [
@@ -197,12 +198,10 @@ async def test_rehearsal_quota_exhausted_parks_with_exact_reason_and_next_step(t
         vcs = FakeGitGh()
         far_dt = datetime.now(timezone.utc) + timedelta(hours=8)
         far_reset = far_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        earliest_str = far_dt.strftime("%H:%M UTC")
         quota_runner = FakeRunner.quota_error("agy", reset_at=far_reset)
         runners = {"agy": quota_runner}
         engine, project = _build_engine(tmp_path, store, vcs, runners, max_cooldown_waits=0)
-        quota_runner._on_call = lambda _p, _wd, model, _eff: engine.quota.record_quota_error(
-            "agy", model or "", "Rate limit exceeded", cooldown_seconds=8 * 3600
-        )
         phases = [
             PhaseDefinition(
                 id="p1",
@@ -217,10 +216,15 @@ async def test_rehearsal_quota_exhausted_parks_with_exact_reason_and_next_step(t
 
         assert len(results) == 1
         assert results[0]["status"] == "PARKED"
+        assert engine.quota.is_cooling_down("agy", "gemini-4-hydrogen")
+        assert engine.quota.is_cooling_down("agy", "gemini-4-neon")
+        quota_events = [e for e in store.list_events() if e.get("kind") == "quota.exhausted"]
+        assert len(quota_events) == 1
         parked = store.list_parked(project_id="proj_rehearsal")
         assert len(parked) == 1
         assert parked[0]["reason"] == (
-            "No eligible engine available: No eligible engine for coder/business_logic "
+            f"No eligible engine available: Quota cooldown active (agy, agy-gemini-4-hydrogen, agy-gemini-4-neon; "
+            f"earliest reset {earliest_str}): No eligible engine for coder/business_logic "
             "(agy-gemini-4-hydrogen: excluded for this step; agy-gemini-4-neon: excluded for this step; "
             "claude: not in allowed ladder; codex: not in allowed ladder; deepseek: not in allowed ladder)"
         )
