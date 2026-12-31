@@ -942,6 +942,21 @@ export default function MissionControlPage() {
         </GlassCard>
       )}
 
+      {snapshot.stopFlagPresent && (
+        <div
+          role="status"
+          data-testid="stop-flag-banner"
+          className="ns-glass flex flex-wrap items-center justify-between gap-3 rounded-md border border-status-warning/40 bg-status-warning/10 px-4 py-3 text-sm text-text-primary"
+        >
+          <div className="flex items-center gap-2.5">
+            <Icon name="ShieldAlert" size={20} className="text-status-warning shrink-0" />
+            <span>
+              STOP.flag is in the Night-Shift data folder. New work will not start, and removing the file will not resume automatically.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* 2. Needs Attention Card (max 3 items, BLUEPRINT 5e), opened from the header warning indicator */}
       {attentionCount > 0 && attentionOpen && (
         <div id="needs-attention-panel">

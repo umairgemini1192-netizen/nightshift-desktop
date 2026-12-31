@@ -205,6 +205,7 @@ class CiWatchResult:
     block_reason: str = ""
     review_result: ValidatedReviewResult | None = None
     next_step: str = ""
+    stopped_by_flag: bool = False
 
 
 @dataclass(frozen=True)
@@ -866,6 +867,7 @@ class CiPipelineManager:
         no_progress_rounds: int = NO_PROGRESS_ROUNDS,
         on_ci_observation: Callable[[list[CiObservation]], None] | None = None,
         before_push: Callable[[], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> CiWatchResult:
         """Watch CI checks and auto-fix failures up to max_retries with engine rotation.
 
@@ -1005,8 +1007,28 @@ class CiPipelineManager:
                 return True, new_limit, ""
             return False, eff, "not_improving"
 
+        def _stop_flag_result(
+            round_idx: int,
+            *,
+            head_sha: str | None = None,
+            base_sha: str | None = None,
+        ) -> CiWatchResult:
+            return CiWatchResult(
+                passed=False,
+                rounds_used=round_idx,
+                detail="stopped by STOP.flag",
+                last_engine=active_engine,
+                checked_sha=head_sha,
+                expected_base_sha=base_sha,
+                contributing_engines=list(contributing_engines),
+                next_step="Remove STOP.flag and resume",
+                stopped_by_flag=True,
+            )
+
         max_loop_iterations = max(0, max_retries) + max(MAX_REVIEW_FIX_CEILING, contract_cap) + 2
         for round_num in range(max_loop_iterations):
+            if should_stop is not None and should_stop():
+                return _stop_flag_result(round_num)
             if on_status_change:
                 on_status_change(f"WATCHING_CI ({min(ci_fix_rounds_used + 1, max_retries + 1)}/{max_retries + 1})")
 
@@ -1028,6 +1050,8 @@ class CiPipelineManager:
                 await asyncio.sleep(0)
                 if moved_to:
                     return CiWatchResult(passed=False, detail="PR head changed while CI was running.", last_engine=active_engine)
+                if should_stop is not None and should_stop():
+                    return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                 if wake_clock.jumped() and self.scheduler.login_checker is not None:
                     self.scheduler.login_checker.check_all(repo=repo, force=True)
 
@@ -1038,6 +1062,8 @@ class CiPipelineManager:
                     await asyncio.sleep(0)
                     if rerun_moved:
                         return CiWatchResult(passed=False, detail="PR head changed while CI was running.", last_engine=active_engine)
+                    if should_stop is not None and should_stop():
+                        return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                     if rerun_passed:
                         flaky_detected = True
                         passed = True
@@ -1064,6 +1090,8 @@ class CiPipelineManager:
                         block_reason="evidence_rejected",
                         next_step="Read the UI contract job output and fix the ui-review block",
                     )
+                if should_stop is not None and should_stop():
+                    return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                 evidence_attempts[checked_sha] = tries + 1
                 if on_status_change:
                     on_status_change("ADDING_UI_EVIDENCE")
@@ -1075,6 +1103,8 @@ class CiPipelineManager:
                 )
                 self.events.emit(Event(kind="ci.evidence", phase_id=phase_id, plain_text=outcome.detail,
                                        payload={"outcome": outcome.kind, "head": checked_sha}))
+                if should_stop is not None and should_stop():
+                    return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                 if outcome.kind == "retry":
                     continue
                 if outcome.kind == "fix":
@@ -1219,6 +1249,8 @@ class CiPipelineManager:
                                 block_reason="no_independent_reviewer",
                             )
 
+                        if should_stop is not None and should_stop():
+                            return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                         self._note_reviewer_below_bar(repo, pr_number, checked_sha, rev_engine_name)
                         if on_status_change:
                             on_status_change(f"REVIEWING ({rev_engine_name})")
@@ -1260,6 +1292,8 @@ class CiPipelineManager:
                         )
                         # Retry ONCE with schema/citation errors if invalid (AGENT_PIPELINE §9.2)
                         if (rev_res.rc != 0 or rev_res.timed_out or not validated.valid) and not rev_res.timed_out and not getattr(rev_res, "quota_error", False):
+                            if should_stop is not None and should_stop():
+                                return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                             retry_errors = validated.errors or [f"Reviewer exited with rc={rev_res.rc}"]
                             retry_prompt = build_isolated_review_prompt(
                                 file_line_counts=changed_file_line_counts(diff_text, worktree_dir),
@@ -1311,6 +1345,8 @@ class CiPipelineManager:
                         for _handoff in range(MAX_REVIEWER_HANDOFFS):
                             if not (rev_res.rc != 0 or rev_res.timed_out or not validated.valid):
                                 break
+                            if should_stop is not None and should_stop():
+                                return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                             alt_name, alt_runner = self.select_reviewer(
                                 active_engine,
                                 contributing_providers=set(all_contributing_providers) | tried_review_providers,
@@ -1436,6 +1472,8 @@ class CiPipelineManager:
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
                         if p1_findings or validated.verdict == "CHANGES":
+                            if should_stop is not None and should_stop():
+                                return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                             curr_snapshot = _ReviewProgressSnapshot(
                                 p1_count=len(p1_findings),
                                 total_count=len(review_findings),
@@ -1514,6 +1552,8 @@ class CiPipelineManager:
                         verified_reviewer_engine = rev_engine_name
                         verified_reviewer_provider = rev_provider
                         verified_reviewer_tier = rev_tier
+                        if should_stop is not None and should_stop():
+                            return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                 else:
                     # Legacy non-contract review mode (still enforces provider independence, no self-fallback)
                     rev_engine_name, reviewer = self.select_reviewer(
@@ -1521,6 +1561,8 @@ class CiPipelineManager:
                         contributing_providers=all_contributing_providers,
                     )
                     if reviewer and rev_engine_name:
+                        if should_stop is not None and should_stop():
+                            return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                         if on_status_change:
                             on_status_change(f"REVIEWING ({rev_engine_name})")
                         review_prompt = (
@@ -1531,6 +1573,8 @@ class CiPipelineManager:
                         )
                         rev_res = await reviewer.run(review_prompt, worktree_dir, effort="low", timeout_seconds=900)
                         await asyncio.sleep(0)
+                        if should_stop is not None and should_stop():
+                            return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
                         review_findings = parse_review_findings(f"{rev_res.stdout}\n{rev_res.stderr}")
                         p1_findings = [f for f in review_findings if f.priority == "P1"]
 
@@ -1679,6 +1723,8 @@ class CiPipelineManager:
                 progress.record(signature)
 
             # Stage 4 TRIAGE on small_job_ladder (AGENT_PIPELINE §2, §7.2 — Phase 8f)
+            if should_stop is not None and should_stop():
+                return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
             triage_block = ""
             if task_contract is not None:
                 from nightshift.engine.pipeline_triage import run_triage_stage
@@ -1807,6 +1853,8 @@ class CiPipelineManager:
             if not runner:
                 return CiWatchResult(passed=False, rounds_used=round_num, detail=f"Selected CI fixer {active_engine} is unavailable.", last_engine=active_engine)
 
+            if should_stop is not None and should_stop():
+                return _stop_flag_result(round_num, head_sha=checked_sha, base_sha=expected_base_sha)
             sha_before = self.vcs.remote_branch_sha(local_repo, branch)
             self.scheduler.record_invocation()
             if task_id_val:

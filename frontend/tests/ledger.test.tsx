@@ -23,8 +23,14 @@ describe("Time and errors ledger", () => {
     expect(screen.getByText("coding: 120 seconds")).toBeInTheDocument();
     expect(screen.getByText("codex: 2")).toBeInTheDocument();
     expect(screen.getByText("timeout: timeout (2 occurrences)")).toBeInTheDocument();
+    expect(screen.getAllByText("Tests failed in CI").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/Proposed fix:/).length).toBe(2);
+    expect(screen.getByText("Phase 1: Core engine")).toBeInTheDocument();
+    expect(screen.getByText("Phase 2: UI polish")).toBeInTheDocument();
     expect(screen.getByText(/unexpected_failure \(source: event\)/)).toBeInTheDocument();
     expect(spy).toHaveBeenCalledWith("ledger.errors", { scope: "project", id: "nightshift-desktop" });
+    expect(spy).toHaveBeenCalledWith("ledger.phase_log", { projectId: "nightshift-desktop" });
+    expect(spy).toHaveBeenCalledWith("ledger.weekly_report", { projectId: "nightshift-desktop", days: 7 });
   });
   it("shows an empty state", async () => {
     mount("empty");
@@ -45,5 +51,15 @@ describe("Time and errors ledger", () => {
     await user.type(screen.getByRole("textbox", { name: "ID" }), "2026-01-01");
     await user.click(screen.getByRole("button", { name: "Show ledger" }));
     await waitFor(() => expect(spy).toHaveBeenCalledWith("ledger.summary", { scope: "night", id: "2026-01-01" }));
+    expect(spy).toHaveBeenCalledWith("ledger.phase_log", { nightDate: "2026-01-01" });
+    expect(spy.mock.calls.filter(([method]) => method === "ledger.weekly_report")).toHaveLength(1);
+    expect(screen.queryByText("Weekly top halt causes")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("combobox", { name: "Scope" }));
+    await user.click(screen.getByRole("option", { name: "Phase" }));
+    await user.type(screen.getByRole("textbox", { name: "ID" }), "phase-1");
+    await user.click(screen.getByRole("button", { name: "Show ledger" }));
+    await waitFor(() => expect(spy).toHaveBeenCalledWith("ledger.phase_log", { phaseId: "phase-1" }));
+    expect(spy.mock.calls.filter(([method]) => method === "ledger.weekly_report")).toHaveLength(1);
   });
 });

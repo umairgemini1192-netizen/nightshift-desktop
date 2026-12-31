@@ -1,0 +1,570 @@
+"""Tests for STOP.flag clean between-step stop and plain-English UI reporting."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from nightshift.bridge import BridgeAPI
+from nightshift.engine.ci import CiWatchResult
+from nightshift.engine.deck import generate_deck_data
+from nightshift.engine.logins import LoginHealthChecker
+from nightshift.engine.planner import PhaseDefinition
+from nightshift.engine.state_machine import EngineStateMachine, ProjectConfig, STOP_FLAG_FILENAME, STOP_FLAG_REASON
+from nightshift.engine.vcs import FakeGitGh
+from nightshift.events import EventBus
+from nightshift.modules.registry import ModuleRegistry
+from nightshift.quota.ledger import QuotaLedger
+from nightshift.runners.base import RunnerResult
+from nightshift.runners.fake import FakeRunner
+from nightshift.store import Store
+
+
+@pytest.fixture(autouse=True)
+def isolate_host_preflight() -> Iterator[None]:
+    """Use the fake command runner regardless of installed tools or disk space."""
+    with patch("nightshift.engine.logins.resolve_bin", return_value="tool.exe"), patch(
+        "nightshift.engine.state_machine.shutil.disk_usage",
+        return_value=(20 * 1024**3, 10 * 1024**3, 10 * 1024**3),
+    ):
+        yield
+
+
+def _ok_login_runner(cmd: list[str], timeout: int) -> tuple[int, str, str, bool]:
+    return 0, "Logged in", "", False
+
+
+def _engine(store: Store, vcs: FakeGitGh, runner: FakeRunner) -> EngineStateMachine:
+    quota = QuotaLedger(store)
+    logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+    engine = EngineStateMachine(store, EventBus(store), quota, vcs=vcs, runners={"agy": runner}, login_checker=logins)
+    engine._wait_step_seconds = 0.01
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_mid_run_stops_after_current_step(tmp_path: Path) -> None:
+    """Creating STOP.flag mid-run stops after the current step, parks the phase, and starts no new work."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+
+        def create_flag_during_step(*_args) -> None:
+            vcs.add_pr("feat/p1", number=101)
+            flag_path.write_text("stop\n", encoding="utf-8")
+
+        runner = FakeRunner(name="agy", on_call=create_flag_during_step)
+        engine = _engine(store, vcs, runner)
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [
+            PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True),
+            PhaseDefinition(id="p2", title="Phase Two", branch="feat/p2", auto_merge=True),
+        ]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert len(runner.calls) == 1
+        assert len(rows) == 1
+        assert rows[0]["phase_id"] == "p1"
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == STOP_FLAG_REASON
+
+        parked = store.get_parked("p1")
+        assert parked is not None
+        assert parked["reason"] == STOP_FLAG_REASON
+        assert (store.get_phase("p2") or {}).get("status") == "pending"
+        assert not vcs.merged_prs
+
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert "run.stopped" in kinds
+        assert "run.finished" not in kinds
+
+        # Removing STOP.flag must not auto-resume anything.
+        flag_path.unlink()
+        assert store.get_parked("p1") is not None
+        assert len(runner.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_before_run_starts_no_work(tmp_path: Path) -> None:
+    """When STOP.flag already exists before a run, no phase or runner starts."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        (tmp_path / STOP_FLAG_FILENAME).write_text("stop\n", encoding="utf-8")
+        vcs = FakeGitGh()
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [PhaseDefinition(id="p1", title="Phase One", branch="feat/p1")]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert rows == []
+        assert runner.calls == []
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert "run.stopped" in kinds
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_ci_watch_stops_before_merge(tmp_path: Path) -> None:
+    """Creating STOP.flag during CI watch stops cleanly before merge and parks the phase."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        runner = FakeRunner(name="agy", on_call=lambda *_: vcs.add_pr("feat/p1", number=102))
+
+        orig_watch = vcs.watch_pr_checks
+
+        def watch_and_drop_flag(repo: str, pr_number: int, worktree_dir: Path, **kwargs):
+            res = orig_watch(repo, pr_number, worktree_dir, **kwargs)
+            flag_path.write_text("stop\n", encoding="utf-8")
+            return res
+
+        vcs.watch_pr_checks = watch_and_drop_flag  # type: ignore[method-assign]
+        engine = _engine(store, vcs, runner)
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True)]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert len(rows) == 1
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == STOP_FLAG_REASON
+        assert (store.get_parked("p1") or {}).get("reason") == STOP_FLAG_REASON
+        assert not vcs.merged_prs
+
+
+def test_stop_flag_bridge_and_deck_plain_english(tmp_path: Path) -> None:
+    """Bridge and deck expose STOP.flag status and parked reason in plain English."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="parked")
+        store.park_phase("p1", reason=STOP_FLAG_REASON, next_step="Remove STOP.flag and resume")
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        flag_path.write_text("stop\n", encoding="utf-8")
+
+        events = EventBus(store)
+        registry = ModuleRegistry()
+        engine = EngineStateMachine(store, events, QuotaLedger(store), vcs=FakeGitGh(), runners={"agy": FakeRunner()})
+        bridge = BridgeAPI(store=store, events=events, registry=registry, engine=engine)
+
+        snap = bridge.call("app.snapshot")
+        assert snap["ok"] is True
+        assert snap["data"]["stopFlagPresent"] is True
+
+        status = bridge.call("engine.status", {"projectId": "proj-1"})
+        assert status["ok"] is True
+        assert status["data"]["stopFlagPresent"] is True
+
+        start_res = bridge.call("engine.start", {"projectId": "proj-1", "planId": "plan-1"})
+        assert start_res["ok"] is False
+        assert "STOP.flag" in start_res["error"]
+
+        deck = generate_deck_data(store, "proj-1")
+        assert len(deck["needs_you"]) == 1
+        item = deck["needs_you"][0]
+        assert "STOP.flag" in item["detail"]
+        assert "auto-resume" in item["detail"]
+        assert item["action_kind"] == "resume_run"
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_review_blocks_review_fix_and_retry(tmp_path: Path) -> None:
+    """Creating STOP.flag during independent review stops before retry, handoff, or review-fix AI."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+
+        coder = FakeRunner(name="agy", on_call=lambda *_: vcs.add_pr("feat/p1", number=103))
+
+        def create_flag_on_review(*_args) -> None:
+            flag_path.write_text("stop\n", encoding="utf-8")
+
+        # Return invalid review output so reviewer retry & handoff would normally trigger,
+        # and verify STOP.flag prevents both retry and any review-fix AI call.
+        reviewer = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout="not valid json", stderr="")],
+            on_call=create_flag_on_review,
+        )
+        alt_reviewer = FakeRunner(name="claude")
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": coder, "codex": reviewer, "claude": alt_reviewer},
+            login_checker=logins,
+        )
+        engine._wait_step_seconds = 0.01
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [
+            PhaseDefinition(
+                id="p1",
+                title="Phase One",
+                branch="feat/p1",
+                auto_merge=True,
+                require_codex_review=True,
+            )
+        ]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert len(coder.calls) == 1
+        assert len(reviewer.calls) == 1
+        assert len(alt_reviewer.calls) == 0
+        assert len(rows) == 1
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == STOP_FLAG_REASON
+        assert rows[0].get("stop_flag") is True
+        assert not vcs.merged_prs
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_review_changes_verdict_blocks_review_fix(tmp_path: Path) -> None:
+    """Creating STOP.flag during a review that returns P1/CHANGES stops before launching review-fix AI."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+
+        coder = FakeRunner(name="agy", on_call=lambda *_: vcs.add_pr("feat/p1", number=104))
+
+        def create_flag_on_review(*_args) -> None:
+            flag_path.write_text("stop\n", encoding="utf-8")
+
+        review_json = json.dumps(
+            {
+                "verdict": "CHANGES",
+                "summary": "Found blocking issue",
+                "findings": [
+                    {
+                        "priority": "P1",
+                        "kind": "bug",
+                        "file": "app.py",
+                        "line": 1,
+                        "message": "Null check missing",
+                    }
+                ],
+            }
+        )
+        reviewer = FakeRunner(
+            name="codex",
+            responses=[RunnerResult(rc=0, stdout=review_json, stderr="")],
+            on_call=create_flag_on_review,
+        )
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": coder, "codex": reviewer},
+            login_checker=logins,
+        )
+        engine._wait_step_seconds = 0.01
+
+        wt_dir = tmp_path / "wt" / "p1"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        (wt_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+        vcs.diffs[str(wt_dir)] = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n"
+        vcs.changed_files[str(wt_dir)] = ["app.py"]
+
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [
+            PhaseDefinition(
+                id="p1",
+                title="Phase One",
+                branch="feat/p1",
+                auto_merge=True,
+                require_codex_review=True,
+            )
+        ]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert len(coder.calls) == 1  # no review-fix AI dispatched
+        assert len(reviewer.calls) == 1
+        assert len(rows) == 1
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == STOP_FLAG_REASON
+        assert rows[0].get("stop_flag") is True
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_flaky_rerun_prevents_ci_fixer_and_reviewer(tmp_path: Path) -> None:
+    """Creating STOP.flag during the flaky-test re-run stops before CI fixer or reviewer."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+
+        coder = FakeRunner(name="agy", on_call=lambda *_: vcs.add_pr("feat/p1", number=105))
+        reviewer = FakeRunner(name="codex")
+
+        watch_calls = 0
+
+        def watch_flaky_then_flag(repo: str, pr_number: int, worktree_dir: Path, **kwargs):
+            nonlocal watch_calls
+            watch_calls += 1
+            if watch_calls == 1:
+                return False, "CI failed"
+            flag_path.write_text("stop\n", encoding="utf-8")
+            return False, "CI failed again"
+
+        vcs.watch_pr_checks = watch_flaky_then_flag  # type: ignore[method-assign]
+        quota = QuotaLedger(store)
+        logins = LoginHealthChecker(store=store, quota_ledger=quota, command_runner=_ok_login_runner)
+        engine = EngineStateMachine(
+            store,
+            EventBus(store),
+            quota,
+            vcs=vcs,
+            runners={"agy": coder, "codex": reviewer},
+            login_checker=logins,
+        )
+        engine._wait_step_seconds = 0.01
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [PhaseDefinition(id="p1", title="Phase One", branch="feat/p1", auto_merge=True)]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert watch_calls == 2
+        assert len(coder.calls) == 1  # no CI fixer dispatched
+        assert len(reviewer.calls) == 0
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == STOP_FLAG_REASON
+        assert rows[0].get("stop_flag") is True
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_during_cooldown_wait_parks_for_stop_flag(tmp_path: Path) -> None:
+    """Creating STOP.flag during a cooldown wait parks with STOP_FLAG_REASON and emits run.stopped."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        runner = FakeRunner(name="agy")
+        engine = _engine(store, vcs, runner)
+
+        # Put agy in cooldown so the phase enters _wait_interruptible.
+        engine.quota.record_quota_error("agy", "", "rate limit", cooldown_seconds=60)
+
+        orig_wait = engine._wait_interruptible
+
+        async def wait_and_drop_flag(seconds: float) -> bool:
+            flag_path.write_text("stop\n", encoding="utf-8")
+            return await orig_wait(seconds)
+
+        engine._wait_interruptible = wait_and_drop_flag  # type: ignore[method-assign]
+
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [PhaseDefinition(id="p1", title="Phase One", branch="feat/p1")]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert len(runner.calls) == 0
+        assert len(rows) == 1
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == STOP_FLAG_REASON
+        assert rows[0].get("stop_flag") is True
+        parked = store.get_parked("p1")
+        assert parked is not None
+        assert parked["reason"] == STOP_FLAG_REASON
+
+        kinds = [e["kind"] for e in store.list_events(limit=-1)]
+        assert "run.stopped" in kinds
+        assert "run.finished" not in kinds
+
+
+@pytest.mark.asyncio
+async def test_stop_flag_does_not_mask_real_ci_block_reason(tmp_path: Path) -> None:
+    """A real CI failure with block_reason records BLOCKED and its real reason even if STOP.flag exists."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        vcs = FakeGitGh()
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        runner = FakeRunner(name="agy", on_call=lambda *_: vcs.add_pr("feat/p1", number=106))
+        engine = _engine(store, vcs, runner)
+
+        async def fake_watch_and_fix(**_kwargs) -> CiWatchResult:
+            # Flag appears, but watch_and_fix returned a real block_reason outcome.
+            flag_path.write_text("stop\n", encoding="utf-8")
+            return CiWatchResult(
+                passed=False,
+                rounds_used=1,
+                detail="Unresolved [P1] findings remain after review-fix.",
+                last_engine="agy",
+                checked_sha="sha_head_1",
+                block_reason="unresolved_p1_findings",
+                next_step="Fix the P1 findings and re-run",
+            )
+
+        engine.ci_pipeline.watch_and_heal = fake_watch_and_fix  # type: ignore[method-assign]
+        project = ProjectConfig(
+            id="proj-1",
+            name="Test Project",
+            repo="o/r",
+            local_path=tmp_path,
+            output_dir=tmp_path / "out",
+            required_ci_jobs=["ci"],
+        )
+        phases = [PhaseDefinition(id="p1", title="Phase One", branch="feat/p1")]
+
+        with patch("nightshift.engine.state_machine.WORKTREE_ROOT", tmp_path / "wt"):
+            rows = await engine.execute_plan(project, phases)
+
+        assert len(rows) == 1
+        assert rows[0]["status"] == "PARKED"
+        assert rows[0]["detail"] == "Unresolved [P1] findings remain after review-fix."
+        assert not rows[0].get("stop_flag")
+
+        tasks = store.list_tasks(project_id="proj-1")
+        assert len(tasks) == 1
+        assert tasks[0]["status"] == "BLOCKED"
+        assert tasks[0]["block_reason"] == "unresolved_p1_findings"
+        assert tasks[0]["next_step"] == "Fix the P1 findings and re-run"
+
+        parked = store.get_parked("p1")
+        assert parked is not None
+        assert parked["reason"] == "Unresolved [P1] findings remain after review-fix."
+
+
+def test_stop_flag_refuses_automatic_recovery_and_clears_restart_active(tmp_path: Path) -> None:
+    """Automatic recovery refused by STOP.flag clears restart.active so removing the flag won't auto-resume."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="pending")
+        store.set_setting("restart.active", json.dumps({"projectId": "proj-1", "planId": "plan-1"}))
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        flag_path.write_text("stop\n", encoding="utf-8")
+
+        events = EventBus(store)
+        engine = _engine(store, FakeGitGh(), FakeRunner(name="agy"))
+        bridge = BridgeAPI(store=store, events=events, registry=ModuleRegistry(), engine=engine)
+
+        bridge.recover_interrupted_run()
+
+        assert store.get_setting("restart.active", "") == ""
+        assert bridge._run_thread is None
+
+        # Removing STOP.flag and calling recover_interrupted_run again must not start anything.
+        flag_path.unlink()
+        bridge.recover_interrupted_run()
+        assert bridge._run_thread is None
+
+
+def test_stop_flag_exits_supervisor_and_clears_restart_active_when_blocked(tmp_path: Path) -> None:
+    """Run supervisor exits and clears restart.active on STOP.flag even if a task is BLOCKED for transient reasons."""
+    with Store(tmp_path / "nightshift.db") as store:
+        store.migrate()
+        store.create_project("proj-1", "Test Project", "o/r", str(tmp_path), output_dir=str(tmp_path / "out"))
+        store.create_plan("plan-1", "proj-1", "Main Plan")
+        store.upsert_phase("p1", "plan-1", "Phase One", "feat/p1", prompt="do it", status="pending")
+        store.create_task_with_contract(
+            task_id="task-1",
+            phase_id="p1",
+            plan_id="plan-1",
+            title="Phase One",
+            branch="feat/p1",
+        )
+        store._conn.execute("UPDATE tasks SET status = 'BLOCKED' WHERE id = ?", ("task-1",))
+        store._conn.commit()
+        store.update_task_fields("task-1", block_reason="daily_ci_guard")
+
+        flag_path = tmp_path / STOP_FLAG_FILENAME
+        events = EventBus(store)
+        engine = _engine(store, FakeGitGh(), FakeRunner(name="agy"))
+
+        execute_calls = 0
+
+        async def fake_execute_plan(*_args, **_kwargs):
+            nonlocal execute_calls
+            execute_calls += 1
+            flag_path.write_text("stop\n", encoding="utf-8")
+            return [{"phase_id": "p1", "status": "PARKED", "detail": STOP_FLAG_REASON, "stop_flag": True}]
+
+        engine.execute_plan = fake_execute_plan  # type: ignore[method-assign]
+        bridge = BridgeAPI(store=store, events=events, registry=ModuleRegistry(), engine=engine)
+
+        res = bridge.call("engine.start", {"projectId": "proj-1", "planId": "plan-1"})
+        assert res["ok"] is True
+        assert bridge._run_thread is not None
+        bridge._run_thread.join(timeout=5)
+        assert not bridge._run_thread.is_alive()
+        assert execute_calls == 1
+        assert store.get_setting("restart.active", "") == ""

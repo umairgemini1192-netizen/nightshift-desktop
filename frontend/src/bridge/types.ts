@@ -178,6 +178,7 @@ export interface AppSnapshot {
   deck?: DeckPayload;
   runningNow?: RunningNow | null;
   stopArmed?: boolean;
+  stopFlagPresent?: boolean;
   logins?: Record<string, LoginCheckItem>;
 }
 
@@ -221,6 +222,10 @@ export interface RunPhaseItem {
   title: string;
   status: string;
   runner: string;
+  reviewer?: string;
+  retries?: number;
+  minutes?: number;
+  halt_cause?: string;
   pr_number?: number | null;
   pr_url?: string | null;
   branch?: string;
@@ -667,4 +672,33 @@ export interface LedgerSummary {
   errors_by_type: Record<string, number>; errors_by_engine: Record<string, number>;
   repeat_errors: { error_type: string; signature: string; occurrences: number }[];
   unclassified: LedgerError[];
+}
+export interface PhaseRunRecord {
+  phase_id: string;
+  phase_title: string;
+  plan_id: string;
+  project_id: string;
+  status: string;
+  engine: string;
+  reviewer: string;
+  retries: number;
+  minutes: number;
+  halt_cause: string;
+  halt_category: string;
+  recorded_at: string;
+}
+export interface WeeklyHaltCause {
+  cause: string;
+  title: string;
+  count: number;
+  affected_phases: number;
+  summary: string;
+  proposed_fix: string;
+}
+export interface WeeklyHaltReport {
+  window_days: number;
+  generated_at: string;
+  total_halts: number;
+  causes: WeeklyHaltCause[];
+  plain_text: string;
 }
